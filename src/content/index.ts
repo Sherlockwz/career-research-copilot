@@ -1,8 +1,8 @@
-// 页面脚本：由扩展按需注入，挂在隔离环境的全局对象上，通过 scripting.executeScript 调用。
-// 只在用户打开侧边栏后运行；从不提交表单。
+// 页面脚本：挂在隔离环境的全局对象上，由填写窗口通过 scripting.executeScript 调用。从不提交表单。
 import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from '../lib/types.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
 import { collect, DATE_BOX, mainText, shownValue, type Control } from './dom.ts'
+import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -227,7 +227,7 @@ function create() {
     c.el.focus({ preventScroll: true })
   }
 
-  /** 便宜的变化检测：多步表单切换、动态新增经历时提示侧边栏重新识别 */
+  /** 便宜的变化检测：多步表单切换、动态新增经历时提示填写窗口重新识别 */
   function fingerprint() {
     let n = 0
     for (const el of document.querySelectorAll<HTMLElement>('input,textarea,select')) if (el.offsetParent) n++
@@ -250,5 +250,9 @@ function create() {
 }
 
 declare global { var __zhitian: ReturnType<typeof create> | undefined }
-globalThis.__zhitian ??= create()
+// 扩展自己的窗口也是一个 iframe，不在里面运行
+if (location.protocol !== 'chrome-extension:' && !globalThis.__zhitian) {
+  globalThis.__zhitian = create()
+  startOverlay()
+}
 export type PageApi = ReturnType<typeof create>

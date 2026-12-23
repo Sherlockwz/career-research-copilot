@@ -1,13 +1,13 @@
-// 信息库的纯数据操作：取值、排序、合并、冲突检测
-import type { Conflict, Edit, Extraction, Group, GroupType, Vault } from './types.ts'
+// 用户资料的纯数据操作：取值、排序、合并、冲突检测
+import type { Conflict, Edit, Extraction, Group, GroupType, Kind, Vault } from './types.ts'
 import { canonicalKey, keyLabel, TYPE_LABEL } from './concepts.ts'
 import { norm, parseDate } from './text.ts'
 
 export const uid = () => crypto.randomUUID().slice(0, 8)
 
-export function newVault(name: string): Vault {
+export function newVault(name: string, kind: Kind = 'person'): Vault {
   const now = Date.now()
-  return { id: uid(), name, groups: [{ id: uid(), type: 'basic', fields: {} }], mcpIds: [], createdAt: now, updatedAt: now }
+  return { id: uid(), name, kind, groups: [{ id: uid(), type: 'basic', fields: {} }], createdAt: now, updatedAt: now }
 }
 
 export const basicOf = (v: Vault): Record<string, string> => v.groups.find((g) => g.type === 'basic')?.fields ?? {}
@@ -26,7 +26,9 @@ export const groupsOf = (v: Vault, type: GroupType): Group[] =>
 
 const COMPOUND = /^(欧阳|司马|上官|诸葛|东方|皇甫|尉迟|公孙|慕容|令狐|长孙|宇文|司徒|夏侯|端木|百里|南宫|独孤)/
 
-function derive(b: Record<string, string>, key: string): string | undefined {
+function derive(v: Vault, key: string): string | undefined {
+  if (v.kind === 'org') return undefined
+  const b = basicOf(v)
   const name = b.name?.trim() ?? ''
   const cjk = /^[\u4e00-\u9fff·]+$/.test(name)
   switch (key) {
@@ -55,12 +57,12 @@ export function resolveRef(v: Vault, ref: string): string | undefined {
   const [, type, idx, key] = m
   if (type === 'basic') {
     const b = basicOf(v)
-    return b[key]?.trim() || derive(b, key)
+    return b[key]?.trim() || derive(v, key)
   }
   return groupsOf(v, type as GroupType)[+(idx ?? 0)]?.fields[key]?.trim() || undefined
 }
 
-/** 按引用写回，用于「把我改过的值存进信息库」 */
+/** 按引用写回，用于「把我改过的值存进用户资料」 */
 export function writeRef(v: Vault, ref: string, value: string): void {
   const m = ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/)
   if (!m) return
@@ -105,7 +107,7 @@ export function applyEdits(v: Vault, edits: Edit[]): (string | undefined)[] {
       else v.groups.push({ id: uid(), type: 'qa', fields: { question: e.label, answer: e.value }, source: e.host })
       return undefined
     }
-    const key = canonicalKey('basic', e.label)
+    const key = canonicalKey('basic', e.label, v.kind)
     ensureBasic(v).fields[key] = e.value
     return `basic.${key}`
   })
@@ -160,7 +162,68 @@ function sameEntry(type: GroupType, a: Record<string, string>, b: Record<string,
   return ids.every((k) => alike(a[k], b[k])) && (SECOND[type] ?? []).every((k) => compatible(k, a[k], b[k]))
 }
 
-/** 解析出的姓名与信息库不同：多半传错了人的文件 */
+/** 第一份带名字的资料决定这个用户叫什么、是人还是公司 */
+export function identify(v: Vault, ex: Extraction): void {
+  const name = ex.groups.find((g) => g.type === 'basic')?.fields.name
+  if (v.unnamed && name) {
+    v.name = name
+    v.kind = ex.kind
+    delete v.unnamed
+  }
+  if (!v.nameEn) v.nameEn = basicOf(v).nameEn || ex.nameEn || undefined
+}
+
+/** 模型根据用户的一句话给出的改动 */
+export interface Ops { set: [string, string][]; add: Extraction['groups']; remove: string[]; search: string[]; reply: string; kind?: Kind; nameEn: string }
+export function toOps(raw: any): Ops {
+  const ex = toExtraction({ entries: raw?.add })
+  const str = (x: unknown) => (typeof x === 'string' || typeof x === 'number' ? String(x).trim() : '')
+  return {
+    set: Object.entries(raw?.set ?? {}).map(([k, x]): [string, string] => [k.replace(/^@/, ''), str(x)]).filter(([k, x]) => k.includes('.') && x),
+    add: ex.groups, remove: (Array.isArray(raw?.remove) ? raw.remove : []).map((x: unknown) => str(x).replace(/^@/, '')).filter(Boolean),
+    search: (Array.isArray(raw?.search) ? raw.search : []).map(str).filter(Boolean).slice(0, 4), reply: str(raw?.reply),
+    kind: raw?.kind === 'org' ? 'org' : raw?.kind === 'person' ? 'person' : undefined, nameEn: str(raw?.nameEn),
+  }
+}
+
+/** 执行改动，返回给用户看的说明。引用先全部定位再修改，避免编号错位 */
+export function applyOps(v: Vault, ops: Ops, source: string): string[] {
+  const out: string[] = []
+  if (ops.kind && (v.unnamed || !vaultSize(v))) v.kind = ops.kind
+  const at = (ref: string) => {
+    const m = ref.match(/^(\w+)(?:\.(\d+))?(?:\.(.+))?$/)
+    if (!m) return null
+    const type = m[1] as GroupType
+    return { type, g: type === 'basic' ? ensureBasic(v) : groupsOf(v, type)[+(m[2] ?? 0)], key: m[3] ?? '' }
+  }
+  const sets = ops.set.map(([ref, value]) => ({ t: at(ref), value }))
+  const gone = ops.remove.map(at)
+  for (const { t, value } of sets) {
+    if (!t?.g || !t.key) continue
+    const key = canonicalKey(t.type, t.key, v.kind)
+    const old = t.g.fields[key]?.trim()
+    if (old === value) continue
+    t.g.fields[key] = value
+    out.push(`${keyLabel(t.type, key, v.kind)}${old ? `：${old.slice(0, 24)} → ${value.slice(0, 24)}` : `：${value.slice(0, 40)}`}`)
+  }
+  for (const t of gone) {
+    if (!t?.g) continue
+    if (t.key) { delete t.g.fields[canonicalKey(t.type, t.key, v.kind)]; out.push(`删去${keyLabel(t.type, canonicalKey(t.type, t.key, v.kind), v.kind)}`) }
+    else if (t.type !== 'basic') { out.push(`删去「${groupTitle(t.g)}」`); v.groups = v.groups.filter((g) => g !== t.g) }
+  }
+  if (ops.add.length) {
+    const before = v.groups.length
+    mergeExtraction(v, { kind: v.kind, category: '', title: '', titleEn: '', nameEn: '', groups: ops.add }, source)
+    v.groups.slice(before).forEach((g) => out.push(`新增${g.section ?? TYPE_LABEL[g.type]}「${groupTitle(g)}」`))
+    if (v.groups.length === before) out.push('补充了已有条目')
+  }
+  const name = basicOf(v).name
+  if (v.unnamed && name) { v.name = name; delete v.unnamed }
+  if (ops.nameEn && !v.nameEn) v.nameEn = ops.nameEn
+  return out
+}
+
+/** 解析出的姓名与用户资料不同：多半传错了人的文件 */
 export function nameMismatch(v: Vault, ex: Extraction): string | null {
   const mine = basicOf(v)
   const theirs = ex.groups.find((g) => g.type === 'basic')?.fields
@@ -177,7 +240,7 @@ export function mergeExtraction(v: Vault, ex: Extraction, source: string): Confl
   const conflicts: Conflict[] = []
   for (const g of ex.groups) {
     const fields: Record<string, string> = {}
-    for (const [k, val] of Object.entries(g.fields)) if (val.trim()) fields[canonicalKey(g.type, k)] ??= val.trim()
+    for (const [k, val] of Object.entries(g.fields)) if (val.trim()) fields[canonicalKey(g.type, k, v.kind)] ??= val.trim()
     if (!Object.keys(fields).length) continue
     if (g.type === 'basic' || g.type === 'skill') {
       const target = g.type === 'basic' ? ensureBasic(v) : v.groups.find((x) => x.type === 'skill')
@@ -198,7 +261,7 @@ export function mergeExtraction(v: Vault, ex: Extraction, source: string): Confl
     }
     const hit = v.groups.find((x) => x.type === g.type && sameEntry(g.type, x.fields, fields))
     if (hit) for (const [k, val] of Object.entries(fields)) hit.fields[k] = hit.fields[k]?.trim() || val
-    else v.groups.push({ id: uid(), type: g.type, fields, source })
+    else v.groups.push({ id: uid(), type: g.type, ...(g.section ? { section: g.section } : {}), fields, source })
   }
   return conflicts
 }
@@ -216,21 +279,23 @@ export function toExtraction(raw: unknown): Extraction {
         .map(([k, x]) => [k, k === 'items' && Array.isArray(x) ? x.map(str).join('、') : str(x)] as const)
         .filter(([, x]) => x),
     )
+  const kind: Kind = r.kind === 'org' ? 'org' : 'person'
   const groups: Extraction['groups'] = []
   const basic = clean(r.basic)
   if (Object.keys(basic).length) groups.push({ type: 'basic', fields: basic })
   for (const e of Array.isArray(r.entries) ? r.entries : []) {
     if (!e || typeof e !== 'object') continue
-    const { type, ...rest } = e as Record<string, unknown>
+    const { type, section, ...rest } = e as Record<string, unknown>
     const fields = clean(rest)
-    if (Object.keys(fields).length) groups.push({ type: (TYPES.has(type as string) && type !== 'basic' ? type : 'other') as GroupType, fields })
+    const t = (TYPES.has(type as string) && type !== 'basic' ? type : 'other') as GroupType
+    if (Object.keys(fields).length) groups.push({ type: t, ...(t === 'other' && str(section) ? { section: str(section).slice(0, 16) } : {}), fields })
   }
-  return { category: str(r.category) || '其他', title: str(r.title), groups }
+  return { kind, category: str(r.category) || '其他', title: str(r.title).slice(0, 40), titleEn: str(r.titleEn).slice(0, 60), nameEn: str(r.nameEn).slice(0, 60), groups }
 }
 
 export const groupTitle = (g: Group) => {
   const f = g.fields
-  const main = f.school || f.organization || f.title || f.language || f.question || f.name || ''
+  const main = f.school || f.organization || f.title || f.language || f.question || f.name || f.items || ''
   const sub = f.major || f.role || f.level || f.relation || ''
   return [main, sub].filter(Boolean).join(' · ') || `未命名${keyLabel(g.type, 'title') === '名称' ? '' : TYPE_LABEL[g.type]}`
 }

@@ -1,6 +1,6 @@
 // 两种通用协议：OpenAI Chat Completions 与 Anthropic Messages。地址任意，兼容官方、中转站和自部署。
-import type { Endpoint, Protocol, TaskKind } from './types.ts'
-import { addUsage, getModel } from './store.ts'
+import type { Protocol, Provider, TaskKind } from './types.ts'
+import { activeModel, addUsage, getModels } from './store.ts'
 
 export interface ImagePart { mime: string; data: string }
 export interface Ask {
@@ -11,7 +11,10 @@ export interface Ask {
   images?: ImagePart[]
   maxTokens?: number
   signal?: AbortSignal
+  /** 测试连接时指定，平时用当前选中的模型 */
+  using?: Endpoint
 }
+export type Endpoint = Pick<Provider, 'protocol' | 'baseUrl' | 'apiKey'> & { model: string }
 
 /** 填到哪一级都行：域名、带 /v1、或完整接口地址 */
 export function endpointUrl(protocol: Protocol, baseUrl: string, what: 'chat' | 'models' = 'chat'): string {
@@ -72,10 +75,9 @@ function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
 }
 
 export async function ask(a: Ask): Promise<{ text: string; input: number; output: number }> {
-  const s = await getModel()
-  const p = s.active
-  const e = s[p]
-  if (!e.apiKey || !e.baseUrl || !e.model) throw new Error('还没有配置模型')
+  const e = a.using ?? activeModel(await getModels())
+  if (!e) throw new Error('还没有配置模型')
+  const p = e.protocol
   const url = endpointUrl(p, e.baseUrl)
   const memo = `${url}|${e.model}`
   const off = unsupported.get(memo) ?? new Set<string>()
@@ -119,7 +121,7 @@ export function parseJson(text: string): any {
 
 export const askJson = async (a: Ask) => parseJson((await ask(a)).text)
 
-export async function listModels(p: Protocol, e: Endpoint): Promise<string[]> {
+export async function listModels({ protocol: p, ...e }: Pick<Provider, 'protocol' | 'baseUrl' | 'apiKey'>): Promise<string[]> {
   const url = endpointUrl(p, e.baseUrl, 'models') + (p === 'anthropic' ? '?limit=1000' : '')
   const r = await post(url, { headers: headers(p, e.apiKey) })
   if (!r.ok) throw await explain(r, url)

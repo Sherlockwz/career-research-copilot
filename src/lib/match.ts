@@ -1,6 +1,6 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
 import type { FillPlan, GroupType, PageField, Vault } from './types.ts'
-import { CONCEPTS, QUALIFIED, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
+import { conceptsFor, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
 import { datePart, formatDate, matchOption, norm } from './text.ts'
 import { basicOf, groupsOf, resolveRef } from './vault.ts'
 
@@ -11,7 +11,7 @@ export interface MatchResult {
   plans: FillPlan[]
   /** 本地判断不了，值得问模型 */
   unresolved: PageField[]
-  /** 认得这个字段，但信息库里没有对应内容 */
+  /** 认得这个字段，但用户资料里没有对应内容 */
   missing: { field: PageField; what: string; ref?: string }[]
 }
 
@@ -45,12 +45,12 @@ const AUTOCOMPLETE: Record<string, string> = {
   'address-line1': 'address', 'address-level1': 'province', 'address-level2': 'city', country: 'country', 'country-name': 'country', url: 'homepage',
 }
 
-const LONG_OK = new Set(['summary', 'description', 'address', 'courses', 'hobbies', 'items', 'authors', 'title'])
+const LONG_OK = new Set(['summary', 'scope', 'description', 'address', 'courses', 'hobbies', 'items', 'authors', 'title'])
 const QUESTION = /[?？]|是否|吗$|请(说明|描述|简述|谈|阐述|举例|列)|为什么|如何|怎么|why |how |describe|tell us|explain/i
 
 interface Hit { concept: Concept; score: number }
 
-function findConcept(f: PageField, sect: GroupType | null): Hit | null {
+function findConcept(f: PageField, sect: GroupType | null, list: Concept[]): Hit | null {
   const t = sect === 'internship' ? 'work' : sect
   const allowed = (c: Concept) => {
     if (t === 'family') return ['name', 'relation', 'phone', 'organization', 'role', 'age', 'birthday'].includes(c.key) && c.type !== 'project'
@@ -67,7 +67,7 @@ function findConcept(f: PageField, sect: GroupType | null): Hit | null {
     if (!text) continue
     if (weight === 1 && QUESTION.test(text)) return null
     let best: (Hit & { len: number; rank: number }) | null = null
-    for (const c of CONCEPTS) {
+    for (const c of list) {
       if (!allowed(c)) continue
       const m = text.match(c.re)
       if (!m) continue
@@ -91,7 +91,7 @@ const DEGREE_HINT: [RegExp, string][] = [
   [/高中|high school/i, '高中'],
 ]
 
-/** 把信息库的值变成这个控件能接受的值；做不到返回 null */
+/** 把用户资料的值变成这个控件能接受的值；做不到返回 null */
 export function adapt(f: PageField, value: string): string | null {
   if (f.kind === 'date' || f.inputType === 'date' || f.inputType === 'month') return formatDate(value, f.inputType, f.placeholder)
   if (f.options.length && f.kind !== 'text' && f.kind !== 'long') {
@@ -112,10 +112,13 @@ export function adapt(f: PageField, value: string): string | null {
 export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string): MatchResult {
   const out: MatchResult = { plans: [], unresolved: [], missing: [] }
   const sigs = signatures(fields)
+  const org = vault.kind === 'org'
+  const concepts = conceptsFor(vault.kind)
+  const qualified = org ? QUALIFIED_ORG : QUALIFIED
   const sections = new Set(fields.map((f) => sectionType(f.section)))
   const basic = basicOf(vault)
   const custom = new Map<string, string>()
-  for (const k of Object.keys(basic)) if (basic[k].trim() && !CONCEPTS.some((c) => c.type === 'basic' && c.key === k)) custom.set(norm(k), `basic.${k}`)
+  for (const k of Object.keys(basic)) if (basic[k].trim() && !concepts.some((c) => c.type === 'basic' && c.key === k)) custom.set(norm(k), `basic.${k}`)
   groupsOf(vault, 'qa').forEach((g, i) => g.fields.answer?.trim() && custom.set(norm(g.fields.question ?? ''), `qa.${i}.answer`))
   custom.delete('')
 
@@ -151,21 +154,21 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     }
 
     const auto = AUTOCOMPLETE[f.autocomplete.toLowerCase().split(/\s+/).at(-1) ?? '']
-    const sect = sectionType(f.section)
-    const other = QUALIFIED.test(f.label) || (sect !== 'family' && QUALIFIED.test(f.section))
+    const sect = org ? null : sectionType(f.section)
+    const other = qualified.test(f.label) || (sect !== 'family' && qualified.test(f.section))
     const byLabel = custom.get(norm(fullLabel(f))) ?? (other || sect === 'family' ? undefined : custom.get(norm(f.label)))
     if (byLabel) { propose(f, byLabel, 0.95, 'rule', f.label); continue }
-    if (auto && !other && (!sect || sect === 'basic')) { propose(f, `basic.${auto}`, 0.95, 'rule', f.label || auto); continue }
+    if (auto && !org && !other && (!sect || sect === 'basic')) { propose(f, `basic.${auto}`, 0.95, 'rule', f.label || auto); continue }
 
     const giveUp = () => {
-      if (known && known.rev === rev) out.missing.push({ field: f, what: '信息库中没有相关内容' })
+      if (known && known.rev === rev) out.missing.push({ field: f, what: '资料里没有相关内容' })
       else out.unresolved.push(f)
     }
 
-    let hit = other ? null : findConcept(f, sect)
+    let hit = other ? null : findConcept(f, sect, concepts)
     if (!hit && !other && !sect) {
-      if (f.inputType === 'email') hit = { concept: CONCEPTS.find((c) => c.key === 'email')!, score: 0.9 }
-      else if (f.inputType === 'tel') hit = { concept: CONCEPTS.find((c) => c.key === 'phone')!, score: 0.9 }
+      if (f.inputType === 'email') hit = { concept: concepts.find((c) => c.key === 'email')!, score: 0.9 }
+      else if (f.inputType === 'tel') hit = { concept: concepts.find((c) => c.key === 'phone')!, score: 0.9 }
     }
     if (!hit || hit.score < 0.6) { giveUp(); continue }
     const { concept } = hit
@@ -221,6 +224,7 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
 
 // ---- 附件 ----
 const DOC_RE: [string, RegExp][] = [
+  ['营业执照', /营业执照|business licen[sc]e/i],
   ['简历', /简历|履历|\bcv\b|resume|résumé/i],
   ['成绩单', /成绩单|transcript/i],
   ['学历学位', /学历|学位|毕业证|在读证明|学籍|diploma|degree/i],
@@ -245,7 +249,15 @@ export function accepts(accept: string, name: string, mime: string): boolean {
   return list.some((a) => a === '*' || a === '*/*' || a === ext || a === mime || (a.endsWith('/*') && mime.startsWith(a.slice(0, -1))) || (a === '.jpeg' && ext === '.jpg') || (a === '.jpg' && ext === '.jpeg'))
 }
 
-export interface DocRef { id: string; name: string; mime: string; category: string; title: string; createdAt: number }
+export interface DocRef { id: string; name: string; mime: string; category: string; title: string; titleEn: string; createdAt: number }
+
+/** 上传用的文件名：姓名_文件名，中英文各一版 */
+export function fileName(v: Pick<Vault, 'name' | 'nameEn'>, d: Pick<DocRef, 'name' | 'title' | 'titleEn'>, lang: 'zh' | 'en'): string {
+  const ext = d.name.match(/\.[A-Za-z0-9]{1,5}$/)?.[0].toLowerCase() ?? ''
+  const base = d.name.slice(0, d.name.length - ext.length)
+  const parts = lang === 'zh' ? [v.name, d.title || base] : [v.nameEn || v.name, d.titleEn || d.title || base]
+  return parts.join('_').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) + ext
+}
 
 /** 为上传框挑文件；类别唯一对应才选，同类多份取最新的 */
 export function pickDoc(f: PageField, docs: DocRef[]): DocRef | null {

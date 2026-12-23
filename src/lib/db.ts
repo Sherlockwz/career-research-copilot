@@ -1,7 +1,8 @@
-// IndexedDB：信息库与原始文件。浏览器扩展的各页面共享同一个库，改动通过 BroadcastChannel 通知。
-import type { Doc, DocMeta, Vault } from './types.ts'
+// IndexedDB：用户资料与原始文件。浏览器扩展的各页面共享同一个库，改动通过 BroadcastChannel 通知。
+import type { Doc, DocMeta, Kind, Vault } from './types.ts'
 import { newVault, uid } from './vault.ts'
 import { canonicalKey } from './concepts.ts'
+import { dropUser } from './store.ts'
 
 const channel = new BroadcastChannel('zhitian')
 export const notify = () => channel.postMessage(1)
@@ -30,7 +31,7 @@ async function mutate<T extends { id: string }>(store: 'vaults' | 'docs', id: st
   const tx = (await db()).transaction(store, 'readwrite')
   const s = tx.objectStore(store)
   const cur = await done(s.get(id) as IDBRequest<T | undefined>)
-  if (!cur) throw new Error(store === 'vaults' ? '这个信息库已被删除' : '这个文件已被删除')
+  if (!cur) throw new Error(store === 'vaults' ? '这个用户已被删除' : '这个文件已被删除')
   fn(cur)
   await done(s.put(cur))
   notify()
@@ -38,14 +39,14 @@ async function mutate<T extends { id: string }>(store: 'vaults' | 'docs', id: st
 }
 
 export const listVaults = async (): Promise<Vault[]> =>
-  (await done((await db()).transaction('vaults').objectStore('vaults').getAll() as IDBRequest<Vault[]>)).sort((a, b) => a.createdAt - b.createdAt)
+  (await done((await db()).transaction('vaults').objectStore('vaults').getAll() as IDBRequest<Vault[]>)).map((v) => (v.kind ? v : { ...v, kind: 'person' as const })).sort((a, b) => a.createdAt - b.createdAt)
 
 export async function putVault(v: Vault): Promise<Vault> {
   await done((await db()).transaction('vaults', 'readwrite').objectStore('vaults').put(v))
   notify()
   return v
 }
-export const createVault = (name: string) => putVault(newVault(name))
+export const createVault = (name = '', kind: Kind = 'person') => putVault({ ...newVault(name || '新用户', kind), ...(name ? {} : { unnamed: true }) })
 export const updateVault = (id: string, fn: (v: Vault) => void) =>
   mutate<Vault>('vaults', id, (v) => { fn(v); v.updatedAt = Date.now() })
 
@@ -55,6 +56,7 @@ export async function deleteVault(id: string): Promise<void> {
   const docs = tx.objectStore('docs')
   for (const k of await done(docs.index('vaultId').getAllKeys(id))) docs.delete(k)
   await new Promise<void>((ok, no) => { tx.oncomplete = () => ok(); tx.onerror = () => no(tx.error) })
+  await dropUser(id)
   notify()
 }
 
@@ -89,19 +91,19 @@ export async function exportBackup(): Promise<Blob> {
   return new Blob([JSON.stringify({ app: 'zhitian', version: 1, vaults, docs } satisfies Backup)], { type: 'application/json' })
 }
 
-/** 以新 ID 导入，不覆盖现有信息库 */
+/** 以新 ID 导入，不覆盖现有用户资料 */
 export async function importBackup(text: string): Promise<number> {
   const b = JSON.parse(text) as Backup
   if (b.app !== 'zhitian' || !Array.isArray(b.vaults)) throw new Error('这不是智填的备份文件')
   for (const v of b.vaults) {
     const id = uid()
-    await putVault({ ...v, id, mcpIds: [] })
+    await putVault({ ...v, kind: v.kind ?? 'person', id })
     for (const { data, ...m } of (b.docs ?? []).filter((d) => d.vaultId === v.id)) await putDoc({ ...m, id: uid(), vaultId: id, blob: fromBase64(data, m.mime) })
   }
   return b.vaults.length
 }
 
-/** 旧版（求职科研助手 0.1.x）的个人资料，首次启动时转成一个信息库 */
+/** 旧版（求职科研助手 0.1.x）的个人资料，首次启动时转成一个用户 */
 export async function migrateLegacy(): Promise<Vault | null> {
   if (!(await indexedDB.databases()).some((d) => d.name === 'career-copilot')) return null
   const old = await done(indexedDB.open('career-copilot'))

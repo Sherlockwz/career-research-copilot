@@ -1,34 +1,83 @@
-// Service worker：只负责打开侧边栏、响应快捷键、暂存用户改动。模型与数据源调用都在扩展页面里进行。
-import type { Edit } from './lib/types.ts'
-import { migrateLegacy } from './lib/db.ts'
-import { changeEdits, getActiveVault, migrateSettings, setActiveVault } from './lib/store.ts'
+// Service worker：在网页与填写窗口之间传话、响应图标与快捷键、暂存用户改动
+import type { Edit, PageField, WidgetRequest } from './lib/types.ts'
+import { listVaults, migrateLegacy } from './lib/db.ts'
+import { changeEdits, getActiveVault, getMuted, migrateSettings, setActiveVault, setMuted } from './lib/store.ts'
 
 // API Key 存在 storage.local，禁止页面脚本读取
 void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
-  await migrateSettings()
   if (!(await chrome.storage.local.get('migrated')).migrated) {
     const v = await migrateLegacy().catch(() => null)
     if (v && !(await getActiveVault())) await setActiveVault(v.id)
     await chrome.storage.local.set({ migrated: true })
   }
-  if (reason === 'install') await chrome.runtime.openOptionsPage()
+  await migrateSettings(await listVaults())
+  if (reason === 'install') {
+    await chrome.runtime.openOptionsPage()
+    // 安装前就打开的网页也能直接用
+    for (const t of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) void inject(t.id!).catch(() => {})
+  }
 })
 
-chrome.commands.onCommand.addListener((command, tab) => {
-  if (command !== 'fill-page' || !tab?.windowId) return
-  // open 必须在用户手势内同步调用
-  void chrome.sidePanel.open({ windowId: tab.windowId })
-  void chrome.storage.session.set({ fillRequest: Date.now() })
-})
+const inject = (tabId: number) => chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] })
+const reqKey = (tabId: number) => `req:${tabId}`
 
-chrome.runtime.onMessage.addListener((msg: { type: string; edit: Edit }, sender) => {
-  if (msg.type !== 'edit' || sender.id !== chrome.runtime.id) return
-  const e = msg.edit
-  void changeEdits((all) => {
-    const rest = all.filter((x) => !(x.sig === e.sig && x.host === e.host && x.vaultId === e.vaultId))
-    return e.value.trim() ? [...rest, e] : rest
-  })
+/** 打开填写窗口。窗口只认这里登记过的请求，网页自己嵌入它不会显示任何内容 */
+async function open(tabId: number, req: WidgetRequest, near?: unknown) {
+  await chrome.storage.session.set({ [reqKey(tabId)]: req })
+  const alive = await chrome.tabs.sendMessage(tabId, { type: 'mount', near }, { frameId: 0 })
+  if (alive) await chrome.runtime.sendMessage({ type: 'request', tabId }).catch(() => {})
+}
+
+async function fromToolbar(tab: chrome.tabs.Tab | undefined, go: boolean) {
+  try {
+    await inject(tab!.id!)
+    await setMuted(new URL(tab!.url!).host, false)
+    await open(tab!.id!, { mode: 'fill', go, at: Date.now() })
+  } catch { await chrome.runtime.openOptionsPage() }
+}
+chrome.action.onClicked.addListener((tab) => void fromToolbar(tab, false))
+chrome.commands.onCommand.addListener((c, tab) => { if (c === 'fill-page') void fromToolbar(tab, true) })
+
+type Msg =
+  | { type: 'edit'; edit: Edit }
+  | { type: 'open'; field?: PageField; near?: unknown }
+  | { type: 'count'; count: unknown }
+  | { type: 'boot' }
+  | { type: 'mute' }
+  | { type: 'hello' }
+
+chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
+  const tabId = sender.tab?.id
+  if (sender.id !== chrome.runtime.id || tabId === undefined) return
+  const host = sender.tab?.url ? new URL(sender.tab.url).host : ''
+  const run = async (): Promise<unknown> => {
+    switch (m.type) {
+      case 'edit': {
+        const e = m.edit
+        return changeEdits((all) => {
+          const rest = all.filter((x) => !(x.sig === e.sig && x.host === e.host && x.vaultId === e.vaultId))
+          return e.value.trim() ? [...rest, e] : rest
+        })
+      }
+      case 'open':
+        return open(tabId, m.field ? { mode: 'pick', field: { ...m.field, id: `${sender.frameId}:${m.field.id}` }, at: Date.now() } : { mode: 'fill', at: Date.now() }, sender.frameId === 0 ? m.near : undefined)
+      case 'count':
+        return chrome.tabs.sendMessage(tabId, { type: 'count', frameId: sender.frameId, count: m.count }, { frameId: 0 })
+      case 'boot':
+        return { muted: (await getMuted()).includes(host) }
+      case 'mute':
+        return setMuted(host, true)
+      case 'hello': {
+        const k = reqKey(tabId)
+        const req = (await chrome.storage.session.get(k))[k]
+        await chrome.storage.session.remove(k)
+        return { tabId, req }
+      }
+    }
+  }
+  if (!['edit', 'open', 'count', 'boot', 'mute', 'hello'].includes(m.type)) return
+  run().then((x) => reply(x ?? null), () => reply(null))
+  return true
 })

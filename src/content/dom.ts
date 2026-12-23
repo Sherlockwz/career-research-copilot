@@ -59,6 +59,9 @@ function byIds(el: Element, attr: string): string {
   return squash((el.getAttribute(attr) ?? '').split(/\s+/).filter(Boolean).map((id) => readable(root.getElementById(id))).join(' '))
 }
 
+// 上传按钮自己的文字，不是字段名
+const UPLOAD_TEXT = /^[+＋\s]*(点击|点此|立即|本地|重新)?(上传|选择|浏览|添加)?(文件|附件|本地文件)?(\.{3}|…)?$|^(click to )?(upload|browse|choose|select|attach)( an?| your)?( files?)?(\.{3}|…)?$/i
+
 function headerCell(cell: HTMLTableCellElement): string {
   const table = cell.closest('table')
   const row = cell.parentElement as HTMLTableRowElement
@@ -84,7 +87,7 @@ function nearbyLabel(start: HTMLElement, depth = 0): string {
         return ''
       }
       const t = readable(s)
-      if (!t || SEPARATOR.test(t) || !/[a-z\u4e00-\u9fff]/i.test(t)) continue
+      if (!t || SEPARATOR.test(t) || UPLOAD_TEXT.test(t) || !/[a-z\u4e00-\u9fff]/i.test(t)) continue
       return t.length <= 100 ? t : t.slice(-100)
     }
     const parent = parentOf(node)
@@ -122,9 +125,9 @@ function labelOf(el: HTMLElement, box: HTMLElement, group: boolean): string {
   const wrap = el.closest('label')
   if (wrap && wrap.querySelectorAll(FILLABLE).length === 1) {
     const t = readable(wrap)
-    if (t) return t
+    if (t && !UPLOAD_TEXT.test(t)) return t
   }
-  const near = nearbyLabel(box)
+  const near = nearbyLabel(wrap && el.matches('[type=file]') ? wrap : box)
   if (near) return near
   const aria = el.getAttribute('aria-label') ?? ''
   return (aria && !PLACEHOLDER.test(aria) ? aria : '') || el.title || ''

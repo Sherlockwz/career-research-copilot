@@ -2,10 +2,6 @@
 import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from './types.ts'
 import type { PageApi } from '../content/index.ts'
 
-export async function activeTab(): Promise<chrome.tabs.Tab | null> {
-  const [t] = await chrome.tabs.query({ active: true, currentWindow: true })
-  return t ?? null
-}
 export const canAccess = (url?: string) => !!url && /^https?:/.test(url) && !/^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/.test(url)
 
 const inject = (tabId: number) => chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] })

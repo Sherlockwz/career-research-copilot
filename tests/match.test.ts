@@ -7,7 +7,7 @@ import type { Edit, PageField, Vault } from '../src/lib/types.ts'
 let n = 0
 const f = (label: string, x: Partial<PageField> = {}): PageField => ({ id: `0:${n++}`, kind: 'text', label, section: '', name: '', placeholder: '', autocomplete: '', inputType: 'text', options: [], required: false, maxLength: 0, accept: '', value: '', ours: false, ...x })
 const vault: Vault = {
-  id: 'v', name: '张三', mcpIds: [], createdAt: 0, updatedAt: 1,
+  id: 'v', name: '张三', kind: 'person', createdAt: 0, updatedAt: 1,
   groups: [
     { id: 'b', type: 'basic', fields: { name: '欧阳小明', phone: '+86 138-0000-1111', email: 'a@b.cn', gender: '男', birthday: '2001-03-09', '紧急联系人电话': '13911112222', idNumber: '110101200103090011' } },
     { id: 'e1', type: 'education', fields: { school: '北京大学', degree: '本科', major: '数学', startDate: '2019-09', endDate: '2023-06' } },
@@ -88,7 +88,7 @@ test('日期精度不足时不编造', () => {
 })
 
 test('附件按类别、格式、时间挑选', () => {
-  const d = (id: string, category: string, name: string, createdAt: number) => ({ id, category, name, mime: 'application/pdf', title: '', createdAt })
+  const d = (id: string, category: string, name: string, createdAt: number) => ({ id, category, name, mime: 'application/pdf', title: '', titleEn: '', createdAt })
   const docs = [d('old', '简历', 'a.pdf', 1), d('new', '简历', 'b.pdf', 2), d('w', '简历', 'c.docx', 3), d('t', '成绩单', 't.pdf', 1)]
   assert.equal(pickDoc(f('上传简历', { kind: 'file', accept: '.pdf' }), docs)?.id, 'new')
   assert.equal(pickDoc(f('成绩单', { kind: 'file' }), docs)?.id, 't')

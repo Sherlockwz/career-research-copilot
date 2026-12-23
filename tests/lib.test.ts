@@ -5,7 +5,8 @@ import { chunks } from '../src/lib/ai.ts'
 import { officeText } from '../src/lib/docs.ts'
 import { endpointUrl, parseJson } from '../src/lib/llm.ts'
 import { attachmentLinks, parseHits, pickTools } from '../src/lib/mcp.ts'
-import { mergeExtraction, nameMismatch, newVault, resolveRef, toExtraction, vaultContext } from '../src/lib/vault.ts'
+import { fileName } from '../src/lib/match.ts'
+import { applyOps, groupsOf, identify, mergeExtraction, nameMismatch, newVault, resolveRef, toExtraction, toOps, vaultContext } from '../src/lib/vault.ts'
 
 test('接口地址怎么填都能得到正确请求', () => {
   const o = (b: string) => endpointUrl('openai', b)
@@ -77,4 +78,32 @@ test('MCP：选对只读工具、解析结果与附件', () => {
   assert.deepEqual([t.searchTool, t.searchArg, t.readTool, t.readArg], ['search', 'query', 'read_page', 'pageId'])
   assert.deepEqual(parseHits('[{"id":"p1","title":"简历","snippet":"a \\u0001b\\u0002"}]'), [{ id: 'p1', title: '简历', snippet: 'a b' }])
   assert.deepEqual(attachmentLinks('![证书](/api/attachments/abc) [x](https://evil.com/api/attachments/1)', 'https://n.com/mcp'), [{ name: '证书', url: 'https://n.com/api/attachments/abc' }])
+})
+
+test('一句话更新：引用先定位再改，删除不影响编号', () => {
+  const v = newVault('张三')
+  v.groups[0].fields = { name: '张三', phone: '1' }
+  v.groups.push({ id: 'a', type: 'award', fields: { title: '甲', date: '2024-01' } }, { id: 'b', type: 'award', fields: { title: '乙', date: '2023-01' } })
+  const out = applyOps(v, toOps({ set: { 'basic.phone': '2', 'award.1.title': '乙改' }, remove: ['award.0'], add: [{ type: 'certificate', title: '软考' }] }), '')
+  assert.deepEqual(groupsOf(v, 'award').map((g) => g.fields.title), ['乙改'])
+  assert.equal(resolveRef(v, 'basic.phone'), '2')
+  assert.equal(groupsOf(v, 'certificate').length, 1)
+  assert.equal(out.length, 4)
+})
+
+test('第一份资料决定名称与类型', () => {
+  const v = { ...newVault('新用户'), unnamed: true }
+  const ex = toExtraction({ kind: 'org', nameEn: 'Yunfan', basic: { name: '云帆', 税号: '91' }, entries: [{ type: 'x', section: '产品', title: '引擎' }] })
+  identify(v, ex)
+  mergeExtraction(v, ex, 'f')
+  assert.deepEqual([v.name, v.kind, v.nameEn, v.unnamed], ['云帆', 'org', 'Yunfan', undefined])
+  assert.equal(resolveRef(v, 'basic.creditCode'), '91')
+  assert.equal(v.groups.at(-1)!.section, '产品')
+})
+
+test('上传文件名：姓名加中英文版本，去掉非法字符', () => {
+  const d = { name: '最终版(2).PDF', title: '简历', titleEn: 'Resume' }
+  assert.equal(fileName({ name: '张三', nameEn: 'Zhang San' }, d, 'zh'), '张三_简历.pdf')
+  assert.equal(fileName({ name: '张三', nameEn: 'Zhang San' }, d, 'en'), 'Zhang San_Resume.pdf')
+  assert.equal(fileName({ name: 'A/B' }, { name: 'x.png', title: '', titleEn: '' }, 'en'), 'A B_x.png')
 })

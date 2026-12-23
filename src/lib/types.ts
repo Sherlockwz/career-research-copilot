@@ -9,17 +9,24 @@ export interface Group {
   id: string
   type: GroupType
   fields: Record<string, string>
-  /** 来源：文件名、MCP 页面名、手动 */
+  /** type 为 other 时的小标题，由模型拟定，如「资质证书」「产品」 */
+  section?: string
+  /** 来源：文件名、数据源名 */
   source?: string
 }
 
-/** 信息库：一个人（或一家公司、一个身份）的全部资料 */
+export type Kind = 'person' | 'org'
+
+/** 一个用户：某个人，或一家公司、一个机构 */
 export interface Vault {
   id: string
   name: string
+  kind: Kind
+  /** 英文名或拼音，用于英文文件名 */
+  nameEn?: string
+  /** 名称还没定，等第一份资料来命名 */
+  unnamed?: boolean
   groups: Group[]
-  /** 这个信息库允许查询的 MCP 数据源。按库绑定，避免用 A 的笔记填 B 的表 */
-  mcpIds: string[]
   createdAt: number
   updatedAt: number
 }
@@ -28,7 +35,7 @@ export type DocStatus = 'pending' | 'parsing' | 'done' | 'error' | 'stored'
 
 export interface Conflict { key: string; current: string; incoming: string }
 
-/** 信息库里的原始文件，blob 存在 IndexedDB，填表时可直接作为附件上传 */
+/** 用户资料里的原始文件，blob 存在 IndexedDB，填表时可直接作为附件上传 */
 export interface Doc {
   id: string
   vaultId: string
@@ -38,19 +45,24 @@ export interface Doc {
   hash: string
   blob: Blob
   category: string
+  /** 文件的中英文短名，如「简历」/「Resume」，与姓名组成上传用的文件名 */
   title: string
+  titleEn?: string
   status: DocStatus
   error?: string
   conflicts?: Conflict[]
-  /** 文件上的姓名与信息库不一致时，先存在这里等用户确认 */
+  /** 文件上的姓名与用户资料不一致时，先存在这里等用户确认 */
   held?: Extraction
   createdAt: number
 }
 export type DocMeta = Omit<Doc, 'blob'>
 
 export interface Extraction {
+  kind: Kind
   category: string
   title: string
+  titleEn: string
+  nameEn: string
   groups: Omit<Group, 'id' | 'source'>[]
 }
 
@@ -81,7 +93,11 @@ export interface PageField {
 export interface PageInfo {
   /** 本次加载的标识，刷新后会变 */
   load: number
-  host: string; path: string; title: string; heading: string }
+  host: string
+  path: string
+  title: string
+  heading: string
+}
 
 /** 随填写一并交给页面脚本，用户改动字段时原样带回 */
 export interface Track { fieldId: string; sig: string; label: string; ref?: string }
@@ -91,7 +107,7 @@ export interface FillPlan {
   fieldId: string
   value?: string
   docId?: string
-  /** 信息库引用，如 basic.email、education.0.school；AI 撰写的内容没有引用 */
+  /** 用户资料引用，如 basic.email、education.0.school；AI 撰写的内容没有引用 */
   ref?: string
   confidence: number
   by: 'memory' | 'rule' | 'ai' | 'mcp'
@@ -111,10 +127,12 @@ export interface FillResult {
 
 // ---- 设置 ----
 export type Protocol = 'openai' | 'anthropic'
-export interface Endpoint { baseUrl: string; apiKey: string; model: string }
-export interface ModelSettings { active: Protocol; openai: Endpoint; anthropic: Endpoint }
+/** 一个接口地址，可以挂多个模型 */
+export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[] }
+/** active 为 `${providerId}|${model}` */
+export interface ModelSettings { active: string; providers: Provider[] }
 
-export type TaskKind = 'fill' | 'parse' | 'mcp' | 'analyze' | 'test'
+export type TaskKind = 'fill' | 'parse' | 'edit' | 'mcp' | 'analyze' | 'test'
 export interface UsageEntry {
   at: number
   task: TaskKind
@@ -126,8 +144,14 @@ export interface UsageEntry {
   output: number
 }
 
-export interface McpServer {
+/** 数据源，属于某个用户。web 为普通网页，正文缓存在 text */
+export interface Source {
   id: string
+  vaultId: string
+  kind: 'mcp' | 'web'
+  text?: string
+  /** 最近一次读取或整理的时间 */
+  at?: number
   name: string
   url: string
   token: string
@@ -140,5 +164,8 @@ export interface McpServer {
   tools: string[]
 }
 
-/** 页面上被用户改过的值，等待存入信息库 */
+/** 页面上被用户改过的值，等待存入用户资料 */
 export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; vaultId: string }
+
+/** 网页里的填写窗口要做什么 */
+export interface WidgetRequest { mode: 'fill' | 'pick'; go?: boolean; field?: PageField; at: number }

@@ -1,5 +1,5 @@
 // 字段概念表：标准键 ↔ 中英文写法。匹配、解析结果归一化和管理界面都以此为准。
-import type { GroupType } from './types.ts'
+import type { GroupType, Kind } from './types.ts'
 import { norm } from './text.ts'
 
 export interface Concept {
@@ -109,6 +109,31 @@ export const CONCEPTS: Concept[] = [
   c('other', 'issuer', '颁发机构', /颁发|授予|发证|issu/, true),
 ]
 
+/** 公司、机构用的基本信息。name 是公司名而不是人名 */
+export const ORG_CONCEPTS: Concept[] = [
+  c('basic', 'nameEn', '英文名称', /英文(名|全称)|(company|business) name in english/),
+  c('basic', 'creditCode', '统一社会信用代码', /信用代码|营业执照(号|编号)|注册号|税号|纳税人识别号|registration (no|number)|tax (id|number)|\bein\b/),
+  c('basic', 'legalPerson', '法定代表人', /法人|法定代表人|legal representative/),
+  c('basic', 'capital', '注册资本', /注册资(本|金)|registered capital/),
+  c('basic', 'founded', '成立日期', /成立(日期|时间|年)|founded|incorporat|established/),
+  c('basic', 'scope', '经营范围', /经营范围|主营业务|business scope/),
+  c('basic', 'industry', '所属行业', /行业|industry|sector/),
+  c('basic', 'size', '人员规模', /规模|员工(人)?数|人数|company size|employees/),
+  c('basic', 'bank', '开户银行', /开户(行|银行)|bank name/),
+  c('basic', 'bankAccount', '银行账号', /(银行|对公)?账(号|户)|bank account/),
+  c('basic', 'contactTitle', '联系人职位', /职位|职务|job title/),
+  c('basic', 'contactName', '联系人', /联系人|经办人|负责人|^姓名$|contact (name|person)|your name|full name/),
+  c('basic', 'phone', '联系电话', /电话|手机|联系方式|phone|mobile|\btel\b/),
+  c('basic', 'email', '邮箱', /邮箱|电子邮件|e-?mail( address)?/),
+  c('basic', 'homepage', '官网', /官网|网站|网址|website|home ?page|\burl\b/),
+  c('basic', 'regAddress', '注册地址', /注册地(址)?|registered address/),
+  c('basic', 'address', '办公地址', /地址|address/),
+  c('basic', 'postcode', '邮编', /邮(政)?编(码)?|post(al)? ?code|\bzip\b/),
+  c('basic', 'summary', '简介', /(公司|企业|单位|机构)?(简介|介绍|概况)|about|description/),
+  c('basic', 'name', '名称', /(公司|企业|单位|机构|组织|商户|店铺|供应商|客户)(全称|名称|名)?$|^(全称|名称)$|company|organi[sz]ation|business name|legal name|employer/),
+]
+export const conceptsFor = (kind: Kind) => (kind === 'org' ? ORG_CONCEPTS : CONCEPTS)
+
 export const TYPE_LABEL: Record<GroupType, string> = {
   basic: '基本信息', education: '教育经历', work: '工作经历', internship: '实习经历', project: '项目经历',
   research: '科研经历', award: '获奖荣誉', certificate: '证书证明', publication: '论文成果', language: '语言能力',
@@ -137,7 +162,8 @@ export function sectionType(s: string): GroupType | null {
 }
 
 /** 界面与提示词里给键取中文名；自定义标签原样返回 */
-export function keyLabel(type: GroupType, key: string): string {
+export function keyLabel(type: GroupType, key: string, kind: Kind = 'person'): string {
+  if (kind === 'org' && type === 'basic') return ORG_CONCEPTS.find((x) => x.key === key)?.zh ?? key
   const t = type === 'internship' ? 'work' : type
   return (
     CONCEPTS.find((x) => x.key === key && x.type === t) ??
@@ -165,8 +191,11 @@ export const TEMPLATE: Record<GroupType, string[]> = {
 }
 
 /** 把「微信号」「WeChat」之类归一成标准键；认不出就保留原标签 */
-export function canonicalKey(type: GroupType, label: string): string {
+export function canonicalKey(type: GroupType, label: string, kind: Kind = 'person'): string {
   const raw = label.trim()
+  if (kind === 'org' && type === 'basic') {
+    return ORG_CONCEPTS.find((k) => k.key === raw || norm(k.zh) === norm(raw))?.key ?? (raw.length > 8 ? raw : ORG_CONCEPTS.find((k) => k.re.test(raw.toLowerCase()))?.key ?? raw)
+  }
   if (/^(question|answer)$/.test(raw)) return raw
   const t = type === 'internship' ? 'work' : type
   const known = (k: Concept) => k.type === t || (k.type === 'other' && type !== 'basic')
@@ -181,3 +210,6 @@ export function canonicalKey(type: GroupType, label: string): string {
 /** 说的是别人，不是本人 */
 export const QUALIFIED =
   /紧急|父|母|配偶|家长|监护|推荐人|导师|证明人|领队|队长|负责人|内推|介绍人|公司(邮箱|电话|地址)|单位(电话|地址)|emergency|referee|reference|referr|parent|father|mother|spouse|guardian|supervisor|manager/i
+
+/** 公司填表时，只有这些才算「别人」 */
+export const QUALIFIED_ORG = /紧急|父|母|配偶|家长|推荐人|证明人|emergency|referee|referr/i

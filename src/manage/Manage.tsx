@@ -1,33 +1,41 @@
+// 资料页：左边选用户，右边是这个用户的一整页档案；模型、用量、备份收在左下角
 import { useEffect, useState } from 'react'
-import { Icon } from '../ui/kit.tsx'
-import { VaultPage } from './VaultPage.tsx'
-import { SourcePage } from './SourcePage.tsx'
-import { ModelPage } from './ModelPage.tsx'
-import { DataPage } from './DataPage.tsx'
+import { createVault, listVaults } from '../lib/db.ts'
+import { getActiveVault, setActiveVault } from '../lib/store.ts'
+import { Avatar, Icon, useLive } from '../ui/kit.tsx'
+import { Dossier } from './Dossier.tsx'
+import { Backup, Models, Usage } from './Settings.tsx'
 
-const TABS = [
-  ['vault', '信息库', 'user', VaultPage],
-  ['source', '数据源', 'plug', SourcePage],
-  ['model', '模型与用量', 'chip', ModelPage],
-  ['data', '备份与记忆', 'box', DataPage],
-] as const
+const PAGES = { model: ['模型', 'chip', Models], usage: ['用量', 'bars', Usage], backup: ['备份', 'box', Backup] } as const
+type Page = keyof typeof PAGES
+const read = (): Page | '' => { const h = location.hash.slice(1); return h in PAGES ? (h as Page) : '' }
 
 export function Manage() {
-  const read = () => TABS.find(([id]) => id === location.hash.slice(1)) ?? TABS[0]
-  const [tab, set] = useState<(typeof TABS)[number]>(read)
+  const [page, setPage] = useState(read)
+  const vaults = useLive(listVaults, [])
+  const active = useLive(getActiveVault, [])
   useEffect(() => {
-    const h = () => set(read())
+    const h = () => { setPage(read()); scrollTo(0, 0) }
     addEventListener('hashchange', h)
     return () => removeEventListener('hashchange', h)
   }, [])
-  const Page = tab[3]
+  if (!vaults || active === undefined) return null
+  const vault = vaults.find((v) => v.id === active) ?? vaults[0]
+  const pick = async (id: string) => { await setActiveVault(id); location.hash = '' }
+  // 空白用户已经有一个时直接用它，不重复新建
+  const create = async () => pick((vaults.find((v) => v.unnamed) ?? (await createVault())).id)
+  const Body = page ? PAGES[page][2] : null
   return (
     <div className="m">
-      <nav className="m-nav" aria-label="主导航">
+      <nav className="rail" aria-label="用户与设置">
         <div className="brand"><img src="icons/128.png" alt="" />智填</div>
-        {TABS.map(([id, label, icon]) => <button key={id} aria-current={id === tab[0] ? 'page' : undefined} onClick={() => { location.hash = id }}><Icon n={icon} />{label}</button>)}
+        <div className="rail-list">
+          {vaults.map((v) => <button key={v.id} aria-current={!page && v.id === vault?.id ? 'page' : undefined} onClick={() => void pick(v.id)}><Avatar id={v.id} name={v.unnamed ? '' : v.name} /><span className="clip">{v.name}</span></button>)}
+          <button className="quiet" onClick={() => void create()}><i className="slot"><Icon n="plus" /></i>新建用户</button>
+        </div>
+        <div className="rail-foot">{(Object.keys(PAGES) as Page[]).map((p) => <button key={p} className="quiet" aria-current={p === page ? 'page' : undefined} onClick={() => { location.hash = p }}><i className="slot"><Icon n={PAGES[p][1]} /></i>{PAGES[p][0]}</button>)}</div>
       </nav>
-      <main className="m-main"><Page /></main>
+      <main className="page">{Body ? <Body /> : <Dossier key={vault?.id ?? 'none'} vault={vault} />}</main>
     </div>
   )
 }

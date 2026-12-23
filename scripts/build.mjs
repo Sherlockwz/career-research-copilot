@@ -20,7 +20,7 @@ await build({
     chunkSizeWarningLimit: 1500,
     watch,
     rollupOptions: {
-      input: { panel: 'panel.html', manage: 'manage.html', background: 'src/background.ts' },
+      input: { widget: 'widget.html', manage: 'manage.html', background: 'src/background.ts' },
       output: {
         entryFileNames: (c) => (c.name === 'background' ? 'background.js' : 'assets/[name]-[hash].js'),
       },

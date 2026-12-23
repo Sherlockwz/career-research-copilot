@@ -1,6 +1,6 @@
 // 极简 MCP 客户端（Streamable HTTP）。只调用搜索与读取两类工具，由程序而非模型驱动，省 token 也避免误写。
-import type { McpServer } from './types.ts'
-import { getMcp, saveMcp } from './store.ts'
+import type { Source } from './types.ts'
+import { getSources, saveSource } from './store.ts'
 import { uid } from './vault.ts'
 
 interface Tool { name: string; description?: string; inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] }; annotations?: { readOnlyHint?: boolean } }
@@ -10,7 +10,7 @@ export class NeedsLogin extends Error {}
 const sessions = new Map<string, string>()
 let seq = 0
 
-async function rpc(s: McpServer, method: string, params: unknown, notify = false): Promise<any> {
+async function rpc(s: Source, method: string, params: unknown, notify = false): Promise<any> {
   const h: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
   if (method !== 'initialize') h['mcp-protocol-version'] = '2025-06-18'
   if (s.token) h.authorization = `Bearer ${s.token}`
@@ -36,14 +36,14 @@ async function rpc(s: McpServer, method: string, params: unknown, notify = false
   return m.result
 }
 
-async function open(s: McpServer) {
+async function open(s: Source) {
   if (sessions.has(s.id)) return
-  await rpc(s, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'zhitian', version: '1.0.0' } })
+  await rpc(s, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'zhitian', version: chrome.runtime.getManifest().version } })
   await rpc(s, 'notifications/initialized', {}, true)
   if (!sessions.has(s.id)) sessions.set(s.id, '')
 }
 
-async function call(s: McpServer, name: string, args: unknown): Promise<string> {
+async function call(s: Source, name: string, args: unknown): Promise<string> {
   let live = await fresh(s)
   await open(live)
   let res: any
@@ -61,7 +61,7 @@ async function call(s: McpServer, name: string, args: unknown): Promise<string> 
 }
 
 /** 从工具列表里认出「搜索」和「读取」。只考虑没有声明会写入的工具 */
-export function pickTools(tools: Tool[]): Pick<McpServer, 'searchTool' | 'searchArg' | 'readTool' | 'readArg' | 'tools'> {
+export function pickTools(tools: Tool[]): Pick<Source, 'searchTool' | 'searchArg' | 'readTool' | 'readArg' | 'tools'> {
   const safe = tools.filter((t) => t.annotations?.readOnlyHint !== false && !/create|update|delete|write|append|replace|add|move|trash|send/i.test(t.name))
   const props = (t: Tool) => Object.keys(t.inputSchema?.properties ?? {})
   const only = (t: Tool, arg: string) => (t.inputSchema?.required ?? []).every((r) => r === arg)
@@ -70,23 +70,24 @@ export function pickTools(tools: Tool[]): Pick<McpServer, 'searchTool' | 'search
     return cands.sort((a, b) => a.t.name.length - b.t.name.length)[0]
   }
   const s = find(/search|query|find/i, /^(query|q|keywords?|text|search)$/i)
-  const r = find(/^(read|fetch|get)$|(read|fetch|get|retrieve).*(page|doc|note|content|file)/i, /^(page_?id|id|doc_?id|document_?id|file_?id|url|uri|ref|path)$/i)
+  const r = find(/(^|[-_])(read|fetch|get)$|(read|fetch|get|retrieve).*(page|doc|note|content|file)/i, /^(page_?id|id|doc_?id|document_?id|file_?id|url|uri|ref|path)$/i)
   return { searchTool: s?.t.name ?? '', searchArg: s?.arg ?? '', readTool: r?.t.name ?? '', readArg: r?.arg ?? '', tools: safe.map((t) => t.name) }
 }
 
-export async function connect(name: string, url: string, token: string, id: string = uid(), oauth?: McpServer['oauth']): Promise<McpServer> {
-  const s: McpServer = { id, name: name || new URL(url).hostname, url, token, oauth, searchTool: '', searchArg: '', readTool: '', readArg: '', tools: [] }
+export async function connect(vaultId: string, name: string, url: string, token: string, oauth?: Source['oauth']): Promise<Source> {
+  const id = uid()
+  const s: Source = { id, vaultId, kind: 'mcp', name: name || new URL(url).hostname, url, token, oauth, searchTool: '', searchArg: '', readTool: '', readArg: '', tools: [] }
   sessions.delete(id)
   await open(s)
   const { tools } = await rpc(s, 'tools/list', {})
   Object.assign(s, pickTools(tools ?? []))
   if (!s.searchTool) throw new Error('这个 MCP 服务没有可用的搜索工具')
-  await saveMcp(s)
+  await saveSource(s)
   return s
 }
 
 // ---- 搜索与读取 ----
-export interface McpHit { server: McpServer; id: string; title: string; snippet: string }
+export interface McpHit { server: Source; id: string; title: string; snippet: string }
 
 const clean = (s: unknown) => String(s ?? '').replace(/[\u0001\u0002]/g, '').replace(/\s+/g, ' ').trim()
 
@@ -101,7 +102,7 @@ export function parseHits(text: string): Omit<McpHit, 'server'>[] {
   }))
 }
 
-export async function search(s: McpServer, query: string): Promise<McpHit[]> {
+export async function search(s: Source, query: string): Promise<McpHit[]> {
   return parseHits(await call(s, s.searchTool, { [s.searchArg]: query })).map((h) => ({ ...h, server: s }))
 }
 
@@ -120,7 +121,7 @@ export function attachmentLinks(markdown: string, serverUrl: string): { name: st
   }
   return [...out].map(([url, name]) => ({ url, name }))
 }
-export async function download(s: McpServer, link: { name: string; url: string }): Promise<File> {
+export async function download(s: Source, link: { name: string; url: string }): Promise<File> {
   const live = await fresh(s)
   const r = await fetch(link.url, { headers: live.token ? { authorization: `Bearer ${live.token}` } : {}, credentials: 'omit' })
   if (!r.ok) throw new Error(`下载 ${link.name} 失败（${r.status}）`)
@@ -140,7 +141,7 @@ async function json(url: string, init?: RequestInit) {
   return r.json()
 }
 
-export async function login(url: string): Promise<{ token: string; oauth: McpServer['oauth'] }> {
+export async function login(url: string): Promise<{ token: string; oauth: Source['oauth'] }> {
   const u = new URL(url)
   const probe = await fetch(url, { method: 'POST', credentials: 'omit', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => null)
   const metaUrl = probe?.headers.get('www-authenticate')?.match(/resource_metadata="([^"]+)"/)?.[1] ?? `${u.origin}/.well-known/oauth-protected-resource${u.pathname}`
@@ -178,16 +179,16 @@ async function exchange(tokenEndpoint: string, clientId: string, params: Record<
 }
 
 // 刷新令牌通常只能用一次，多个页面同时刷新要排队，并先看别人是否已经刷新过
-const refresh = (s: McpServer) => navigator.locks.request(`zhitian-oauth-${s.id}`, async () => {
-  const cur = (await getMcp()).find((x) => x.id === s.id) ?? s
+const refresh = (s: Source) => navigator.locks.request(`zhitian-oauth-${s.id}`, async () => {
+  const cur = (await getSources()).find((x) => x.id === s.id) ?? s
   if (cur.token !== s.token || !cur.oauth?.refreshToken) return cur
   const t = await exchange(cur.oauth.tokenEndpoint, cur.oauth.clientId, { grant_type: 'refresh_token', refresh_token: cur.oauth.refreshToken })
-    .catch(() => { throw new Error(`「${s.name}」的授权已过期，请在数据源页面重新连接`) })
+    .catch(() => { throw new Error(`「${s.name}」的授权已过期，请删除后重新连接`) })
   const next = { ...cur, ...t }
-  await saveMcp(next)
+  await saveSource(next)
   return next
 })
-async function fresh(s: McpServer): Promise<McpServer> {
-  const cur = (await getMcp()).find((x) => x.id === s.id) ?? s
+async function fresh(s: Source): Promise<Source> {
+  const cur = (await getSources()).find((x) => x.id === s.id) ?? s
   return cur.oauth && cur.oauth.expiresAt < Date.now() + 60_000 ? refresh(cur) : cur
 }
