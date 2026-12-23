@@ -1,30 +1,33 @@
 {
-  "name": "career-research-copilot",
-  "version": "0.1.2",
-  "description": "求职/科研助手 Chrome 插件：简历解析、自动预填、页面扫描与匹配/套词建议",
+  "name": "smart-form-filler",
+  "version": "1.0.0",
+  "private": true,
+  "description": "智填：带多信息库、文件解析与 MCP 数据源的浏览器表单自动填写助手",
   "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/*.test.mjs",
-    "preview": "vite preview"
+    "dev": "node scripts/build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "test": "node --test --test-timeout=20000 tests/*.test.ts",
+    "test:e2e": "node tests/e2e/run.mjs",
+    "package": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "pdfjs-dist": "^4.7.76",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "fflate": "^0.8.4",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@crxjs/vite-plugin": "^2.0.0-beta.28",
-    "@types/chrome": "^0.0.279",
-    "@types/node": "^22.20.1",
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.3",
-    "autoprefixer": "^10.4.20",
-    "postcss": "^8.4.49",
-    "tailwindcss": "^3.4.15",
-    "typescript": "^5.6.3",
-    "vite": "^5.4.11"
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
   }
 }

@@ -1,0 +1,183 @@
+// 字段概念表：标准键 ↔ 中英文写法。匹配、解析结果归一化和管理界面都以此为准。
+import type { GroupType } from './types.ts'
+import { norm } from './text.ts'
+
+export interface Concept {
+  key: string
+  type: GroupType
+  zh: string
+  re: RegExp
+  /** 只有处于对应区块（教育经历、工作经历……）里才成立的通用词 */
+  generic?: boolean
+}
+
+const c = (type: GroupType, key: string, zh: string, re: RegExp, generic = false): Concept => ({ type, key, zh, re, generic })
+
+// 顺序即优先级：越具体越靠前。正则作用于「小写、保留空格」的标签文本
+export const CONCEPTS: Concept[] = [
+  // 基本信息
+  c('basic', 'nameEn', '英文名', /英文(姓)?名|姓名拼音|拼音|english name|name in english/),
+  c('basic', 'lastName', '姓', /^姓(氏)?$|last ?name|family ?name|surname/),
+  c('basic', 'firstName', '名', /^名(字)?$|first ?name|given ?name|forename/),
+  c('basic', 'phoneCode', '手机区号', /区号|国家代码|country ?code|dial(ing)? ?code|phone ?code/),
+  c('basic', 'email', '邮箱', /邮箱|电子邮件|邮件地址|e-?mail( address)?/),
+  c('basic', 'phone', '手机号', /手机|联系电话|电话号?码?$|联系方式|移动电话|phone|mobile|\btel\b|telephone|cell/),
+  c('basic', 'gender', '性别', /性别|gender|\bsex\b/),
+  c('basic', 'birthday', '出生日期', /出生(日期|年月|时间)|生日|birth ?(day|date)|date of birth|\bdob\b/),
+  c('basic', 'age', '年龄', /年龄|周岁|\bage\b/),
+  c('basic', 'idType', '证件类型', /证件(类型|类别|种类)|id ?type|document type/),
+  c('basic', 'idNumber', '证件号码', /身份证|证件号|id ?(card|number|no\b)|national id/),
+  c('basic', 'passport', '护照号', /护照|passport/),
+  c('basic', 'nationality', '国籍', /国籍|nationality|citizenship/),
+  c('basic', 'ethnicity', '民族', /民族|ethnic/),
+  c('basic', 'politics', '政治面貌', /政治面貌|political/),
+  c('basic', 'marriage', '婚姻状况', /婚姻|婚否|marital/),
+  c('basic', 'nativePlace', '籍贯', /籍贯|native place|出生地|place of birth/),
+  c('basic', 'hukou', '户口所在地', /户口|户籍|hukou/),
+  c('basic', 'height', '身高', /身高|height/),
+  c('basic', 'weight', '体重', /体重|weight/),
+  c('basic', 'wechat', '微信号', /微信|wechat|weixin/),
+  c('basic', 'qq', 'QQ', /\bqq\b|qq号/),
+  c('basic', 'github', 'GitHub', /github/),
+  c('basic', 'linkedin', 'LinkedIn', /linkedin|领英/),
+  c('basic', 'homepage', '个人主页', /个人(主页|网站|网址)|博客|作品集|home ?page|personal (web)?site|website|portfolio|blog/),
+  c('basic', 'postcode', '邮编', /邮(政)?编(码)?|post(al)? ?code|\bzip\b/),
+  c('basic', 'expectedSalary', '期望薪资', /(期望|意向|expected|desired).{0,6}(薪|工资|salary|compensation)/),
+  c('basic', 'expectedCity', '期望城市', /(期望|意向|目标|preferred|desired).{0,6}(城市|地点|地区|city|location)/),
+  c('basic', 'availableDate', '到岗时间', /到岗|入职时间|可入职|available (from|date)|start working|earliest start/),
+  c('basic', 'address', '通讯地址', /(通讯|联系|家庭|居住|详细|收货|邮寄|现住)(地)?址|^地址$|street|address/),
+  c('basic', 'province', '省份', /^省(份)?$|所在省|province|^state$/),
+  c('basic', 'city', '现居城市', /现居|所在(城市|地)|居住(城市|地)|常住|^城市$|current (city|location)|^city$|^location$/),
+  c('basic', 'country', '国家/地区', /^国家|所在国|国家.?地区|^country/),
+  c('basic', 'summary', '自我介绍', /自我(介绍|评价|描述)|个人(简介|介绍|评价|总结|优势)|self.?(intro|evaluation|description)|about (you|me|yourself)|\bbio\b|personal (summary|statement)/),
+  c('basic', 'hobbies', '兴趣爱好', /兴趣|爱好|特长|hobb/),
+  c('basic', 'name', '姓名', /姓名|真实姓名|名字|称呼|联系人$|full ?name|your ?name|legal name|^name$|applicant name/),
+
+  // 教育
+  c('education', 'school', '学校', /学校|院校|毕业院|就读(于|单位)|大学名|university|college|school|institution/),
+  c('education', 'department', '学院', /学院|院系|系别|department|faculty/),
+  c('education', 'degreeType', '学习形式', /学习形式|是否全日制|培养方式|study mode/),
+  c('education', 'degree', '学历', /学历|学位|degree|education level|qualification/),
+  c('education', 'major', '专业', /专业|major|field of study|discipline|程序.?方向/),
+  c('education', 'gpa', 'GPA', /\bgpa\b|绩点|平均分|成绩$/),
+  c('education', 'rank', '专业排名', /排名|\brank/),
+  c('education', 'courses', '主修课程', /课程|course/),
+  c('education', 'startDate', '入学时间', /入学|enrol/),
+  c('education', 'endDate', '毕业时间', /毕业(时间|日期|年)|graduat/),
+  c('education', 'studentId', '学号', /学号|student (id|no|number)/),
+  c('education', 'advisor', '导师', /导师|advisor|supervisor/),
+
+  // 工作 / 实习（work 与 internship 共用键）
+  c('work', 'organization', '公司/单位', /公司|单位|雇主|企业|实习(单位|机构)|company|employer|organi[sz]ation/),
+  c('work', 'role', '职位', /职位|职务|岗位|担任|job title|position|\btitle\b|\brole\b/),
+  c('work', 'department', '部门', /部门|department|team/),
+  c('work', 'description', '工作内容', /(工作|实习)(内容|描述|职责|经历描述|业绩)|responsibilit|job description/),
+  c('work', 'reference', '证明人', /证明人/),
+
+  // 项目 / 科研
+  c('project', 'title', '项目名称', /项目名|project (name|title)|^project$/),
+  c('project', 'role', '项目角色', /项目(角色|职责|职务)|project role/),
+  c('project', 'link', '项目链接', /项目(链接|地址|网址)|project (url|link)/),
+  c('project', 'description', '项目描述', /项目(描述|介绍|内容|简介|成果)|project description/),
+  c('research', 'title', '课题名称', /课题|研究(题目|项目)/),
+
+  // 奖项 / 证书 / 论文 / 语言 / 技能 / 家庭
+  c('award', 'title', '奖项名称', /(获奖|奖项|奖励|荣誉|竞赛|奖学金)(名称|经历|情况)?|award|honou?r|scholarship/),
+  c('award', 'date', '获奖时间', /获奖(时间|日期)|date awarded/),
+  c('award', 'level', '奖项级别', /(获奖|奖项|奖励)?(级别|等级)|award level/),
+  c('certificate', 'title', '证书名称', /证书(名|$)|资格证|certificat|licen[sc]e/),
+  c('certificate', 'number', '证书编号', /证书(编号|号)/),
+  c('publication', 'title', '论文题目', /论文|发表|publication|paper title/),
+  c('publication', 'venue', '期刊/会议', /期刊|会议名|journal|conference|venue/),
+  c('publication', 'authors', '作者', /作者|author/),
+  c('language', 'language', '语种', /语种|外语|语言(名称|种类|$)|^languages?$/),
+  c('language', 'level', '语言水平', /(语言|外语|英语)(水平|能力|等级|成绩)|四六级|cet|toefl|ielts|雅思|托福|proficiency/),
+  c('skill', 'items', '技能', /技能|skill|擅长|技术栈/),
+  c('family', 'name', '家属姓名', /(家庭成员|家属|亲属)(姓名)?/),
+  c('family', 'relation', '关系', /与本人关系|关系$|relationship/),
+
+  // 需要区块语境的通用词
+  c('other', 'startDate', '开始时间', /开始|起始|^从$|\bstart|^from$|begin/, true),
+  c('other', 'endDate', '结束时间', /结束|截止|终止|至今|^至$|^到$|\bend\b|end ?date|^to$|finish/, true),
+  c('other', 'date', '时间', /时间|日期|年月|\bdate\b|period|duration/, true),
+  c('other', 'description', '描述', /描述|说明|内容|职责|详情|description|details|summary/, true),
+  c('other', 'title', '名称', /名称|标题|\bname\b|title/, true),
+  c('other', 'city', '地点', /地点|城市|location|city/, true),
+  c('other', 'link', '链接', /链接|网址|url|link/, true),
+  c('other', 'level', '级别', /级别|等级|level/, true),
+  c('other', 'role', '角色', /角色|role/, true),
+  c('other', 'issuer', '颁发机构', /颁发|授予|发证|issu/, true),
+]
+
+export const TYPE_LABEL: Record<GroupType, string> = {
+  basic: '基本信息', education: '教育经历', work: '工作经历', internship: '实习经历', project: '项目经历',
+  research: '科研经历', award: '获奖荣誉', certificate: '证书证明', publication: '论文成果', language: '语言能力',
+  skill: '技能', family: '家庭成员', qa: '常用问答', other: '其他信息',
+}
+
+const SECTION_RE: [GroupType, RegExp][] = [
+  ['family', /家庭|家属|亲属|family/],
+  ['education', /教育|学历|学业|就读|education|academic background/],
+  ['internship', /实习|internship/],
+  ['research', /科研|研究经历|课题|research/],
+  ['project', /项目|project/],
+  ['award', /获奖|奖项|奖励|荣誉|竞赛|award|honou?r/],
+  ['certificate', /证书|资格|certificat|licen/],
+  ['publication', /论文|著作|发表|publication/],
+  ['language', /语言能力|外语|languages?/],
+  ['skill', /技能|skill/],
+  ['work', /工作经[历验]|任职|从业|职业经历|(work|professional|employment) ?(experience|history)?|experience/],
+  ['basic', /基本信息|个人信息|联系(方式|信息)|求职意向|basic|personal (info|detail)|contact/],
+]
+export function sectionType(s: string): GroupType | null {
+  const t = s.toLowerCase()
+  // 「实习生申请表」是整张表的标题，不代表区块
+  if (/申请|登记|报名|招聘|投递|application|registration|\bapply\b/.test(t)) return null
+  return SECTION_RE.find(([, re]) => re.test(t))?.[0] ?? null
+}
+
+/** 界面与提示词里给键取中文名；自定义标签原样返回 */
+export function keyLabel(type: GroupType, key: string): string {
+  const t = type === 'internship' ? 'work' : type
+  return (
+    CONCEPTS.find((x) => x.key === key && x.type === t) ??
+    CONCEPTS.find((x) => x.key === key && x.type === 'other') ??
+    CONCEPTS.find((x) => x.key === key)
+  )?.zh ?? key
+}
+
+/** 各类型新增时默认给出的空字段 */
+export const TEMPLATE: Record<GroupType, string[]> = {
+  basic: ['name', 'phone', 'email', 'gender', 'birthday', 'city'],
+  education: ['school', 'degree', 'major', 'startDate', 'endDate', 'gpa'],
+  work: ['organization', 'role', 'startDate', 'endDate', 'description'],
+  internship: ['organization', 'role', 'startDate', 'endDate', 'description'],
+  project: ['title', 'role', 'startDate', 'endDate', 'description'],
+  research: ['title', 'role', 'startDate', 'endDate', 'description'],
+  award: ['title', 'level', 'date', 'issuer'],
+  certificate: ['title', 'number', 'date', 'issuer'],
+  publication: ['title', 'authors', 'venue', 'date', 'link'],
+  language: ['language', 'level'],
+  skill: ['items'],
+  family: ['name', 'relation', 'phone', 'organization'],
+  qa: ['question', 'answer'],
+  other: ['title', 'description'],
+}
+
+/** 把「微信号」「WeChat」之类归一成标准键；认不出就保留原标签 */
+export function canonicalKey(type: GroupType, label: string): string {
+  const raw = label.trim()
+  if (/^(question|answer)$/.test(raw)) return raw
+  const t = type === 'internship' ? 'work' : type
+  const known = (k: Concept) => k.type === t || (k.type === 'other' && type !== 'basic')
+  const direct = CONCEPTS.find((k) => known(k) && (k.key === raw || norm(k.zh) === norm(raw)))
+  if (direct) return direct.key
+  if (TEMPLATE[type].includes(raw)) return raw
+  // 带限定词的（紧急联系人电话）不能并进本人字段
+  if (QUALIFIED.test(raw) || raw.length > 8) return raw
+  return CONCEPTS.find((k) => k.type === t && k.re.test(raw.toLowerCase()))?.key ?? raw
+}
+
+/** 说的是别人，不是本人 */
+export const QUALIFIED =
+  /紧急|父|母|配偶|家长|监护|推荐人|导师|证明人|领队|队长|负责人|内推|介绍人|公司(邮箱|电话|地址)|单位(电话|地址)|emergency|referee|reference|referr|parent|father|mother|spouse|guardian|supervisor|manager/i

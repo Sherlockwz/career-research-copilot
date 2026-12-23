@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>星河科技 2027 校园招聘 - 在线申请</title>
+<style>body{font:14px sans-serif;max-width:760px;margin:20px auto}.row{margin:10px 0}.hp{position:absolute;left:-9999px}.sel{border:1px solid #999;width:200px;padding:4px}.drop{position:absolute;background:#fff;border:1px solid #999}.drop[hidden]{display:none}</style>
+<form action="/submitted" method="post" id="f">
+<h1>实习生申请表</h1>
+<input type="search" name="q" placeholder="搜索职位">
+<h2>基本信息</h2>
+<div class="row"><label for="n">姓名 <i>*</i></label><input id="n" name="x1" required></div>
+<div class="row"><span>手机号码</span><div><input id="phone" name="x2" maxlength="11"></div></div>
+<div class="row"><div>电子邮箱：</div><input id="mail" name="x3"></div>
+<div class="row"><p>性别</p><label><input type="radio" name="g" value="1">男</label><label><input type="radio" name="g" value="2">女</label></div>
+<div class="row"><label for="bd">出生日期</label><input id="bd" type="date"></div>
+<table><tr><td>籍贯</td><td><input id="np"></td><td>政治面貌</td><td><select id="pol"><option value="">请选择</option><option>群众</option><option>共青团员</option><option>中共党员</option></select></td></tr></table>
+<div class="row"><label for="wx">微信号</label><input id="wx"></div>
+<div class="row"><label for="pp">护照号码</label><input id="pp"></div>
+<div class="row"><label for="ctl">个人主页</label><input id="ctl"></div>
+<h2>紧急联系人</h2>
+<div class="row"><label for="en">姓名</label><input id="en"></div>
+<div class="row"><label for="ep">手机</label><input id="ep"></div>
+<h2>教育经历</h2>
+<div class="edu"><div class="row"><label>学校名称</label><input id="s1"></div><div class="row"><label>学历</label><select id="d1"><option value="">请选择</option><option>大学本科</option><option>硕士研究生</option></select></div><div class="row"><label>就读时间</label><input id="a1" type="month"><span>至</span><input id="b1" type="month"></div></div>
+<div class="edu"><div class="row"><label>学校名称</label><input id="s2"></div><div class="row"><label>学历</label><select id="d2"><option value="">请选择</option><option>大学本科</option><option>硕士研究生</option></select></div><div class="row"><label>就读时间</label><input id="a2" type="month"><span>至</span><input id="b2" type="month"></div></div>
+<h2>其他</h2>
+<div class="row"><label>意向工作地</label><div class="my-select-wrapper sel" id="combo"><span class="selection-item"></span><input readonly placeholder="请选择" style="border:0;width:90%"></div><div class="drop" hidden id="drop"><div role="option">北京</div><div role="option">上海</div><div role="option">深圳</div></div></div>
+<div class="row"><p>是否接受调剂</p><label><input type="radio" name="adj">是</label><label><input type="radio" name="adj">否</label></div>
+<div class="row"><label for="why">请说明你为什么想加入我们（200字以内）</label><textarea id="why" maxlength="200"></textarea></div>
+<div class="row"><label>上传简历</label><label class="btn">点击上传<input type="file" id="cv" accept=".pdf,.docx" hidden></label></div>
+<div class="row"><label>证明材料</label><input type="file" id="proof"></div>
+<shadow-box></shadow-box>
+<iframe src="/frame.html" width="500" height="80"></iframe>
+<div class="row"><label for="code">短信验证码</label><input id="code"></div>
+<div class="row"><label for="pw">设置密码</label><input id="pw" type="password"></div>
+<div class="hp"><label for="hp">邮箱</label><input id="hp" name="email2"></div>
+<label><input type="checkbox" id="agree">我已阅读并同意《隐私政策》</label>
+<button>提交</button></form>
+<script>
+customElements.define('shadow-box',class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML='<label for="gh">GitHub 地址</label><input id="gh">'}})
+// 模拟 React 受控组件：实例上的 value 被拦截，只有走原型 setter 再派发 input 才生效
+const c=document.getElementById('ctl'),P=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');let seen='',state='';
+Object.defineProperty(c,'value',{get(){return P.get.call(this)},set(v){seen=v;P.set.call(this,v)}});
+c.addEventListener('input',()=>{const v=P.get.call(c);if(v!==seen){seen=v;state=v}setTimeout(()=>{P.set.call(c,state)})});
+const sel=document.getElementById('combo'),drop=document.getElementById('drop');
+sel.addEventListener('mousedown',()=>setTimeout(()=>{drop.hidden=!drop.hidden},50));
+drop.addEventListener('click',e=>{sel.querySelector('span').textContent=e.target.textContent;drop.hidden=true});
+</script>

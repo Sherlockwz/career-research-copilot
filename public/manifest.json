@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "智填 · 表单自动填写助手",
+  "short_name": "智填",
+  "version": "1.0.0",
+  "description": "维护多个信息库，一键识别并填写任意网页表单；文件自动解析，可接入 MCP 数据源。",
+  "minimum_chrome_version": "120",
+  "permissions": ["storage", "unlimitedStorage", "scripting", "sidePanel", "tabs", "identity"],
+  "host_permissions": ["<all_urls>"],
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": {
+    "default_title": "打开智填",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png" }
+  },
+  "options_page": "manage.html",
+  "side_panel": { "default_path": "panel.html" },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  "commands": {
+    "fill-page": {
+      "suggested_key": { "default": "Alt+Shift+F" },
+      "description": "一键填写当前页面"
+    }
+  }
+}

@@ -1,107 +1,58 @@
-# 交接指南 ·求职科研助手 Chrome 插件
+# 交接指南
 
-> 给接手者：**先读这一份**。它带你 5 分钟跑起来，并给出代码地图、数据流、已知问题与待办。
-> 深入背景看 [`REQUIREMENTS.md`](./REQUIREMENTS.md)（要做什么）和 [`DEVELOPMENT_LOG.md`](./DEVELOPMENT_LOG.md)（怎么演进的）。
+先看 [README](../README.md) 了解功能与命令。本文说明代码在哪、为什么这样设计。
 
----
-
-## 1. 快速跑起来
-
-需要 **Node.js ≥ 18**。
-
-```bash
-npm ci
-npm test
-npm run build          # = tsc --noEmit && vite build，产物在 dist/
-```
-
-在 Chrome 打开 `chrome://extensions` → 开启右上角**开发者模式** → **加载已解压的扩展程序** → 选 `dist/` 目录。
-
-改完代码重跑 `npm run build`，回扩展页点插件的**刷新**图标即可。开发热更新可用 `npm run dev`。
-
-**首次使用**：点插件图标 → 「设置 / 简历」→ 在**模型设置**填服务商 + API Key + 模型 → 「测试连接」。然后到**简历导入**上传 PDF 或粘主页链接。
-
----
-
-## 2. 技术栈
-
-Vite + React + TypeScript + Tailwind，`@crxjs/vite-plugin` 打包 Manifest V3。纯前端，无后端。
-
----
-
-## 3. 代码地图（按「我想改 X 去哪」组织）
+## 代码地图
 
 ```
-manifest.json            扩展清单（权限、四端入口）
-vite.config.ts           构建配置
-src/
-├─ popup/                【工具栏弹窗】主入口
-│  ├─ Popup.tsx          数据完整度、当前页类型、扫描/预填入口
-│  └─ FillPanel.tsx      ★自动预填 UI：探测→匹配→填入高亮→确认学习
-├─ options/              【设置页】
-│  ├─ Options.tsx        4 个 tab 容器
-│  ├─ SettingsTab.tsx    ★模型设置（5 家服务商 + 自定义）
-│  ├─ ImportTab.tsx      ★简历导入（PDF 上传 / 主页链接抓取 / 粘贴兜底）
-│  ├─ EditorTab.tsx      结构化数据可视化编辑器
-│  └─ MappingsTab.tsx    已学预填映射的查看/清除
-├─ sidepanel/
-│  └─ SidePanel.tsx      ★展示 JD 匹配建议 / 教授套词草稿
-├─ background/
-│  └─ index.ts           ★Service Worker：消息路由 + LLM 代理 + 抓取。API Key 只在这读
-├─ content/
-│  └─ index.ts           ★注入页面：抓正文、探测表单、填入+高亮
-├─ lib/
-│  ├─ llm/index.ts       ★LLM 抽象：Anthropic / OpenAI 兼容两套请求格式
-│  ├─ prompts/index.ts   ★所有 prompt：结构化 / JD 匹配 / 教授套词（中英）
-│  ├─ resume/pdf.ts      pdf.js 本地文本提取
-│  ├─ resume/fetchPage.ts★抓 URL + HTML 转正文
-│  ├─ forms/signature.ts 字段特征归一化 + 页面类型识别（启发式）
-│  ├─ forms/match.ts     ★预填匹配引擎（映射 > autocomplete > 关键词）
-│  └─ storage/           settings.ts=chrome.storage（设置/映射）；profile.ts=IndexedDB
-├─ types/
-│  ├─ profile.ts         ProfileData 数据模型（简历结构）
-│  └─ index.ts           ★LlmSettings / PROVIDER_PRESETS / FieldMapping / Suggestion
-└─ shared/
-   ├─ messages.ts        ★类型化消息协议（四端通信的单一事实来源）
-   └─ ui.ts              UI 侧 hook 与 api 封装（useProfile、api.xxx）
-
-★ = 核心/高频改动文件
+panel.html / manage.html   侧边栏、管理页（同时是选项页）
+public/manifest.json       扩展清单
+scripts/build.mjs          两次构建：页面与后台用 ESM；content.js 单独打成 IIFE
+scripts/package.mjs        dist/ → release/zhitian-v<版本>.zip
+src/background.ts          打开侧边栏、快捷键、旧版迁移、暂存用户改动
+src/content/dom.ts         ★ 找控件、推断标签与区块
+src/content/index.ts       ★ 填入、撤销、定位、监听用户改动
+src/lib/concepts.ts        ★ 字段概念表：标准键 ↔ 中英文写法
+src/lib/match.ts           ★ 本地匹配、多段经历编号、附件匹配
+src/lib/fill.ts            ★ 一键填写的完整流程
+src/lib/ai.ts              全部提示词
+src/lib/llm.ts             两种协议、参数兼容、用量记录
+src/lib/mcp.ts             MCP 客户端（Streamable HTTP、OAuth）
+src/lib/docs.ts, ingest.ts 文件取文字、入库、解析合并
+src/lib/vault.ts           信息库的取值、合并、写回（纯函数）
+src/lib/db.ts, store.ts    IndexedDB（信息库、原件）/ chrome.storage（设置、用量、记忆）
+src/lib/page.ts            扩展页面 → 网页的桥，汇总各 iframe
+src/panel, src/manage      界面
+tests/                     单元测试；tests/e2e 为真实浏览器测试
 ```
 
-## 4. 数据流与消息协议
+## 一次填写的流程
 
-**理解消息流是理解本项目的关键**。所有跨端通信的消息类型集中定义在 `src/shared/messages.ts` 的 `Message` 联合类型 —— 改通信先看它。
+识别页面 → 本地匹配 → 剩余字段合并问一次模型 → 仍缺的去 MCP 查 → 填入 → 分成已填、待核对、没填上。
 
-典型链路：
-- **简历解析**：ImportTab → `STRUCTURE_TEXT` / `STRUCTURE_URL` → background 调LLM → 返回 ProfileData → 存IndexedDB。
-- **页面扫描**：Popup → content `SCAN_PAGE`（旧标签页无接收端时按需注入）→ background `QUEUE_ANALYSIS` 写入待处理状态 → Popup 在用户点击手势内打开 SidePanel → SidePanel 调用 background `ANALYZE_PAGE` → LLM → SidePanel 持久化结果/错误。
-- **自动预填**：FillPanel → content `DETECT_FIELDS` → `match.ts` 匹配 → content `APPLY_FILL`（填入+高亮）→ 用户改→ 再 `DETECT_FIELDS` 比对 → 更新映射 + 回写。
+模型优先返回引用（`@education.0.school`）而不是值，由程序取值并适配控件格式。引用不存在、选项对不上、MCP 答案在原文中找不到的，一律丢弃。
 
-存储：`lib/storage/settings.ts`（chrome.storage.local：LLM 设置、字段映射）+ `lib/storage/profile.ts`（IndexedDB：ProfileData、简历原文）。
+## 改动时要守住的约定
 
-## 5. 已知问题与待办（欢迎从这里下手）
+- **不混人**：带「紧急联系人」「父亲」等限定的字段不使用本人信息，存回时用 `fullLabel` 带上归属；换信息库先撤销上一位的内容。
+- **不越界**：不提交表单，不勾选单个同意框，不碰密码、验证码、支付字段；MCP 只调用只读工具。
+- **不浪费**：能本地解决的不问模型；新增请求都要带 `task` 以进入用量统计。
+- `sectionOf` 中同级标题互相隔断，否则字段会归到上一个区块。
+- 待存改动由后台和侧边栏同时读写，必须经过 `changeEdits`。
+- 不要内置模型名，会过时；可选参数被接口拒绝时由 `llm.ts` 自动去掉重试。
+- `body` 的字体必须显式声明，Chrome 会给扩展页面注入 `font-size: 75%`。
 
-**功能层面**
-- [ ] **主页抓取**在真实网站上未大规模实测。已打开的同网址标签页优先读取渲染后的 DOM；未打开的页面仍用 `fetch`，学术主页（Google Scholar、SPA/纯 JS 渲染）可能抓不全，可先打开页面或粘贴文本。
-- [ ] **表单探测/填入**（`content/index.ts` + `forms/match.ts`）未在大量真实招聘官网验证。React 受控组件已用原生 setter +派发事件兼容，但复杂组件库（如某些自研下拉/日期控件）可能填不进。
-- [ ] **数据回写**目前只支持 `basic.*` 直接字段（见 `FillPanel.tsx` 的 `applyWriteBack`），经历/教育等数组字段的回写未做。
-- [ ] 启发式页面类型识别（`signature.ts` 的 `detectPageKind`）较粗，可结合更多信号。
+## 常见修改
 
-**工程层面**
-- [ ] 已加入 `node --test` 回归测试，覆盖旧标签页注入、受限制页面报错和不安全预填字段；`extractJson` / `htmlToText` 等纯逻辑仍可继续补测。
-- [ ] **无插件图标**（`manifest.json` 无 `icons`，Chrome 用默认占位图）。需补一套 16/48/128 图标。
-- [ ] `npm install` 有安全告警（1 moderate + 1 high，来自 @crxjs beta 依赖链），暂不影响构建，可评估升级。
-- [ ] i18n：文案目前中文硬编码，若要做英文界面需抽取。
+| 想做的事 | 位置 |
+| --- | --- |
+| 某个字段认不出 | `concepts.ts` 加写法，并在 `tests/match.test.ts` 补用例 |
+| 某组件库的下拉或日期填不上 | `dom.ts` 的 `SELECT_BOX` / `DATE_BOX`，`content/index.ts` 的 `pickFromCombo` / `setRange` |
+| 标签取错 | `dom.ts` 的 `labelOf` / `nearbyLabel` |
+| 发布新版 | 同步改 `package.json` 与 `public/manifest.json` 的版本，`npm run package`，更新 README 下载链接 |
 
-**验证清单（改动后建议手测）**
-1. 五个入口都能打开（popup / options 四 tab / sidepanel）。
-2. 每家服务商「测试连接」通过。
-3. PDF 上传 → 数据出现在编辑器；主页链接 → 能读取解析。
-4. JD 页 / 教授主页扫描 → 侧边栏出对应建议。
-5. 表单页预填 → 高亮 → 改一个字段 → 确认学习 → 重开同站点验证映射生效。
+## 待办
 
-## 6. 注意事项
-
-- **不要提交 `*.pem`（Chrome 打包私钥）**，已在 `.gitignore` 排除。`node_modules`、`dist`、`.claude/` 也已忽略。
-- API Key 属于用户隐私，只存本地、只在 background 读，别往content script 或日志里传。
-- 当前构建产物的 zip 是 `release/career-research-copilot-v0.1.2.zip`（若需免构建直接安装）；旧版 zip 保留作历史版本。
+- 省市区级联选择器。
+- 自动点击「添加一条」以容纳多段经历。
+- 用真实招聘网站积累更多识别用例。

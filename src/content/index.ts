@@ -1,187 +1,254 @@
-// Content script：页面抓取、表单探测、填入 + 高亮、回收用户最终值
-import type {
-  Message,
-  ScannedPage,
-  DetectedField,
-  FillInstruction,
-} from '@/shared/messages'
-import type { FieldSignature } from '@/types'
-import { detectPageKind } from '@/lib/forms/signature'
+// 页面脚本：由扩展按需注入，挂在隔离环境的全局对象上，通过 scripting.executeScript 调用。
+// 只在用户打开侧边栏后运行；从不提交表单。
+import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from '../lib/types.ts'
+import { matchOption, norm, squash } from '../lib/text.ts'
+import { collect, DATE_BOX, mainText, shownValue, type Control } from './dom.ts'
 
-type FormEl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-const HIGHLIGHT_CLASS = 'ccp-highlight'
-const HIGHLIGHT_LOW_CLASS = 'ccp-highlight-low'
+function create() {
+  let controls = new Map<string, Control>()
+  /** 本扩展填过的控件：填入后显示的值、填之前的值 */
+  const mine = new Map<Element, { c: Control; shown: string; before: string; outline: string }>()
+  const tracked = new WeakMap<Element, Track & { vaultId: string; host: string }>()
+  /** 上传组件收下文件后常会清空输入框，自己记住附过什么，避免重复上传 */
+  const attached = new WeakMap<Element, string>()
+  let busy = false
 
-// refId -> 元素，用于预填回填定位
-const fieldRegistry = new Map<string, FormEl>()
-const fieldIds = new WeakMap<FormEl, string>()
-let nextFieldId = 0
+  const isOurs = (c: Control) => { const m = mine.get(c.el); return !!m && m.shown === shownValue(c, c.field.options) && !!m.shown }
 
-injectStyles()
-
-chrome.runtime.onMessage.addListener((msg: Message, _sender, sendResponse) => {
-  try {
-    switch (msg.type) {
-      case 'SCAN_PAGE':
-        sendResponse(scanPage())
-        return
-      case 'DETECT_FIELDS':
-        sendResponse(detectFields())
-        return
-      case 'APPLY_FILL':
-        sendResponse(applyFill(msg.instructions))
-        return
-      case 'HIGHLIGHT_CLEAR':
-        clearHighlights()
-        sendResponse({ ok: true })
-        return
-    }
-  } catch (e) {
-    sendResponse({ ok: false, error: String((e as Error).message ?? e) })
-  }
-})
-
-// ---- 抓取正文 ----
-function scanPage(): ScannedPage {
-  const text = extractMainText()
-  if (text.length < 20) {
-    throw new Error('当前网页正文尚未加载或无法提取。请等待页面加载完成后点“重新读取”；登录页或嵌入式 PDF 可先复制正文。')
-  }
-  const url = location.href
-  const host = location.host
-  const title = document.title
-  return { url, host, title, kind: detectPageKind(url, title, text), text }
-}
-
-function extractMainText(): string {
-  // 一些站点的 main 只是空壳，正文在 article 或 body 的其他位置。
-  const roots = [document.querySelector('main'), document.querySelector('article'), document.body]
-    .filter((root): root is HTMLElement => root instanceof HTMLElement)
-  const candidates = roots.map((root) => {
-    const clone = root.cloneNode(true) as HTMLElement
-    clone.querySelectorAll('script,style,noscript,svg,nav,footer,header,[hidden],[aria-hidden="true"]').forEach((el) => el.remove())
-    clone.querySelectorAll('p,div,li,section,article,h1,h2,h3,h4,h5,h6,br').forEach((el) => el.append('\n'))
-    return (clone.textContent ?? '').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim()
-  })
-  return candidates.sort((a, b) => b.length - a.length)[0]?.slice(0, 20000) ?? ''
-}
-
-// ---- 探测表单字段 ----
-function detectFields(): { fields: DetectedField[]; host: string; url: string } {
-  fieldRegistry.clear()
-  const els = Array.from(
-    document.querySelectorAll<FormEl>('input, textarea, select')
-  ).filter(isFillable)
-
-  const fields: DetectedField[] = els.map((el) => {
-    let refId = fieldIds.get(el)
-    if (!refId) {
-      refId = `ccp-${nextFieldId++}`
-      fieldIds.set(el, refId)
-    }
-    fieldRegistry.set(refId, el)
-    el.dataset.ccpRef = refId
+  function scan(): { info: PageInfo; fields: PageField[] } {
+    controls = new Map(collect().map((c) => [c.id, c]))
+    for (const el of mine.keys()) if (!el.isConnected) mine.delete(el)
     return {
-      refId,
-      signature: signatureOf(el),
-      currentValue: 'value' in el ? el.value : '',
+      info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100) },
+      fields: [...controls.values()].map((c) => ({ ...c.field, value: c.field.value || attached.get(c.el) || '', ours: isOurs(c) || attached.has(c.el) })),
     }
-  })
-  return { fields, host: location.host, url: location.href }
-}
-
-function isFillable(el: FormEl): boolean {
-  if (el instanceof HTMLInputElement) {
-    const skip = ['hidden', 'submit', 'button', 'reset', 'file', 'image', 'password', 'checkbox', 'radio']
-    if (skip.includes(el.type)) return false
   }
-  if (el.disabled || (el as HTMLInputElement).readOnly) return false
-  const rect = el.getBoundingClientRect()
-  if (rect.width === 0 || rect.height === 0) return false // 不可见
-  return true
-}
 
-function signatureOf(el: FormEl): FieldSignature {
-  return {
-    name: el.getAttribute('name') ?? undefined,
-    id: el.id || undefined,
-    label: findLabel(el),
-    placeholder: (el as HTMLInputElement).placeholder || undefined,
-    ariaLabel: el.getAttribute('aria-label') ?? undefined,
-    type: el instanceof HTMLInputElement ? el.type : el.tagName.toLowerCase(),
-    autocomplete: el.getAttribute('autocomplete') ?? undefined,
+  const fire = (el: Element, ...types: string[]) => types.forEach((t) => el.dispatchEvent(new Event(t, { bubbles: true, composed: true })))
+  const press = (el: Element) => {
+    const o = { bubbles: true, composed: true, cancelable: true, view: window }
+    el.dispatchEvent(new PointerEvent('pointerdown', o))
+    el.dispatchEvent(new MouseEvent('mousedown', o))
+    el.dispatchEvent(new PointerEvent('pointerup', o))
+    el.dispatchEvent(new MouseEvent('mouseup', o))
+    ;(el as HTMLElement).click()
   }
-}
+  const key = (el: Element, k: string) => { for (const t of ['keydown', 'keyup']) el.dispatchEvent(new KeyboardEvent(t, { key: k, code: k, keyCode: k === 'Enter' ? 13 : 27, bubbles: true, composed: true } as KeyboardEventInit)) }
 
-function findLabel(el: FormEl): string | undefined {
-  // 1) <label for=id>
-  if (el.id) {
-    const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
-    if (l?.textContent) return l.textContent.trim().slice(0, 60)
+  // React / Vue 受控组件会拦截 value 赋值，要走原型上的 setter
+  function type(el: HTMLElement, value: string) {
+    el.focus()
+    if (el.isContentEditable) {
+      const r = document.createRange()
+      r.selectNodeContents(el)
+      const s = getSelection()!
+      s.removeAllRanges()
+      s.addRange(r)
+      if (value) document.execCommand('insertText', false, value)
+      else document.execCommand('delete')
+      return
+    }
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value)
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value, inputType: 'insertText' }))
   }
-  // 2) 祖先 label
-  const wrap = el.closest('label')
-  if (wrap?.textContent) return wrap.textContent.trim().slice(0, 60)
-  // 3) 前一个兄弟文本
-  const prev = el.previousElementSibling
-  if (prev && /label|span|div|p/i.test(prev.tagName) && prev.textContent) {
-    const t = prev.textContent.trim()
-    if (t && t.length < 40) return t
+
+  const OPTION = '[role=option],[class*="select-item-option"],[class*="select-dropdown__item"],[class*="select-option"],[class*="select__option"],[role=listbox] li,[class*="dropdown"] li'
+  const visible = (el: Element) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
+  const optionsNow = () => {
+    const all = [...document.querySelectorAll(OPTION)].filter(visible)
+    return all.filter((o) => !all.some((p) => p !== o && o.contains(p)))
   }
-  return undefined
-}
 
-// ---- 填入 + 高亮 ----
-function applyFill(instructions: FillInstruction[]): { ok: boolean; filled: number } {
-  let filled = 0
-  for (const ins of instructions) {
-    const el = fieldRegistry.get(ins.refId)
-    if (!el?.isConnected || !setNativeValue(el, ins.value)) continue
-    highlight(el, ins.confidence)
-    filled++
+  async function pickFromCombo(c: Control, value: string): Promise<boolean> {
+    const input = c.el.matches('input') ? c.el as HTMLInputElement : c.box.querySelector('input')
+    const trigger = c.box.querySelector('[class*="selector"],[class*="__control"],[class*="selection"]') ?? input ?? c.box
+    const before = new Set(optionsNow())
+    const search = async (ms: number) => {
+      for (let t = 0; t <= ms; t += 60) {
+        const list = optionsNow().filter((o) => !before.has(o))
+        const i = matchOption(list.map((o) => squash(o.textContent ?? '')), value)
+        if (i >= 0) return list[i]
+        await sleep(60)
+      }
+    }
+    input?.focus()
+    press(trigger)
+    let hit = await search(420)
+    if (!hit && input && !input.readOnly) {
+      type(input, value)
+      hit = await search(1300)
+    }
+    if (hit) {
+      hit.scrollIntoView({ block: 'nearest' })
+      press(hit)
+      await sleep(80)
+      return true
+    }
+    if (input && !input.readOnly && input.value) type(input, '')
+    key(input ?? trigger, 'Escape')
+    ;(input ?? c.el).blur()
+    return false
   }
-  return { ok: true, filled }
-}
 
-// 兼容 React 受控组件：走原生 setter 再派发事件
-function setNativeValue(el: FormEl, value: string): boolean {
-  if (el instanceof HTMLSelectElement) {
-    const option = Array.from(el.options).find((o) => o.value === value || o.text.trim() === value)
-    if (!option) return false
-    el.value = option.value
-    el.dispatchEvent(new Event('change', { bubbles: true }))
-    return el.value === option.value
+  async function set(c: Control, value: string): Promise<boolean> {
+    const { el } = c
+    switch (c.kind) {
+      case 'select': {
+        const s = el as HTMLSelectElement
+        const i = value ? [...s.options].findIndex((o) => squash(o.text) === value) : 0
+        if (i < 0) return false
+        s.selectedIndex = i
+        fire(s, 'input', 'change')
+        return s.selectedIndex === i
+      }
+      case 'radio':
+      case 'checkbox': {
+        const want = new Set(value.split('|'))
+        c.members.forEach((m, i) => {
+          const on = (m as HTMLInputElement).checked || m.getAttribute('aria-checked') === 'true'
+          const should = want.has(c.field.options[i])
+          if (on !== should && (c.kind === 'checkbox' || should)) m.click()
+          else if (on && !should && m instanceof HTMLInputElement && !value) { m.checked = false; fire(m, 'input', 'change') }
+        })
+        await sleep(20)
+        return shownValue(c, c.field.options) !== '' || !value
+      }
+      case 'combo':
+        return value ? pickFromCombo(c, value) : false
+      default: {
+        type(el, value)
+        if (c.kind === 'date' && el.closest('[class*="picker"],[class*="date-editor"]')) key(el, 'Enter')
+        fire(el, 'change')
+        el.blur()
+        await sleep(30)
+        const now = shownValue(c, [])
+        // 有的输入框会自动加分隔符，只比较实际内容
+        return norm(now) === norm(value) || (value.length > 0 && now.replace(/\D/g, '') === value.replace(/\D/g, '') && /\d{4}/.test(value))
+      }
+    }
   }
-  const proto =
-    el instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype
-  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
-  setter?.call(el, value)
-  el.dispatchEvent(new Event('input', { bubbles: true }))
-  el.dispatchEvent(new Event('change', { bubbles: true }))
-  return el.value === value
+
+  /** 起止范围选择器：有的组件只在两端都填好后才接受 */
+  async function setRange(a: Control, va: string, b: Control, vb: string): Promise<boolean> {
+    press(a.el)
+    for (const [c, v] of [[a, va], [b, vb]] as const) { type(c.el, v); fire(c.el, 'change'); await sleep(40) }
+    key(b.el, 'Enter')
+    b.el.blur()
+    await sleep(80)
+    return norm(shownValue(a, [])) === norm(va) && norm(shownValue(b, [])) === norm(vb)
+  }
+
+  function attach(c: Control, f: { name: string; mime: string; data: string } | null): boolean {
+    const input = c.el as HTMLInputElement
+    const dt = new DataTransfer()
+    if (f) dt.items.add(new File([Uint8Array.from(atob(f.data), (x) => x.charCodeAt(0))], f.name, { type: f.mime }))
+    input.files = dt.files
+    fire(input, 'input', 'change')
+    return true
+  }
+
+  const paint = (c: Control, review: boolean) => {
+    const target = c.kind === 'file' && !visible(c.el) ? c.el.parentElement ?? c.el : c.box
+    target.style.outline = `2px ${review ? 'dashed #c77700' : 'solid #14805e'}`
+    target.style.outlineOffset = '1px'
+  }
+  const target = (c: Control) => (c.kind === 'file' && !visible(c.el) ? c.el.parentElement ?? c.el : c.box)
+
+  async function apply(items: ApplyItem[], tracks: Track[], vaultId: string, host: string): Promise<ApplyResult[]> {
+    busy = true
+    const out: ApplyResult[] = []
+    try {
+      const focused = document.activeElement as HTMLElement | null
+      const done = (c: Control, review: boolean, before: string) => {
+        const prev = mine.get(c.el)
+        mine.set(c.el, { c, shown: shownValue(c, c.field.options), before: prev?.before ?? before, outline: prev?.outline ?? target(c).style.outline })
+        paint(c, review)
+      }
+      for (const t of tracks) {
+        const c = controls.get(t.fieldId)
+        for (const el of c ? [c.el, ...c.members] : []) tracked.set(el, { ...t, vaultId, host })
+      }
+      for (const it of items) {
+        const c = controls.get(it.fieldId)
+        if (!c?.el.isConnected) { out.push({ fieldId: it.fieldId, ok: false, shown: '' }); continue }
+        const before = shownValue(c, c.field.options)
+        let ok = false
+        try { ok = it.file ? attach(c, it.file) : await set(c, it.value ?? '') } catch { ok = false }
+        const shown = it.file ? it.file.name : shownValue(c, c.field.options)
+        if (ok) done(c, it.review, before)
+        if (ok && it.file) attached.set(c.el, it.file.name)
+        out.push({ fieldId: it.fieldId, ok, shown })
+      }
+      for (let i = 0; i + 1 < items.length; i++) {
+        const [a, b] = [controls.get(items[i].fieldId), controls.get(items[i + 1].fieldId)]
+        const box = a?.kind === 'date' && b?.kind === 'date' && a.el.closest(DATE_BOX)
+        if (!a || !b || !box || !box.contains(b.el) || (out[i].ok && out[i + 1].ok)) continue
+        if (!(await setRange(a, items[i].value ?? '', b, items[i + 1].value ?? '').catch(() => false))) continue
+        for (const [c, k] of [[a, i], [b, i + 1]] as const) {
+          done(c, items[k].review, '')
+          out[k] = { ...out[k], ok: true, shown: shownValue(c, []) }
+        }
+      }
+      focused?.focus?.({ preventScroll: true })
+    } finally { busy = false }
+    return out
+  }
+
+  /** 撤销本扩展填入、且用户没有再改过的内容 */
+  async function undo(): Promise<number> {
+    busy = true
+    let n = 0
+    try {
+      for (const [el, m] of mine) {
+        target(m.c).style.outline = m.outline
+        if (!el.isConnected || !isOurs(m.c)) { mine.delete(el); continue }
+        if (m.c.kind === 'file') { attach(m.c, null); attached.delete(el) }
+        else if (m.c.kind === 'combo') m.c.box.querySelector<HTMLElement>('[class*="clear"]')?.click()
+        else await set(m.c, m.before)
+        await sleep(0)
+        // 清不掉的（没有清除按钮的下拉框）继续记着，之后可以改填或提示用户
+        if (isOurs(m.c) && m.shown !== m.before) continue
+        mine.delete(el)
+        n++
+      }
+    } finally { busy = false }
+    return n
+  }
+
+  function locate(id: string) {
+    const c = controls.get(id)
+    if (!c) return
+    const t = target(c)
+    t.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    t.animate([{ boxShadow: '0 0 0 6px rgba(20,128,94,.45)' }, { boxShadow: '0 0 0 0 rgba(20,128,94,0)' }], { duration: 1200 })
+    c.el.focus({ preventScroll: true })
+  }
+
+  /** 便宜的变化检测：多步表单切换、动态新增经历时提示侧边栏重新识别 */
+  function fingerprint() {
+    let n = 0
+    for (const el of document.querySelectorAll<HTMLElement>('input,textarea,select')) if (el.offsetParent) n++
+    return `${location.href}|${n}`
+  }
+
+  // 用户亲手改的值才记录（isTrusted），填写过程中触发的事件不算
+  document.addEventListener('change', (e) => {
+    if (busy || !e.isTrusted) return
+    const el = e.composedPath()[0] as Element
+    const t = tracked.get(el)
+    const c = t && controls.get(t.fieldId)
+    if (!t || !c || c.kind === 'file') return
+    target(c).style.outline = mine.get(c.el)?.outline ?? ''
+    const { fieldId: _, ...rest } = t
+    void chrome.runtime.sendMessage({ type: 'edit', edit: { ...rest, long: c.kind === 'long', value: shownValue(c, c.field.options) } }).catch(() => {})
+  }, true)
+
+  return { scan, apply, undo, locate, fingerprint, text: mainText }
 }
 
-function highlight(el: FormEl, confidence: number) {
-  el.classList.remove(HIGHLIGHT_CLASS, HIGHLIGHT_LOW_CLASS)
-  el.classList.add(confidence < 0.6 ? HIGHLIGHT_LOW_CLASS : HIGHLIGHT_CLASS)
-}
-
-function clearHighlights() {
-  document
-    .querySelectorAll(`.${HIGHLIGHT_CLASS}, .${HIGHLIGHT_LOW_CLASS}`)
-    .forEach((el) => el.classList.remove(HIGHLIGHT_CLASS, HIGHLIGHT_LOW_CLASS))
-}
-
-// 页面卸载前上报用户最终值（供学习）—— 通过 storage 暂存，由 UI 触发读取
-// 这里提供一个函数，UI 在“确认学习”时会主动 DETECT 再比对，故此处仅保留高亮清理。
-function injectStyles() {
-  const style = document.createElement('style')
-  style.textContent = `
-    .${HIGHLIGHT_CLASS} { outline: 2px solid #3b6ef6 !important; background: #eef4ff !important; transition: outline .2s; }
-    .${HIGHLIGHT_LOW_CLASS} { outline: 2px dashed #f59e0b !important; background: #fffbeb !important; }
-  `
-  document.documentElement.appendChild(style)
-}
+declare global { var __zhitian: ReturnType<typeof create> | undefined }
+globalThis.__zhitian ??= create()
+export type PageApi = ReturnType<typeof create>
