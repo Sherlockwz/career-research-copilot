@@ -48,6 +48,11 @@ export async function fingerprint(tabId: number): Promise<string> {
   const rs = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => globalThis.__zhitian?.fingerprint() ?? location.href })
   return rs.map((r) => r.result).join('\n')
 }
+export async function pageMarkdown(tabId: number, limit: number): Promise<string> {
+  await inject(tabId)
+  const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit], func: (n) => globalThis.__zhitian?.markdown(n) ?? '' })
+  return (r.result as string) ?? ''
+}
 export async function pageText(tabId: number, limit: number): Promise<string> {
   await inject(tabId)
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit], func: (n) => globalThis.__zhitian?.text(n) ?? '' })

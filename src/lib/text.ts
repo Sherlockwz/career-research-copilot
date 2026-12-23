@@ -14,15 +14,15 @@ const SYNONYMS: string[][] = [
   ['博士', '博士研究生', 'phd', 'doctor', 'doctorate', 'doctoral', 'doctoraldegree', '博士学位'],
   ['大专', '专科', '大学专科', 'associate', 'associatedegree', 'diploma', '高职'],
   ['高中', '中学', 'highschool', 'secondaryschool'],
-  ['中国', '中国大陆', '中华人民共和国', 'china', 'cn', 'chn', 'chinamainland', 'mainlandchina', 'peoplesrepublicofchina'],
+  ['中国', '中国大陆', '中华人民共和国', 'china', 'cn', 'chn', 'chinamainland', 'mainlandchina', 'chinese', 'peoplesrepublicofchina'],
   ['美国', 'usa', 'us', 'unitedstates', 'unitedstatesofamerica'],
   ['英国', 'uk', 'unitedkingdom', 'gb', 'greatbritain'],
   ['汉族', '汉', 'han'],
-  ['居民身份证', '身份证', '中国居民身份证', 'idcard', 'nationalid', 'chineseidcard'],
+  ['居民身份证', '身份证', '中国居民身份证', 'idcard', 'nationalid', 'chineseidcard', 'residentidentitycard', 'residentidcard', 'chineseresidentidentitycard', 'identitycard', 'prcidcard', 'chinaidcard', '大陆居民身份证'],
   ['护照', 'passport'],
-  ['共青团员', '团员', '中国共产主义青年团团员'],
-  ['中共党员', '党员', '中国共产党党员'],
-  ['群众', '普通群众'],
+  ['共青团员', '团员', '中国共产主义青年团团员', 'leaguemember', 'communistyouthleaguemember', 'memberofthecommunistyouthleague', 'memberofcommunistyouthleague', 'cylmember', 'memberofcyl'],
+  ['中共党员', '党员', '中国共产党党员', 'cpcmember', 'ccpmember', 'partymember', 'communistpartymember', 'memberofcpc', 'memberofthecommunistparty', 'memberofthecpc', 'memberofccp'],
+  ['群众', '普通群众', 'masses', 'themasses', 'generalpublic', 'nonpartymember', 'nonparty'],
   ['未婚', 'single', 'unmarried'],
   ['已婚', 'married'],
   ['全日制', '统招全日制', 'fulltime', '全职'],
@@ -61,6 +61,17 @@ export function matchOption(options: string[], value: string): number {
     if (pre.length === 1) return pre[0]
   }
   return -1
+}
+
+/** 从地址里拆出省、市、区县，由大到小 */
+export function regions(address: string): string[] {
+  const s = address.replace(/^(中国|中华人民共和国)/, '').replace(/[\s,，/]/g, '')
+  const p = s.match(/^(北京|上海|天津|重庆)市?|^(香港|澳门)(特别行政区)?|^[\u4e00-\u9fff]{2,3}省|^(内蒙古|广西|西藏|宁夏|新疆)([\u4e00-\u9fff]{0,3}自治区)?/)?.[0] ?? ''
+  const rest = s.slice(p.length).replace(/^市/, '')
+  const direct = /^(北京|上海|天津|重庆)/.test(p)
+  const c = direct ? '' : rest.match(/^[\u4e00-\u9fff]{2,8}?(市|自治州|地区|盟)/)?.[0] ?? ''
+  const d = rest.slice(c.length).match(/^[\u4e00-\u9fff]{1,7}?(新区|区|县|旗|市)/)?.[0] ?? ''
+  return [p, c, d].filter(Boolean)
 }
 
 export interface YMD { y: number; m?: number; d?: number }

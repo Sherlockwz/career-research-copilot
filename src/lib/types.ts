@@ -4,6 +4,9 @@ export type GroupType =
   | 'basic' | 'education' | 'work' | 'internship' | 'project' | 'research'
   | 'award' | 'certificate' | 'publication' | 'language' | 'skill' | 'family' | 'qa' | 'other'
 
+/** 内容从哪里来：哪份文件、哪个连接器，或用户自己说的 */
+export interface From { kind: 'doc' | 'conn' | 'say' | 'page'; id?: string; name: string; at: number }
+
 /** 一组信息：基本信息一组；每段教育/实习/获奖各一组。fields 的键是标准键（见 concepts.ts）或中文自定义标签。 */
 export interface Group {
   id: string
@@ -11,29 +14,44 @@ export interface Group {
   fields: Record<string, string>
   /** type 为 other 时的小标题，由模型拟定，如「资质证书」「产品」 */
   section?: string
-  /** 来源：文件名、数据源名 */
+  from?: From[]
+  /** 1.1 及以前的来源，只有名字 */
   source?: string
 }
 
 export type Kind = 'person' | 'org'
 
-/** 一个用户：某个人，或一家公司、一个机构 */
+/** AI 的一处改动，已经写进资料。set 改一个字段，add 新增一条，del 删掉一条（snap 是删掉的内容） */
+export interface Change { id: string; from: From; at: number; kind: 'set' | 'add' | 'del'; group: string; key?: string; old?: string; now?: string; snap?: Group; /** 改动前的来源，全部拒绝时还原 */ was?: From[] }
+/** 模型提出的问题 */
+export interface Doubt { q: string; options: string[]; multi?: boolean; /** 相关的原文 */ about?: string }
+/** 等用户回答的问题。fix 为两处说法冲突，选了就直接改；hold 为主人对不上、先没存的内容 */
+export interface Ask extends Doubt { id: string; from: From; at: number; say?: string; fix?: { group: string; key: string; current: string; incoming: string }; hold?: Extraction }
+
+/** 一个用户（一份身份）：某个人，或一家公司、一个机构。同一个人可以有几份 */
 export interface Vault {
   id: string
+  /** 用户名，只给自己看，和资料里的姓名无关 */
   name: string
   kind: Kind
-  /** 英文名或拼音，用于英文文件名 */
+  /** 1.1 及以前的英文名，现在存在基本信息里 */
   nameEn?: string
   /** 名称还没定，等第一份资料来命名 */
   unnamed?: boolean
+  /** 用户改过的分区标题：类型 → 标题 */
+  titles?: Partial<Record<GroupType, string>>
   groups: Group[]
+  /** AI 改过、等用户接受或拒绝的地方 */
+  changes?: Change[]
+  /** AI 拿不准、等用户回答的问题 */
+  asks?: Ask[]
   createdAt: number
   updatedAt: number
 }
 
-export type DocStatus = 'pending' | 'parsing' | 'done' | 'error' | 'stored'
+export type DocStatus = 'staged' | 'pending' | 'parsing' | 'done' | 'error' | 'stored'
 
-export interface Conflict { key: string; current: string; incoming: string }
+export interface Conflict { group: string; key: string; current: string; incoming: string }
 
 /** 用户资料里的原始文件，blob 存在 IndexedDB，填表时可直接作为附件上传 */
 export interface Doc {
@@ -48,9 +66,18 @@ export interface Doc {
   /** 文件的中英文短名，如「简历」/「Resume」，与姓名组成上传用的文件名 */
   title: string
   titleEn?: string
+  /** 上次自定义的上传文件名 */
+  custom?: string
+  /** 用户写给 AI 的说明 */
+  remark?: string
+  /** 只解析、不留原件 */
+  once?: boolean
+  /** 原件已经删掉，只剩待确认的内容 */
+  gone?: boolean
   status: DocStatus
   error?: string
-  conflicts?: Conflict[]
+  /** 1.1 及以前的冲突，现在统一放在 Vault.asks */
+  conflicts?: { key: string; current: string; incoming: string }[]
   /** 文件上的姓名与用户资料不一致时，先存在这里等用户确认 */
   held?: Extraction
   createdAt: number
@@ -63,7 +90,8 @@ export interface Extraction {
   title: string
   titleEn: string
   nameEn: string
-  groups: Omit<Group, 'id' | 'source'>[]
+  groups: Omit<Group, 'id' | 'source' | 'from'>[]
+  asks?: Doubt[]
 }
 
 // ---- 页面字段 ----
@@ -114,7 +142,8 @@ export interface FillPlan {
 }
 
 export interface ApplyItem { fieldId: string; value?: string; file?: { name: string; mime: string; data: string }; review: boolean }
-export interface ApplyResult { fieldId: string; ok: boolean; shown: string }
+/** options：点开自定义下拉框后看到的选项，没选中时用来再匹配一次 */
+export interface ApplyResult { fieldId: string; ok: boolean; shown: string; options?: string[] }
 
 export type Outcome = 'filled' | 'review' | 'empty'
 export interface FillResult {
@@ -127,12 +156,12 @@ export interface FillResult {
 
 // ---- 设置 ----
 export type Protocol = 'openai' | 'anthropic'
-/** 一个接口地址，可以挂多个模型 */
-export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[] }
-/** active 为 `${providerId}|${model}` */
+/** 一个接口地址。models 是从接口取回的列表，加上用户手动输入过的；at 为取回时间 */
+export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[]; at?: number }
+/** active 是上一次使用的模型，写作 `${providerId}|${model}` */
 export interface ModelSettings { active: string; providers: Provider[] }
 
-export type TaskKind = 'fill' | 'parse' | 'edit' | 'mcp' | 'analyze' | 'test'
+export type TaskKind = 'fill' | 'parse' | 'edit' | 'mcp' | 'analyze' | 'clip' | 'test'
 export interface UsageEntry {
   at: number
   task: TaskKind
@@ -144,7 +173,10 @@ export interface UsageEntry {
   output: number
 }
 
-/** 数据源，属于某个用户。web 为普通网页，正文缓存在 text */
+/** 连接器里会写入的工具，写入前由程序按参数表拼好 */
+export interface WriteTool { name: string; props: Record<string, { type?: unknown; items?: unknown }>; required: string[] }
+
+/** 连接器，属于某个用户。web 为普通网页，正文缓存在 text */
 export interface Source {
   id: string
   vaultId: string
@@ -162,10 +194,33 @@ export interface Source {
   readTool: string
   readArg: string
   tools: string[]
+  /** 列出空间、列出页面的工具，用来建目录 */
+  spacesTool?: string
+  listTool?: string
+  listArg?: string
+  writes?: WriteTool[]
+  /** 网页要登录后才能看，用浏览器里的登录状态读取 */
+  signedIn?: boolean
+  /** 导入来的连接器不带授权，要重新连接 */
+  offline?: boolean
+  /** 每隔几天自动更新一次目录或网页内容；0 为不自动，没有时按 7 天 */
+  every?: number
+  /** 上次更新成功、上次尝试的时间，和失败的原因 */
+  seen?: number
+  tried?: number
+  trouble?: string
+  /** 上次整理之后内容有变化 */
+  news?: boolean
+  /** 上次整理页面时选的位置 */
+  dest?: string
 }
 
+/** 连接器的目录：大概有哪些内容，找东西时直接去读 */
+export interface IndexItem { id: string; title: string; parent?: string; space?: string; /** 读过之后记下的一句话 */ sum?: string }
+export interface SourceIndex { at: number; spaces: { id: string; name: string }[]; items: IndexItem[] }
+
 /** 页面上被用户改过的值，等待存入用户资料 */
-export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; vaultId: string }
+export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; vaultId: string; /** 用户取消了勾选，不存 */ off?: boolean }
 
 /** 网页里的填写窗口要做什么 */
 export interface WidgetRequest { mode: 'fill' | 'pick'; go?: boolean; field?: PageField; at: number }

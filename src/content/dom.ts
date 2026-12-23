@@ -12,15 +12,21 @@ export interface Control {
   members: HTMLElement[]
   /** 组件外层容器：下拉、日期选择器等 */
   box: HTMLElement
+  /** 原生下拉框被藏起来时，页面上真正看得见的那一个 */
+  skin?: HTMLElement
   field: PageField
 }
 
-const FILLABLE = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]),textarea,select,[contenteditable=""],[contenteditable=true],[contenteditable=plaintext-only],[role=combobox],[role=radiogroup],[role=radio],[role=checkbox]'
+const FILLABLE = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]),textarea,select,[contenteditable=""],[contenteditable=true],[contenteditable=plaintext-only],[role=combobox],[aria-haspopup=listbox],[role=radiogroup],[role=radio],[role=checkbox]'
 const SELECT_BOX = '.ant-select,.el-select,.ivu-select,.arco-select,.semi-select,.t-select,.n-select,.next-select,.rc-select,.v-select,.multiselect,.ud__select,[class*="select-wrapper"],[class*="Select-root"],[class*="select__control"]'
 export const DATE_BOX = '.ant-picker,.el-date-editor,.ivu-date-picker,.arco-picker,.semi-datepicker,.t-date-picker,.n-date-picker,.next-date-picker,.react-datepicker-wrapper,.ud__picker,[class*="date-picker"],[class*="datepicker"]'
 /** 永远不碰：密码、验证码、支付、搜索框 */
 const FORBIDDEN = /密码|口令|验证码|校验码|安全码|动态码|信用卡|银行卡号|搜索|优惠码|password|passcode|captcha|verification code|verify code|one.?time|\botp\b|\bcvv\b|\bcvc\b|credit card|card number|\bsearch\b|coupon/i
 const PLACEHOLDER = /^[-—\s]*(请|點|点击)?\s*(选择|輸入|输入|填写|选|please\s+select|select|choose|pick|enter)?[^a-z0-9\u4e00-\u9fff]*$|^(请选择|请输入|please select|select an? |choose |--)/i
+/** 没有任何语义标记的自绘下拉框，只能靠「请选择」认出来 */
+const CHOOSE = /^[-—\s]*(请选择|請選擇|请选|点击选择|please (select|choose)|choose|select)([\s:：.…-]*|\s*.{1,12}|\s+(an?|one|your|the)\s.{1,20})$/i
+const DRAWN = '[class*="select" i],[class*="dropdown" i],[class*="picker" i],[class*="combo" i]'
+const DATEISH = /日期|时间|年月|生日|\bdate\b|birth|\bdob\b|laydate|wdate|date-?pick|datetime|calendar/i
 const SEPARATOR = /^(至|到|-|~|–|—|\/|to|年|月|日|\*|:|：|\+)$/i
 const SKIP_TAG = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'svg', 'OPTION', 'SELECT', 'TEXTAREA', 'INPUT', 'BUTTON', 'IFRAME'])
 
@@ -33,7 +39,7 @@ export function allRoots(root: Document | ShadowRoot = document): (Document | Sh
   return out
 }
 
-function onScreen(el: Element | null): boolean {
+export function onScreen(el: Element | null): boolean {
   if (!el) return false
   const r = el.getBoundingClientRect()
   if (r.width < 3 || r.height < 3 || r.right + scrollX < 0 || r.bottom + scrollY < 0) return false
@@ -50,7 +56,8 @@ function textOf(n: Node | null): string {
   if (n instanceof HTMLElement && n.offsetParent === null && getComputedStyle(n).display === 'none') return ''
   return [...n.childNodes].map(textOf).join(' ')
 }
-const readable = (n: Node | null) => squash(textOf(n)).slice(0, 160)
+// 图标字体用的是私有区字符，不算文字
+const readable = (n: Node | null) => squash(textOf(n).replace(/[\ue000-\uf8ff]/g, '')).slice(0, 160)
 const parentOf = (el: Element): Element | null => el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
 const hasControl = (el: Element) => el.matches(FILLABLE) || !!el.querySelector(FILLABLE)
 
@@ -60,7 +67,7 @@ function byIds(el: Element, attr: string): string {
 }
 
 // 上传按钮自己的文字，不是字段名
-const UPLOAD_TEXT = /^[+＋\s]*(点击|点此|立即|本地|重新)?(上传|选择|浏览|添加)?(文件|附件|本地文件)?(\.{3}|…)?$|^(click to )?(upload|browse|choose|select|attach)( an?| your)?( files?)?(\.{3}|…)?$/i
+const UPLOAD_TEXT = /^[+＋\s]*(点击|点此|立即|本地|重新)?(上传|选择|浏览|添加)?(文件|附件|本地文件)?(\.{3}|…)?$|^(click to |please )?(upload|browse|choose|select|attach|add)( an?| your| the)?( files?| attachments?| documents?)?(\.{3}|…)?$/i
 
 function headerCell(cell: HTMLTableCellElement): string {
   const table = cell.closest('table')
@@ -155,6 +162,28 @@ function sectionOf(el: HTMLElement, label: string): string {
   return nearest
 }
 
+/** layui、select2、chosen、bootstrap-select 等把原生下拉框藏起来，另画一个。找出看得见的那个 */
+function skinOf(sel: HTMLSelectElement): HTMLElement | null {
+  const drawn = (el: Element | null): el is HTMLElement =>
+    el instanceof HTMLElement && onScreen(el) && !el.matches('label,select') && !el.querySelector('select') &&
+    (/select|dropdown|combo|chosen|picker|choice/i.test(el.className) || !!el.querySelector('input[readonly],[role=combobox],[aria-haspopup]'))
+  for (const el of [sel.nextElementSibling, sel.previousElementSibling, sel.nextElementSibling?.nextElementSibling ?? null]) if (drawn(el)) return el
+  const p = sel.parentElement
+  return p && /select|dropdown|combo|picker/i.test(p.className) && onScreen(p) && p.querySelectorAll('select').length === 1 ? p : null
+}
+
+/** 上传框附近往往只有一个区块标题或一个「上传」按钮，尽量说清楚它要什么 */
+function fileLabel(el: HTMLElement, near: string, section: string, accept: string): string {
+  if (near && near !== section) return near
+  let text = ''
+  for (let p = parentOf(el), i = 0; p && i < 5 && p.querySelectorAll(FILLABLE).length === 1; i++, p = parentOf(p)) {
+    const buttons = [...p.querySelectorAll('button,[class*="btn"]')].map((b) => squash(b.textContent ?? ''))
+    const t = squash([readable(p), ...buttons].join(' ').replace(/[\ue000-\uf8ff]/g, '').replace(section, ' '))
+    if (t && t.length <= 120) text = t
+  }
+  return text || (/image|jpe?g|png/i.test(accept) ? '图片' : '附件')
+}
+
 const isPlaceholderOption = (o: HTMLOptionElement) => o.disabled || (!o.value && (!o.text.trim() || PLACEHOLDER.test(o.text.trim())))
 
 function optionText(el: HTMLElement): string {
@@ -172,11 +201,13 @@ function optionText(el: HTMLElement): string {
     const t = readable(s)
     if (t) return t
   }
-  return el.value
+  return el.title || el.value
 }
 
 const ids = new WeakMap<Element, string>()
 let next = 0
+/** 认出过的自绘下拉框：选好以后不再显示「请选择」，仍要认得 */
+const drawn = new WeakSet<Element>()
 const idOf = (el: Element) => ids.get(el) ?? (ids.set(el, String(next++)), String(next - 1))
 
 export function shownValue(c: Pick<Control, 'kind' | 'el' | 'box' | 'members'>, options: string[]): string {
@@ -207,12 +238,40 @@ export function shownValue(c: Pick<Control, 'kind' | 'el' | 'box' | 'members'>, 
   }
 }
 
+/** 只读的输入框：点开日历的当日期，点开列表的当下拉，纯展示的不碰 */
+function pickerKind(el: HTMLInputElement): 'date' | 'combo' | null {
+  const own = [el.className, el.id, el.name, el.placeholder, el.getAttribute('onclick'), el.getAttribute('onfocus'), el.hasAttribute('lay-key') || el.hasAttribute('laydate-id') ? 'laydate' : ''].join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')
+  if (DATEISH.test(own) || DATEISH.test(labelOf(el, el, false))) return 'date'
+  let p: Element | null = el
+  for (let i = 0; p && i < 3; i++, p = parentOf(p)) if (/select|picker|cascader|dropdown|combo/i.test(p.getAttribute('class') ?? '')) return 'combo'
+  return CHOOSE.test(el.placeholder) ? 'combo' : null
+}
+
 export function collect(): Control[] {
   const out: Control[] = []
   const used = new Set<Element>()
 
   for (const root of allRoots()) {
     const els = [...root.querySelectorAll<HTMLElement>(FILLABLE)]
+    const skins = new Map<Element, HTMLElement>()
+    for (const s of els) {
+      const skin = s instanceof HTMLSelectElement && !solid(s) ? skinOf(s) : null
+      if (!skin) continue
+      skins.set(s, skin)
+      skin.querySelectorAll(FILLABLE).forEach((x) => x !== s && used.add(x))
+      if (skin.matches(FILLABLE)) used.add(skin)
+    }
+    // 自绘下拉框排进来，保持页面上的先后顺序
+    for (const el of root.querySelectorAll<HTMLElement>(DRAWN)) {
+      if (el.matches(FILLABLE) || el.querySelector(FILLABLE) || el.closest('nav,header,[role=navigation],[role=menu],[role=toolbar],button,a') || [...skins.values()].some((s) => s.contains(el))) continue
+      if (!drawn.has(el)) {
+        const r = el.getBoundingClientRect()
+        if (r.height > 64 || r.width < 60 || !onScreen(el) || !CHOOSE.test(readable(el)) || [...el.querySelectorAll(DRAWN)].some((x) => onScreen(x) && CHOOSE.test(readable(x)))) continue
+        drawn.add(el)
+      } else if (!onScreen(el)) continue
+      els.push(el)
+    }
+    els.sort((a, b) => (a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
     for (const el of els) {
       if (used.has(el)) continue
       const input = el instanceof HTMLInputElement ? el : null
@@ -262,14 +321,15 @@ export function collect(): Control[] {
         if (!seen) continue
       } else if (el instanceof HTMLSelectElement) {
         kind = 'select'
-        const skin = el.nextElementSibling as HTMLElement | null
-        const skinned = !!skin && /select2|chosen|nice-select|selectize|bootstrap-select/i.test(skin.className) && onScreen(skin)
-        if (!solid(el) && !skinned) continue
+        const skin = skins.get(el)
+        // 透明的原生下拉框盖在外观上面，也能直接选
+        if (!onScreen(el) && !skin) continue
+        if (skin) box = skin
         options = [...el.options].filter((o) => !isPlaceholderOption(o)).map((o) => squash(o.text))
       } else {
         const date = el.closest<HTMLElement>(DATE_BOX)
         const sel = el.closest<HTMLElement>(SELECT_BOX)
-        const combo = role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('aria-autocomplete') === 'list' || !!sel
+        const combo = role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('aria-autocomplete') === 'list' || !!sel || drawn.has(el)
         if (date) {
           kind = 'date'
           if (!onScreen(date)) continue
@@ -281,24 +341,35 @@ export function collect(): Control[] {
           box.querySelectorAll(FILLABLE).forEach((x) => used.add(x))
           if (sel && !el.matches('input,textarea')) box = sel
         } else {
-          if ((el as HTMLInputElement).readOnly || !solid(el)) continue
+          if (!solid(el)) continue
+          const fixed = (el as HTMLInputElement).readOnly ? pickerKind(el as HTMLInputElement) : 'text'
+          if (!fixed) continue
           if (el.getAttribute('aria-hidden') === 'true' || (el.tabIndex < 0 && input && /hp|honey|trap/i.test(input.name))) continue
-          kind = type === 'date' || type === 'month' ? 'date' : el instanceof HTMLTextAreaElement || el.isContentEditable ? 'long' : 'text'
+          kind = fixed !== 'text' ? fixed : type === 'date' || type === 'month' ? 'date' : el instanceof HTMLTextAreaElement || el.isContentEditable ? 'long' : 'text'
         }
       }
       used.add(el)
 
-      const label = labelOf(members[0] ?? el, box, kind === 'radio' || kind === 'checkbox').replace(/\s*[*＊]\s*/g, ' ').replace(/[:：]\s*$/, '').trim()
+      let label = labelOf(members[0] ?? el, box, kind === 'radio' || kind === 'checkbox').replace(/\s*[*＊]\s*/g, ' ').replace(/[:：]\s*$/, '').trim()
       const placeholder = (el as HTMLInputElement).placeholder ?? ''
       const autocomplete = el.getAttribute('autocomplete') ?? ''
       const name = (el as HTMLInputElement).name || el.id || ''
       if (FORBIDDEN.test(`${label} ${placeholder}`) || /captcha|passw|\botp\b|verif.*code/i.test(name) || /^cc-|one-time-code/.test(autocomplete)) continue
+      const section = sectionOf(box, kind === 'file' ? '' : label)
+      if (kind === 'file') label = fileLabel(el, label, section, input?.accept ?? '')
+      // 省、市、区几个下拉并排，只有一个标签
+      const prev = out.at(-1)
+      if (!label && kind === 'select' && prev?.kind === 'select') {
+        let row: Element | null = box
+        for (let i = 0; row && i < 4 && !row.contains(prev.box); i++) row = parentOf(row)
+        if (row?.contains(prev.box) && row.localName !== 'form') label = prev.field.label
+      }
       if (!label && !placeholder && !name) continue
 
       const c: Control = {
-        id: idOf(members[0] ?? el), kind, el: members[0] ?? el, members, box,
+        id: idOf(members[0] ?? el), kind, el: members[0] ?? el, members, box, skin: skins.get(el),
         field: {
-          id: '', kind, label: label.slice(0, 120), section: sectionOf(box, label), name: name.slice(0, 60), placeholder: placeholder.slice(0, 80), autocomplete,
+          id: '', kind, label: label.slice(0, 120), section, name: name.slice(0, 60), placeholder: placeholder.slice(0, 80), autocomplete,
           inputType: type, options, required: (el as HTMLInputElement).required || el.getAttribute('aria-required') === 'true',
           maxLength: (el as HTMLInputElement).maxLength > 0 ? (el as HTMLInputElement).maxLength : 0, accept: input?.accept ?? '', value: '', ours: false,
         },
@@ -325,4 +396,30 @@ export function mainText(limit: number): string {
     return walk(r).replace(/[ \t\u00a0]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim()
   })
   return (texts.find((t) => t.length > 200) ?? texts.at(-1) ?? '').slice(0, limit)
+}
+
+/** 整理页面用：保留标题、列表、表格、代码和链接的层次，去掉导航与控件 */
+export function pageMarkdown(limit: number): string {
+  const root = ([document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]).find((r) => r.innerText.trim().length > 200) ?? document.body
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'svg', 'NAV', 'FOOTER', 'ASIDE', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME', 'DIALOG'])
+  const walk = (n: Node, depth = 0): string => {
+    if (n.nodeType === Node.TEXT_NODE) return (n.textContent ?? '').replace(/\s+/g, ' ')
+    if (!(n instanceof HTMLElement) || skip.has(n.tagName) || n.getAttribute('aria-hidden') === 'true' || n.dataset.zhitian !== undefined || getComputedStyle(n).display === 'none') return ''
+    const tag = n.tagName
+    if (tag === 'PRE') return `\n\`\`\`\n${n.innerText.trim()}\n\`\`\`\n`
+    if (tag === 'BR') return '\n'
+    if (tag === 'IMG') return ''
+    if (tag === 'TABLE') {
+      const rows = [...(n as HTMLTableElement).rows].map((r) => [...r.cells].map((c) => squash(c.innerText).replace(/\|/g, '/')))
+      return rows.length ? `\n${rows.map((r, i) => `| ${r.join(' | ')} |${i === 0 ? `\n|${r.map(() => ' --- |').join('')}` : ''}`).join('\n')}\n` : ''
+    }
+    const inner = [...n.childNodes].map((x) => walk(x, depth + (tag === 'UL' || tag === 'OL' ? 1 : 0))).join('')
+    const t = inner.trim()
+    if (!t) return ''
+    if (/^H[1-6]$/.test(tag)) return `\n${'#'.repeat(+tag[1])} ${squash(t)}\n`
+    if (tag === 'LI') return `\n${'  '.repeat(Math.max(0, depth - 1))}- ${t}`
+    if (tag === 'A') { const h = (n as HTMLAnchorElement).href; return /^https?:/.test(h) && t.length < 120 && !t.includes('\n') ? `[${t}](${h})` : inner }
+    return /^(P|DIV|SECTION|ARTICLE|MAIN|HEADER|UL|OL|DD|DT|BLOCKQUOTE|FIGURE|TR|BODY)$/.test(tag) ? `\n${t}\n` : inner
+  }
+  return walk(root).replace(/[ \t\u00a0]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, limit)
 }

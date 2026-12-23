@@ -18,7 +18,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .chip { position: fixed; display: flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 8px; background: #fff; color: #2743b8; font-size: 12.5px; box-shadow: 0 0 0 1px #c3cdf2, 0 2px 6px rgba(16,24,64,.12); white-space: nowrap; }
 .chip:hover { background: #eef1fd; }
 .chip svg { width: 14px; height: 14px; }
-iframe { position: fixed; width: 368px; height: 220px; border: 0; border-radius: 16px; background: transparent; color-scheme: normal; box-shadow: 0 0 0 1px rgba(16,24,64,.12), 0 24px 60px -12px rgba(16,24,64,.42); }
+iframe { position: fixed; width: 372px; height: 660px; border: 0; border-radius: 16px; background: transparent; color-scheme: normal; box-shadow: 0 0 0 1px rgba(16,24,64,.12), 0 24px 60px -12px rgba(16,24,64,.42); transition: opacity .16s; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: no-preference) { .pill { animation: in .28s cubic-bezier(.2,.8,.2,1); } @keyframes in { from { transform: translateY(14px); opacity: 0; } } }
 `
@@ -159,11 +159,12 @@ export function startOverlay(): void {
 
   // ---- 填写窗口 ----
   let near: { left: number; top: number; bottom: number } | undefined
-  let height = 220
+  // 窗口大小固定，内容在里面滚动；只有屏幕放不下时才变矮
+  const height = 660
   function dock() {
     if (!frame) return
     const h = Math.min(height, innerHeight - 24)
-    const w = Math.min(368, innerWidth - 16)
+    const w = Math.min(372, innerWidth - 16)
     frame.style.width = `${w}px`
     frame.style.height = `${h}px`
     if (near) {
@@ -171,7 +172,7 @@ export function startOverlay(): void {
       frame.style.cssText += `;right:auto;bottom:auto;left:${Math.max(8, Math.min(near.left, innerWidth - w - 8))}px;top:${below ? near.bottom + 6 : Math.max(8, near.top - h - 6)}px`
     } else frame.style.cssText += ';left:auto;top:auto;right:12px;bottom:12px'
   }
-  const close = () => { if (frame) frame.hidden = true; void paint() }
+  const close = () => { if (frame) { frame.hidden = true } void paint() }
   addEventListener('resize', dock)
   addEventListener('pointerdown', (e) => { if (near && frame && !frame.hidden && e.target !== host) close() }, true)
 
@@ -183,9 +184,9 @@ export function startOverlay(): void {
         const alive = !!frame
         if (!frame) {
           frame = document.createElement('iframe')
-          frame.title = '智填'
+          frame.title = '顺手'
           frame.src = chrome.runtime.getURL('widget.html')
-          // 内容量出高度后再显示，按钮不会在手底下跳动
+          // 内容准备好再显示
           frame.style.opacity = '0'
           root.append(frame)
         }
@@ -195,7 +196,7 @@ export function startOverlay(): void {
         reply(alive)
         return
       }
-      case 'size': height = m.height; dock(); if (frame) frame.style.opacity = '1'; return
+      case 'ready': if (frame) frame.style.opacity = '1'; return
       case 'close': close(); return
       case 'status': status = m.text; void paint(); return
       case 'count': counts.set(m.frameId, m.count); void paint(); return

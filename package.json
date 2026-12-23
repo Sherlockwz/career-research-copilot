@@ -1,8 +1,8 @@
 {
-  "name": "smart-form-filler",
-  "version": "1.1.0",
+  "name": "shunshou",
+  "version": "1.2.0",
   "private": true,
-  "description": "智填：带多信息库、文件解析与 MCP 数据源的浏览器表单自动填写助手",
+  "description": "顺手：网页填写与整理助手，多用户资料、文件解析、连接器",
   "type": "module",
   "engines": {
     "node": ">=22.18"

@@ -1,7 +1,7 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
 import type { FillPlan, GroupType, PageField, Vault } from './types.ts'
 import { conceptsFor, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
-import { datePart, formatDate, matchOption, norm } from './text.ts'
+import { datePart, formatDate, matchOption, norm, regions } from './text.ts'
 import { basicOf, groupsOf, resolveRef } from './vault.ts'
 
 export interface MemoryItem { ref: string; at: number; by: 'user' | 'ai'; rev?: string }
@@ -12,7 +12,7 @@ export interface MatchResult {
   /** 本地判断不了，值得问模型 */
   unresolved: PageField[]
   /** 认得这个字段，但用户资料里没有对应内容 */
-  missing: { field: PageField; what: string; ref?: string }[]
+  missing: { field: PageField; what: string; ref?: string; /** 模型已经看过，资料没变就不再问 */ asked?: boolean }[]
 }
 
 const words = (s: string) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_\-.[\]]+/g, ' ').toLowerCase().trim()
@@ -133,7 +133,28 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     return alt && !sections.has(alt) && groupsOf(vault, alt).length ? alt : type
   }
 
+  /** 省市区下拉：几个框常共用「详细地址」一个标签，看选项里有哪一级 */
+  const region = (f: PageField, ref: string): boolean => {
+    if (org || (f.kind !== 'select' && f.kind !== 'combo') || !/^basic\.(address|province|city|nativePlace|hukou|country)$/.test(ref)) return false
+    const own = /nativePlace|hukou/.test(ref) ? regions(basic[ref.slice(6)] ?? '') : [...regions(basic.address ?? ''), basic.province, basic.city].filter((x): x is string => !!x?.trim())
+    if (!own.length) return false
+    if (!f.options.length) {
+      if (f.kind !== 'combo') return false
+      // 一个框里逐级选
+      if (own.length < 2) return false
+      out.plans.push({ fieldId: f.id, value: own.slice(0, 3).join('/'), confidence: 0.85, by: 'rule' })
+      return true
+    }
+    for (const x of [...own, basic.country, basic.nationality, '中国']) {
+      const i = x ? matchOption(f.options, x) : -1
+      if (i >= 0) { out.plans.push({ fieldId: f.id, value: f.options[i], confidence: 0.85, by: 'rule' }); return true }
+    }
+    return false
+  }
+
   const propose = (f: PageField, ref: string, confidence: number, by: FillPlan['by'], what: string) => {
+    if (region(f, ref)) return
+    if (f.kind === 'select' && !f.options.length) return void out.missing.push({ field: f, what: '资料：选好上一级后才有选项', asked: true })
     const value = resolveRef(vault, ref)
     if (!value) return void out.missing.push({ field: f, what, ref })
     const v = adapt(f, value)
@@ -164,6 +185,9 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
       if (known && known.rev === rev) out.missing.push({ field: f, what: '资料里没有相关内容' })
       else out.unresolved.push(f)
     }
+
+    // 称谓：Mr / Ms，不是职位
+    if (!org && !other && f.options.some((o) => /^(mr|先生)\.?$/i.test(o.trim()))) { propose(f, 'basic.gender', 0.9, 'rule', '性别'); continue }
 
     let hit = other ? null : findConcept(f, sect, concepts)
     if (!hit && !other && !sect) {
@@ -219,6 +243,7 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     }
     propose(f, ref, conf, 'rule', concept.zh)
   }
+  for (const m of out.missing) { const k = memory[sigs.get(m.field.id)!]; m.asked ||= !!k && !k.ref && k.rev === rev }
   return out
 }
 
@@ -252,11 +277,11 @@ export function accepts(accept: string, name: string, mime: string): boolean {
 export interface DocRef { id: string; name: string; mime: string; category: string; title: string; titleEn: string; createdAt: number }
 
 /** 上传用的文件名：姓名_文件名，中英文各一版 */
-export function fileName(v: Pick<Vault, 'name' | 'nameEn'>, d: Pick<DocRef, 'name' | 'title' | 'titleEn'>, lang: 'zh' | 'en'): string {
+export function fileName(v: { name: string; nameEn?: string }, d: Pick<DocRef, 'name' | 'title' | 'titleEn'>, lang: 'zh' | 'en'): string {
   const ext = d.name.match(/\.[A-Za-z0-9]{1,5}$/)?.[0].toLowerCase() ?? ''
   const base = d.name.slice(0, d.name.length - ext.length)
   const parts = lang === 'zh' ? [v.name, d.title || base] : [v.nameEn || v.name, d.titleEn || d.title || base]
-  return parts.join('_').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) + ext
+  return parts.filter(Boolean).join('_').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) + ext
 }
 
 /** 为上传框挑文件；类别唯一对应才选，同类多份取最新的 */

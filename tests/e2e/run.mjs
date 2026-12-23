@@ -1,6 +1,7 @@
 // 端到端：真实 Chromium 加载 dist/，配合本地模拟的模型接口与 MCP 服务。
 // 需要 Playwright：npm i --no-save playwright && npx playwright install chromium
 import assert from 'node:assert/strict'
+import { strFromU8, unzipSync } from 'fflate'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { mkdtempSync, readFileSync } from 'node:fs'
@@ -13,6 +14,7 @@ const dist = new URL('../../dist', here).pathname
 const shots = process.env.SHOTS
 const calls = []
 const mcpCalls = []
+const extra = []
 
 // ---- 模拟服务 ----
 const EXTRACTED = {
@@ -37,13 +39,18 @@ function answer(system, user) {
   if (system.includes('你把资料整理成')) {
     if (/云帆数据有限公司/.test(user)) return ORG
     if (/个人主页内容/.test(user)) return { kind: 'person', basic: { name: '张晓雨' }, entries: [{ type: 'publication', title: '向量化执行的代价模型', venue: 'VLDB', date: '2025-08' }] }
+    if (/换了号码/.test(user)) return { kind: 'person', category: '其他', title: '名片', basic: { name: '张晓雨', phone: '139-9999-0000', wechat: 'xy_card' }, ask: [{ q: '名片背面的英文名是你的吗？', options: ['是我的', '不是'], about: 'Rain Zhang' }] }
     return user.includes('李四') ? { category: '实习证明', title: '实习证明', basic: { name: '李四' }, entries: [{ type: 'internship', organization: '别的公司' }] } : EXTRACTED
   }
   if (system.includes('你维护一份')) {
+    if (/我的回答：是我的/.test(user)) return { set: { 'basic.nameEn': 'Rain Zhang' } }
+    if (/专业写错了/.test(user)) return /我的回答/.test(user) ? { set: { 'education.0.major': '人工智能' } } : { ask: [{ q: '哪一段的专业写错了？', options: ['复旦大学（硕士）', '浙江大学（本科）'] }, { q: '正确的专业是什么？', options: [] }] }
     if (/王芳/.test(user)) return { kind: 'person', nameEn: 'Wang Fang', set: { 'basic.name': '王芳' } }
     if (/去 Nootion 找护照/.test(user)) return /E12345678/.test(user) ? { set: { 'basic.passport': 'E12345678' } } : { search: ['护照'] }
     return { set: { 'basic.phone': '13911112222' }, add: [{ type: 'certificate', title: '软考高级' }] }
   }
+  if (system.includes('从笔记目录里挑')) return { pick: [...user.matchAll(/^(\d+)\|(.*)$/gm)].filter((m) => /证件/.test(m[2])).map((m) => +m[1]) }
+  if (system.includes('便于以后查阅的笔记')) return { title: '后端工程师岗位', markdown: '## 要求\n- 熟悉 Go' }
   if (system.includes('只有片段')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|护照/gm)].map((m) => [m[1], 'E12345678'])), keep: [...user.matchAll(/^(\d+)\|护照/gm)].map((m) => +m[1]) }
   if (system.includes('对照个人资料')) return { summary: '后端岗位', match: ['有后端实习'], gap: ['缺少 Go 经验'], advice: ['补充 Go 项目'], draft: { subject: '应聘后端', body: '您好……' } }
   const a = {}
@@ -73,8 +80,17 @@ const server = createServer(async (req, res) => {
     calls.push({ p: 'anthropic', key: req.headers['x-api-key'], user: JSON.stringify(j.messages[0].content), system: j.system[0].text })
     return send({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(answer(j.system[0].text, typeof j.messages[0].content === 'string' ? j.messages[0].content : '')) }], usage: { input_tokens: 50, cache_read_input_tokens: 10, output_tokens: 5 } })
   }
+  // 要授权才能用的自建服务：标准 OAuth，先登记再跳转到它自己的同意页
+  if (path.startsWith('/.well-known/oauth-protected-resource')) return send({ resource: `${base}/mcp`, authorization_servers: [base] })
+  if (path.startsWith('/.well-known/oauth-authorization-server')) return send({ issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`, scopes_supported: ['read', 'write'], code_challenge_methods_supported: ['S256'] })
+  if (path === '/register') { res.writeHead(201, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ client_id: 'c1', redirect_uris: JSON.parse(body).redirect_uris })) }
+  // 没登录时先登录，而且登录完落在首页，不回授权页
+  if (path === '/authorize' && !/in=1/.test(req.headers.cookie ?? '')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<meta charset="utf-8"><a id="in" href="/signed">登录</a>') }
+  if (path === '/signed') { res.writeHead(302, { location: '/', 'set-cookie': 'in=1; Path=/' }); return res.end() }
+  if (path === '/authorize') { const q = new URL(req.url, base).searchParams; res.writeHead(200, { 'content-type': 'text/html' }); return res.end(`<meta charset="utf-8"><h1>允许顺手访问吗</h1><p id="scope">${q.get('scope')}</p><a id="ok" href="${q.get('redirect_uri')}?code=k1&state=${q.get('state')}">允许</a>`) }
+  if (path === '/token') return send({ access_token: 'nt_ok', refresh_token: 'r1', expires_in: 3600, token_type: 'Bearer' })
   if (path === '/mcp') {
-    if (req.headers.authorization !== 'Bearer nt_ok') { res.writeHead(401); return res.end('{}') }
+    if (req.headers.authorization !== 'Bearer nt_ok') { res.writeHead(401, { 'www-authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"` }); return res.end('{}') }
     const j = JSON.parse(body)
     mcpCalls.push(j)
     if (j.id === undefined) { res.writeHead(202); return res.end() }
@@ -83,7 +99,13 @@ const server = createServer(async (req, res) => {
       : j.method === 'tools/list' ? { tools: [
         { name: 'search', annotations: { readOnlyHint: true }, inputSchema: { properties: { query: { type: 'string' } } } },
         { name: 'read_page', annotations: { readOnlyHint: true }, inputSchema: { properties: { pageId: { type: 'string' } }, required: ['pageId'] } },
+        { name: 'list_spaces', annotations: { readOnlyHint: true }, inputSchema: { properties: {} } },
+        { name: 'list_pages', annotations: { readOnlyHint: true }, inputSchema: { properties: { spaceId: { type: 'string' } }, required: ['spaceId'] } },
+        { name: 'create_page', annotations: { readOnlyHint: false }, inputSchema: { properties: { spaceId: { type: 'string' }, title: { type: 'string' }, markdown: { type: 'string' }, parentId: { type: 'string' } }, required: ['spaceId', 'title'] } },
         { name: 'update_page', annotations: { readOnlyHint: false }, inputSchema: { properties: { pageId: {} } } }] }
+      : j.params.name === 'list_spaces' ? text([{ id: 's1', name: '晓雨的空间' }])
+      : j.params.name === 'list_pages' ? text([{ id: 'p1', title: '证件信息', parentId: null }, { id: 'p2', title: '菜谱', parentId: null }, ...extra])
+      : j.params.name === 'create_page' ? text({ id: 'new1', url: `${base}/page/new1`, title: j.params.arguments.title })
       : j.params.name === 'search' ? text(/护照/.test(j.params.arguments.query) ? [{ id: 'p1', title: '证件信息', kind: 'page', snippet: '\u0001护照\u0002号' }] : [])
       : text('{"title":"证件信息"}\n\n张晓雨 护照号：E12345678，有效期至 2031-01\n\n[护照扫描件.txt](/api/attachments/att-1)')
     // 与 Nootion 一致：首次 tools/call 以事件流返回，先推一条通知
@@ -104,13 +126,13 @@ await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
 
 // ---- 浏览器 ----
-const ctx = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'zt-')), { channel: 'chromium', headless: true, viewport: null, args: ['--window-size=1180,900', ...(shots ? ['--force-device-scale-factor=2'] : []), `--disable-extensions-except=${dist}`, `--load-extension=${dist}`] })
+const ctx = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'zt-')), { channel: 'chromium', headless: true, viewport: null, args: ['--window-size=1440,900', ...(shots ? ['--force-device-scale-factor=2'] : []), `--disable-extensions-except=${dist}`, `--load-extension=${dist}`] })
 const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'))
 const ext = `chrome-extension://${new URL(sw.url()).host}`
 ctx.setDefaultTimeout(8000)
 const errors = []
 ctx.on('weberror', (e) => errors.push(e.error().message))
-const shot = async (p, name) => { if (shots) await p.screenshot({ path: `${shots}/${name}.png`, fullPage: true }) }
+const shot = async (p, name) => { if (!shots) return; await p.waitForTimeout(450); await p.screenshot({ path: `${shots}/${name}.png`, fullPage: false }) }
 const step = (s) => console.log('✓', s)
 
 // 按钮和窗口都在封闭的 Shadow DOM 里，只能像真人一样按坐标点
@@ -120,69 +142,184 @@ const until = async (what, fn) => { for (let i = 0; i < 80; i++) { if (await fn(
 
 try {
   const m = await ctx.newPage()
-  m.on('dialog', (d) => d.accept())
   await m.goto(`${ext}/manage.html#model`)
+  await m.getByRole('button', { name: '连接接口' }).waitFor()
   await shot(m, 'model-empty')
-  await m.getByLabel('地址').fill(base)
-  await m.getByLabel('API Key').fill('sk-test')
-  await m.getByLabel('模型', { exact: true }).focus()
-  await m.getByRole('button', { name: 'mock-small' }).click()
-  await m.getByRole('button', { name: 'mock-large' }).click()
-  await m.getByRole('button', { name: '测试并保存' }).click()
-  await m.getByRole('radio', { name: 'mock-large' }).waitFor()
-  await m.getByRole('button', { name: '添加另一个接口' }).click()
-  await m.getByLabel('地址').fill(`${base}/v1/messages`)
-  await m.getByLabel('API Key').fill('ak')
-  await m.getByLabel('模型', { exact: true }).fill('claude-x')
-  await m.getByLabel('模型', { exact: true }).press('Enter')
-  await m.getByRole('button', { name: '测试并保存' }).click()
-  await m.getByRole('radio', { name: 'claude-x' }).waitFor()
-  assert.equal(calls.at(-1).key, 'ak')
-  await m.getByRole('radio', { name: 'mock-small' }).click()
+  const connectModel = async (button, address, key) => {
+    await m.getByRole('button', { name: button }).click()
+    const d = m.getByRole('dialog')
+    await d.getByLabel('地址').fill(address)
+    await d.getByLabel('API Key').fill(key)
+    await d.getByRole('button', { name: '连接', exact: true }).click()
+    await d.waitFor({ state: 'detached' })
+  }
+  await connectModel('连接接口', base, 'sk-test')
+  await connectModel('连接另一个接口', `${base}/v1/messages`, 'ak')
+  assert.equal(await m.locator('.list li').count(), 2)
+  assert.equal(await m.getByText('选中的是默认使用的').count(), 0)
   await shot(m, 'model')
-  step('模型：两个接口、三个模型，协议自动识别，不支持的参数自动去掉')
+  step('模型：只连接接口，不在这里选模型')
 
   await m.goto(`${ext}/manage.html`)
   await m.reload()
-  await m.getByText('放点资料进来').waitFor()
+  const dock = m.locator('.dock')
+  await dock.getByText('把文件拖到页面任意位置').waitFor()
   await shot(m, 'empty')
-  await m.setInputFiles('input[type=file]', [{ name: '简历最终版(3).pdf', mimeType: 'text/plain', buffer: Buffer.from('张晓雨 复旦大学') }].map((f) => ({ ...f, name: '简历最终版(3).txt' })))
+  // 面板、输入框、标签栏的位置和大小在整个过程中都不能变
+  const still = () => m.evaluate(() => ['.dock', '.dock-pane', '.composer', '.dock .tabs', '.composer textarea', '.page .tabs', '.head'].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [q, r.x, r.y, r.width, r.height].map((x) => (typeof x === 'number' ? Math.round(x) : x)).join(' ') }))
+  const frame = await still()
+  const steady = async (when) => assert.deepEqual(await still(), frame, `布局动了：${when}`)
+  const chooseModel = async (root, q) => { await root.getByRole('button', { name: '模型' }).click(); await root.getByRole('combobox', { name: '搜索模型' }).fill(q); await root.getByRole('option', { name: q }).first().click() }
+  const file = (name, text) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(text) })
+  const drop = (...fs) => m.setInputFiles('.composer input[type=file]', fs)
+  const go = () => dock.locator('.composer .btn.main').click()
+  const tabOf = (name) => dock.getByRole('tab', { name })
+
+  await drop(file('简历最终版(3).txt', '张晓雨 复旦大学'), file('只看一眼.txt', '张晓雨 换了号码 名片'))
+  await dock.getByText('2 份待整理').waitFor()
+  await steady('放进文件')
+  assert.equal(calls.length, 0)
+  await dock.getByLabel('只看一眼.txt 的备注').fill('这是名片')
+  await dock.getByRole('checkbox').nth(1).uncheck()
+  await shot(m, 'staged')
+  await dock.getByRole('button', { name: '移走 只看一眼.txt' }).click()
+  await dock.getByText('1 份待整理').waitFor()
+  await go()
+  await steady('等模型')
+  await chooseModel(dock, 'mock-small')
   await m.getByText('复旦大学').first().waitFor()
-  assert.equal(await m.getByRole('textbox', { name: '名称', exact: true }).inputValue(), '张晓雨')
-  await m.setInputFiles('input[type=file]', [{ name: '实习证明.txt', mimeType: 'text/plain', buffer: Buffer.from('兹证明李四在我司实习') }])
-  await m.getByText('上写的是「李四」').waitFor()
+  await steady('读完文件')
+  assert.equal(await m.getByRole('textbox', { name: '用户名' }).inputValue(), '张晓雨')
+  await tabOf('改动').click()
+  await dock.getByRole('button', { name: /教育经历 \/ 复旦大学/ }).click()
+  await m.locator('.slip.flash').waitFor()
+  await shot(m, 'review')
+  const tall = () => m.locator('.facts').evaluate((e) => e.offsetHeight)
+  const h = await tall()
+  await dock.getByRole('button', { name: '全部接受' }).click()
+  await dock.getByText('AI 每次改了资料的哪里').waitFor()
+  assert.equal(await tall(), h)
+  assert.equal(await m.locator('.page .new').count(), 0)
+  await steady('全部接受')
+  step('文件：批量放入、先写备注再整理；改动逐条列出，点一下跳到资料里')
+
+  await m.getByRole('textbox', { name: '用户名' }).fill('晓雨-求职')
+  await m.getByRole('textbox', { name: '用户名' }).press('Enter')
+  await m.locator('.rail').getByText('晓雨-求职').waitFor()
+  assert.equal(await m.getByRole('textbox', { name: '姓名', exact: true }).inputValue(), '张晓雨')
+  assert.deepEqual(await m.locator('.title').evaluate((e) => [e.tagName, e.scrollHeight <= e.clientHeight + 1]), ['INPUT', true])
+  step('用户名和填表用的姓名分开，改用户名不影响姓名')
+
+  await drop(file('实习证明.txt', '兹证明李四在我司实习'), file('名片.txt', '张晓雨 换了号码 名片'))
+  await dock.getByLabel('名片.txt 的备注').fill('去年印的名片')
+  await dock.getByRole('checkbox').nth(1).uncheck()
+  await go()
+  await tabOf('提问').click()
+  await dock.getByText('这份文件上的名字是「李四」').waitFor()
+  await dock.getByText('手机号，「名片.txt」里写的和现有资料不一样').waitFor()
+  await dock.getByText('名片背面的英文名是你的吗').waitFor()
+  assert.ok(calls.some((c) => c.user.includes('去年印的名片')))
   assert.equal(await m.getByText('别的公司').count(), 0)
+  assert.equal(await m.getByRole('textbox', { name: '手机号', exact: true }).inputValue(), '138-0000-1234')
+  await shot(m, 'ask')
+  await dock.getByLabel('内容不要').check()
+  await dock.getByLabel('换成新的：139-9999-0000').check()
+  await dock.getByLabel('是我的', { exact: true }).check()
+  await steady('回答问题')
+  await dock.getByRole('button', { name: '提交回答' }).click()
+  await until('冲突按选择改', async () => (await m.getByRole('textbox', { name: '手机号', exact: true }).inputValue()) === '139-9999-0000')
+  await until('模型按回答改', async () => (await m.getByRole('textbox', { name: '英文名', exact: true }).inputValue()) === 'Rain Zhang')
+  await tabOf('改动').click()
+  await dock.getByRole('button', { name: '全部拒绝' }).click()
+  await m.getByRole('dialog').getByRole('button', { name: '全部拒绝' }).click()
+  await until('还原', async () => (await m.getByRole('textbox', { name: '英文名', exact: true }).inputValue()) === 'Zhang Xiaoyu')
+  assert.equal(await m.getByRole('textbox', { name: '微信号', exact: true }).count(), 0)
+  await m.getByRole('tab', { name: /^文件/ }).first().click()
+  assert.equal(await m.locator('.fname input').count(), 4)
+  await m.getByRole('tab', { name: '资料' }).click()
+  step('提问：名字不符、内容冲突、模型拿不准都先问；不留原件的读完就删')
+
   const n = calls.length
-  await m.setInputFiles('input[type=file]', [{ name: '又一份.txt', mimeType: 'text/plain', buffer: Buffer.from('张晓雨 复旦大学') }])
+  await drop(file('又一份.txt', '张晓雨 复旦大学'))
   await m.getByText('已经存过').waitFor()
   assert.equal(calls.length, n)
-  step('文件：自动认出是谁、是什么；他人文件先问；重复文件不花 token')
-
-  const say = async (t) => { await m.getByRole('textbox', { name: '添加资料' }).fill(t); await m.getByRole('button', { name: '交给 AI 整理' }).click() }
+  const say = async (t) => { await m.getByRole('textbox', { name: '添加资料' }).fill(t); await go() }
   await say('手机号换成 13911112222，刚拿了软考高级')
-  await m.getByText('138-0000-1234 → 13911112222').waitFor()
-  await m.getByText('软考高级').last().waitFor()
-  await m.getByRole('button', { name: '撤销' }).click()
-  await until('撤销', async () => (await m.getByRole('textbox', { name: '手机号' }).inputValue()) === '138-0000-1234')
-  step('一句话更新资料，可撤销')
+  await tabOf('改动').and(m.locator('[aria-selected=true]')).waitFor()
+  await dock.getByText('139-9999-0000').waitFor()
+  await dock.locator('article', { hasText: '软考高级' }).getByRole('button', { name: '接受' }).click()
+  await dock.locator('article', { hasText: '13911112222' }).getByRole('button', { name: '拒绝', exact: true }).click()
+  await until('拒绝后还原', async () => (await m.getByRole('textbox', { name: '手机号', exact: true }).inputValue()) === '139-9999-0000')
+  await m.locator('.page').getByText('软考高级').waitFor()
+  await say('专业写错了')
+  await dock.getByLabel('复旦大学（硕士）').check()
+  await dock.getByLabel('正确的专业是什么？ 自己写').fill('人工智能')
+  await dock.getByRole('button', { name: '提交回答' }).click()
+  await m.locator('.page').getByText('人工智能').waitFor()
+  await dock.getByRole('button', { name: '全部拒绝' }).click()
+  await m.getByRole('dialog').getByRole('button', { name: '全部拒绝' }).click()
+  await steady('一句话修改')
+  // 只为后面的断言把手机号改回来
+  await m.getByRole('textbox', { name: '手机号', exact: true }).fill('138-0000-1234')
+  await m.getByRole('textbox', { name: '手机号', exact: true }).blur()
+  step('一句话更新：逐条接受或拒绝；说不清时一次问几个问题，可选可写')
+
+  // 点开一条能改，点别处收起；标题都能改；删除要确认
+  await m.getByTitle('点击修改').first().click()
+  await m.locator('.entry.open').waitFor()
+  await m.locator('.page-body').click({ position: { x: 5, y: 5 } })
+  await m.locator('.entry.open').waitFor({ state: 'detached' })
+  assert.equal(await m.getByText('收起', { exact: true }).count(), 0)
+  assert.equal(await m.locator('.sec > h2').count(), await m.getByLabel('分区标题').count())
+  await m.getByTitle('点击修改').filter({ hasText: 'ACM' }).click()
+  await m.getByRole('button', { name: '删除这条' }).click()
+  await m.getByRole('dialog').getByRole('button', { name: '取消' }).click()
+  await m.locator('.page-body').click({ position: { x: 5, y: 5 } })
+  await m.locator('.origin .link').first().waitFor()
+  step('条目点别处收起，标题统一可改，删除弹窗确认，来源可点开原件')
 
   await say(`${base}/home`)
-  await m.getByText(/晓雨的主页：新增/).waitFor()
-  await m.getByRole('button', { name: /向量化执行的代价模型/ }).waitFor()
-  await m.getByRole('tab', { name: /数据源/ }).click()
+  await dock.getByText('已连接「晓雨的主页」').waitFor()
+  assert.ok(!calls.some((c) => c.user.includes('个人主页内容')), '接入后不应自动整理')
+  await dock.getByRole('button', { name: '现在整理' }).click()
+  await m.getByRole('dialog').getByLabel('要整理哪些内容').fill('只要论文')
+  await m.getByRole('dialog').getByRole('button', { name: '开始整理' }).click()
+  await m.locator('.page').getByText('向量化执行的代价模型').waitFor()
+  assert.ok(calls.at(-1).user.includes('只要论文'))
+  await tabOf('改动').click()
+  await dock.getByRole('button', { name: '全部接受' }).click()
+  await steady('整理网页')
+
+  await m.getByRole('tab', { name: /连接器/ }).click()
   await m.getByLabel('地址').fill(`${base}/mcp`)
-  await m.getByLabel('访问令牌').fill('nt_ok')
-  await m.getByRole('button', { name: '接入' }).click()
-  await m.getByText('/mcp，').waitFor()
-  await m.getByText('没有搜到相关内容').waitFor()
+  await m.getByRole('combobox', { name: '更新周期', exact: true }).selectOption('1')
+  const consent = ctx.waitForEvent('page')
+  await m.getByRole('button', { name: '连接', exact: true }).click()
+  const pop = await consent
+  await pop.locator('#in').click()
+  await pop.locator('#ok').waitFor()
+  assert.equal(await pop.locator('#scope').textContent(), 'read write')
+  await pop.locator('#ok').click()
+  await dock.getByText('记下了 2 个页面的目录').waitFor()
+  await m.getByText('可读，可新建页面').waitFor()
+  assert.ok(!mcpCalls.some((c) => c.params?.name === 'read_page'), '接入后不应读正文')
   await shot(m, 'sources')
-  step('数据源：个人主页与 MCP 用同一个入口接入，主页内容自动整理进资料')
+  extra.push({ id: 'p3', title: '证件更新', parentId: null })
+  await m.getByRole('button', { name: /^更新 127/ }).click()
+  await m.getByText('有新内容还没整理').waitFor()
+  await m.getByRole('button', { name: /的目录$/ }).click()
+  await m.getByRole('dialog').getByText('菜谱').waitFor()
+  await m.getByRole('dialog').getByRole('button', { name: '关闭' }).click()
+  await steady('连接器')
+  step('连接器：自建服务跳转到它自己的页面授权；接入不自动整理；有目录、可设更新周期')
 
   // 让简历以 PDF 身份参与附件匹配
   await m.evaluate(() => new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => { const s = r.result.transaction('docs', 'readwrite').objectStore('docs'); s.getAll().onsuccess = (e) => { const d = e.target.result.find((x) => x.name.startsWith('简历')); s.put({ ...d, name: '简历最终版(3).pdf', mime: 'application/pdf' }).onsuccess = ok } } }))
   await m.reload()
-  await m.getByRole('tab', { name: /文件/ }).click()
-  assert.equal(await m.getByRole('textbox', { name: '英文文件名' }).first().inputValue(), 'Resume')
+  await m.getByRole('tab', { name: /^文件/ }).first().click()
+  assert.equal(await m.locator('li', { hasText: '简历最终版' }).getByRole('textbox', { name: '英文文件名' }).inputValue(), 'Resume')
+  const overlap = await m.locator('.fname').first().evaluate((e) => { const x = [...e.children].map((c) => c.getBoundingClientRect()); return x.some((r, i) => i && r.left < x[i - 1].right - 0.5) })
+  assert.equal(overlap, false)
   await shot(m, 'files')
   await m.getByRole('tab', { name: '资料' }).click()
   await shot(m, 'vault')
@@ -199,11 +336,16 @@ try {
   if (shots) await form.screenshot({ path: `${shots}/pill.png` })
   await clickPill(form)
   let w = await widgetOf(form)
-  await w.getByRole('button', { name: '填写' }).waitFor()
-  assert.deepEqual(await w.getByLabel('模型').locator('option').allTextContents(), ['mock-small', 'mock-large', 'claude-x'])
+  await w.getByRole('button', { name: '填写', exact: true }).waitFor()
+  await w.getByRole('button', { name: '模型' }).click()
+  await w.getByRole('combobox', { name: '搜索模型' }).fill('large')
+  assert.deepEqual(await w.getByRole('option').locator('.grow > span').allTextContents(), ['mock-large', 'mock-large', 'large', 'large'])
+  await w.getByRole('combobox', { name: '搜索模型' }).press('Escape')
+  const inner = () => w.evaluate(() => ['.w-set', '.w-fill .btn.big', '.w-note', '.learn', '.res', '.w-foot'].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return `${q} ${Math.round(r.y)} ${Math.round(r.height)} ${innerHeight}` }))
+  const inside = await inner()
   if (shots) await form.screenshot({ path: `${shots}/widget-before.png` })
   const before = calls.length
-  await w.getByRole('button', { name: '填写' }).click()
+  await w.getByRole('button', { name: '填写', exact: true }).click()
   await w.getByRole('heading', { name: /^已填 \d+/ }).waitFor({ timeout: 9000 })
   await form.waitForTimeout(300)
   if (shots) await form.screenshot({ path: `${shots}/widget-after.png` })
@@ -232,36 +374,55 @@ try {
   assert.equal(fill.length, 1)
   assert.ok(fill[0].user.includes('127.0.0.1') && !/学校名称|手机号码/.test(fill[0].user))
   assert.ok(fill[0].user.length < 2200, `提示过长 ${fill[0].user.length}`)
-  assert.ok(mcpCalls.filter((c) => c.method === 'tools/call').every((c) => ['search', 'read_page'].includes(c.params.name)))
+  assert.ok(mcpCalls.filter((c) => c.method === 'tools/call').every((c) => ['search', 'read_page', 'list_spaces', 'list_pages'].includes(c.params.name)))
   step(`省 token：只有 1 次匹配请求，正文 ${fill[0].user.length} 字符`)
 
-  await w.getByText('已存进资料：').waitFor()
+  await w.getByText('从连接器存进资料：').waitFor()
+  assert.deepEqual(await inner(), inside)
   await until('护照存进资料', async () => (await m.getByRole('textbox', { name: '护照号' }).count()) > 0)
-  step('数据源里找到的长期信息自动存进资料')
+  step('连接器里找到的长期信息存进资料，并列入待确认')
 
   // 上传框旁的按钮：选英文名版本
   const near = async (sel) => { await form.locator(sel).scrollIntoViewIfNeeded(); await form.waitForTimeout(900); const b = await form.locator(sel).boundingBox(); await form.mouse.click(b.x + b.width + 40, b.y + b.height / 2) }
   await near('label.btn')
   await w.getByRole('heading', { name: '选文件：上传简历' }).waitFor()
-  await w.getByRole('button', { name: 'Zhang Xiaoyu_Resume.pdf' }).waitFor()
-  if (shots) { await form.waitForTimeout(300); await form.screenshot({ path: `${shots}/pick.png` }) }
-  await w.getByRole('button', { name: 'Zhang Xiaoyu_Resume.pdf' }).click()
+  await w.getByRole('button', { name: '文件', exact: true }).click()
+  assert.equal(await w.getByRole('option').count(), 1)
+  if (shots) await form.screenshot({ path: `${shots}/pick-open.png` })
+  await w.getByRole('option').first().click()
+  if (shots) await form.screenshot({ path: `${shots}/pick.png` })
+  await w.getByLabel('自定义文件名').fill('晓雨-后端')
+  await w.getByRole('button', { name: '上传这个文件' }).click()
+  await until('自定义名附件', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === '晓雨-后端.pdf'))
+  await near('label.btn')
+  await w.getByRole('radio', { name: 'Zhang Xiaoyu_Resume.pdf' }).check()
+  await w.getByRole('button', { name: '上传这个文件' }).click()
   await until('英文名附件', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === 'Zhang Xiaoyu_Resume.pdf'))
-  step('上传框旁可直接选中文名或英文名版本')
+  step('上传框旁先选文件，再选中文名、英文名或自己写')
 
-  await form.locator('#wx').fill('xiaoyu_wx')
-  await form.locator('#wx').blur()
   await clickPill(form)
-  await w.getByText('xiaoyu_wx').waitFor()
-  await w.getByRole('button', { name: '存进资料' }).click()
-  await w.getByText('你补填的内容').waitFor({ state: 'detached' })
+  const left = async () => +(await w.getByRole('tab', { name: /没填上/ }).locator('b').textContent())
+  await w.getByRole('tab', { name: /没填上/ }).waitFor()
+  const k0 = await left()
+  await form.locator('#wx').fill('xiaoyu_wx')
+  await form.locator('#ep').fill('13700000000')
+  await form.locator('#ep').blur()
+  await w.locator('.learn').getByText('xiaoyu_wx').waitFor()
+  await until('没填上的少两项', async () => (await left()) === k0 - 2)
+  assert.deepEqual(await inner(), inside)
+  await w.locator('.learn label', { hasText: '13700000000' }).getByRole('checkbox').uncheck()
+  await form.waitForTimeout(350)
+  if (shots) await form.screenshot({ path: `${shots}/learn.png` })
+  assert.equal(await w.getByText('不用').count(), 0)
+  await w.getByRole('button', { name: '存 1 项' }).click()
+  await until('存完只剩没勾的', async () => (await w.locator('.learn label').count()) === 1)
   await form.reload()
   await form.waitForTimeout(900)
   await clickPill(form)
   w = await widgetOf(form)
   await w.getByLabel('备注').fill('用英文回答')
   const again = calls.length
-  await w.getByRole('button', { name: '填写' }).click()
+  await w.getByRole('button', { name: '填写', exact: true }).click()
   await w.getByRole('heading', { name: /^已填 \d+/ }).waitFor()
   assert.equal(await val('#wx'), 'xiaoyu_wx')
   assert.equal(await val('#pp'), 'E12345678')
@@ -272,11 +433,23 @@ try {
 
   // 换人
   await m.getByRole('button', { name: '新建用户' }).click()
-  await m.getByText('放点资料进来').waitFor()
+  await m.getByText('还没有内容。把简历').waitFor()
+  const users = () => m.locator('.rail-list button').count()
+  const had = await users()
+  await m.locator('.rail').getByText('晓雨-求职').click()
+  await until('空白用户自动丢掉', async () => (await users()) === had - 1)
+  await m.getByRole('button', { name: '新建用户' }).click()
+  await m.getByText('还没有内容。把简历').waitFor()
+  await m.getByRole('textbox', { name: '添加资料' }).fill('我是王')
+  await m.locator('.rail').getByText('晓雨-求职').click()
+  await m.waitForTimeout(600)
+  assert.equal(await users(), had)
+  await m.locator('.rail').getByText('新用户').click()
+  await until('没发送的字还在', async () => (await m.getByRole('textbox', { name: '添加资料' }).inputValue()) === '我是王')
   await say('我是王芳')
-  await until('命名', async () => (await m.getByRole('textbox', { name: '名称', exact: true }).inputValue().catch(() => '')) === '王芳')
-  await until('窗口跟着切换', async () => (await w.getByLabel('用户').locator('option:checked').textContent()) === '王芳')
-  await w.getByRole('button', { name: '填写' }).click()
+  await until('命名', async () => (await m.getByRole('textbox', { name: '用户名' }).inputValue().catch(() => '')) === '王芳')
+  await until('窗口跟着切换', async () => (await w.getByRole('button', { name: '用户', exact: true }).textContent()).includes('王芳'))
+  await w.getByRole('button', { name: '填写', exact: true }).click()
   await until('改填', async () => (await val('#n')) === '王芳')
   await w.getByRole('heading', { name: /^已填 \d+/ }).waitFor()
   assert.equal(await val('#mail'), '')
@@ -285,10 +458,10 @@ try {
   assert.equal(await form.locator('#cv').evaluate((e) => e.files.length), 0)
   assert.equal(await form.locator('#combo span').textContent(), '上海')
   await w.getByText('这里还是上一位的内容').waitFor()
-  await m.getByRole('tab', { name: /数据源/ }).click()
+  await m.getByRole('tab', { name: /连接器/ }).click()
   await m.getByText('只给「王芳」用').waitFor()
   assert.equal(await m.locator('.list li').count(), 0)
-  step('换用户：上一位的内容被清掉；数据源和记忆互不相通')
+  step('换用户：上一位的内容被清掉；连接器和记忆互不相通；空白用户自动丢掉，写过字的留着')
 
   // 解析
   const paper = await ctx.newPage()
@@ -297,28 +470,33 @@ try {
   await paper.setContent(`<h1>在读证明</h1><p>${'王芳就读于本校，'.repeat(12)}LONG9911</p>`)
   const long = await paper.pdf()
   const png = await paper.screenshot()
+  // 整份都是图片的 PDF：一个字也抽不出来
+  await paper.setContent(`<img src="data:image/png;base64,${png.toString('base64')}" style="width:100%">`)
+  const scan = await paper.pdf()
   await paper.close()
-  const sent = async (mark, act) => { const k = calls.length; await act(); await until(mark, () => calls.slice(k).some((c) => c.user.includes(mark))) }
-  await sent('PDF-7788', () => m.setInputFiles('input[type=file]', [{ name: '成绩单.pdf', mimeType: 'application/pdf', buffer: pdf }]))
+  const sent = async (mark, act) => { const k = calls.length; await act(); await dock.getByText(/份待整理/).waitFor(); await go(); await until(mark, () => calls.slice(k).some((c) => c.user.includes(mark))) }
+  await sent('PDF-7788', () => m.setInputFiles('.composer input[type=file]', [{ name: '成绩单.pdf', mimeType: 'application/pdf', buffer: pdf }]))
   assert.ok(calls.some((c) => c.user.includes('PDF-7788') && c.user.includes('data:image/')))
-  await sent('LONG9911', () => m.setInputFiles('input[type=file]', [{ name: '在读证明.pdf', mimeType: 'application/pdf', buffer: long }]))
+  await sent('LONG9911', () => m.setInputFiles('.composer input[type=file]', [{ name: '在读证明.pdf', mimeType: 'application/pdf', buffer: long }]))
   assert.ok(!calls.some((c) => c.user.includes('LONG9911') && c.user.includes('data:image/')), '有文字层的 PDF 不应发图片')
-  await sent('data:image/', () => m.setInputFiles('input[type=file]', [{ name: '奖状.png', mimeType: 'image/png', buffer: png }]))
+  await sent('data:image/', () => m.setInputFiles('.composer input[type=file]', [{ name: '扫描件.pdf', mimeType: 'application/pdf', buffer: scan }]))
+  await sent('data:image/', () => m.setInputFiles('.composer input[type=file]', [{ name: '奖状.png', mimeType: 'image/png', buffer: png }]))
   step('解析：PDF 文字、扫描件、图片都能送到模型')
 
   // 公司
   await m.getByRole('button', { name: '新建用户' }).click()
-  await m.getByText('放点资料进来').waitFor()
-  await m.setInputFiles('input[type=file]', [{ name: 'IMG_0231.txt', mimeType: 'text/plain', buffer: Buffer.from('营业执照 杭州云帆数据有限公司') }])
+  await m.getByText('还没有内容。把简历').waitFor()
+  await m.setInputFiles('.composer input[type=file]', [{ name: 'IMG_0231.txt', mimeType: 'text/plain', buffer: Buffer.from('营业执照 杭州云帆数据有限公司') }])
+  await go()
   await m.getByText('公司或机构').waitFor()
-  await m.getByRole('heading', { name: '产品' }).waitFor()
+  await m.getByLabel('分区标题').nth(1).waitFor()
   await shot(m, 'org')
   await form.goto(`${base}/org.html`)
   await form.waitForTimeout(900)
   await clickPill(form)
   w = await widgetOf(form)
   const free = calls.length
-  await w.getByRole('button', { name: '填写' }).click()
+  await w.getByRole('button', { name: '填写', exact: true }).click()
   await w.getByRole('heading', { name: /^已填/ }).waitFor()
   assert.deepEqual(await Promise.all([0, 1, 2, 3, 4, 5, 6].map((i) => val(`#f${i}`))), ['杭州云帆数据有限公司', '91330100MA2XXXXX0X', '陈立', '1000 万元', '2018-05-21', '杭州市西湖区文三路 1 号', '0571-88880000'])
   assert.equal(await form.locator('#lic').evaluate((e) => e.files[0]?.name), '杭州云帆数据有限公司_营业执照.txt')
@@ -338,6 +516,19 @@ try {
   w = await widgetOf(form)
   await w.getByRole('button', { name: '分析这个页面' }).click()
   await w.getByText('缺少 Go 经验').waitFor()
+  if (shots) await form.screenshot({ path: `${shots}/read.png` })
+  await m.locator('.rail').getByText('晓雨-求职').click()
+  await w.getByRole('button', { name: '返回填写' }).click()
+  await w.getByRole('button', { name: '整理到连接器' }).click()
+  await w.getByLabel('整理说明').fill('只要要求')
+  await w.getByRole('button', { name: '位置' }).click()
+  await w.getByRole('option', { name: '证件信息' }).click()
+  await w.getByRole('button', { name: /^整理到 127/ }).click()
+  await w.getByText('新建「后端工程师岗位」').waitFor()
+  if (shots) await form.screenshot({ path: `${shots}/clip.png` })
+  const made = mcpCalls.find((c) => c.params?.name === 'create_page').params.arguments
+  assert.deepEqual([made.spaceId, made.parentId, made.title, made.markdown.includes('熟悉 Go'), made.markdown.includes('/job.html')], ['s1', 'p1', '后端工程师岗位', true, true])
+  step('把网页整理成笔记，写进选定的连接器和位置')
   step('没有表单时不打扰；从工具栏打开可分析页面；网页自行嵌入窗口拿不到内容')
 
   await m.goto(`${ext}/manage.html#usage`)
@@ -345,15 +536,28 @@ try {
   await m.getByText('近 14 天每日 token').waitFor()
   await shot(m, 'usage')
   await m.goto(`${ext}/manage.html#backup`)
-  await m.getByRole('button', { name: '导出备份' }).waitFor()
+  const save = m.waitForEvent('download')
+  await m.locator('.list li', { hasText: '晓雨-求职' }).getByRole('button', { name: '导出' }).click()
+  const zip = readFileSync(await (await save).path())
+  const data = strFromU8(unzipSync(new Uint8Array(zip))['data.json'])
+  assert.ok(!/nt_ok|sk-test|"r1"/.test(data), '导出文件里不能有授权和 Key')
+  await m.setInputFiles('input[type=file]', [{ name: 'a.zip', mimeType: 'application/zip', buffer: zip }])
+  await m.getByText('已导入「晓雨-求职 2」').waitFor()
   await shot(m, 'backup')
+  await m.locator('.rail').getByText('晓雨-求职 2').click()
+  await m.locator('.page').getByText('复旦大学').first().waitFor()
+  await m.getByRole('tab', { name: /^文件/ }).first().click()
+  await m.getByText('原名 简历最终版').waitFor()
+  await m.getByRole('tab', { name: /连接器/ }).click()
+  await m.getByRole('button', { name: '重新连接' }).waitFor()
+  step('导出导入：带文件、连接器目录和记忆，不带 Key 和授权')
   assert.deepEqual(errors, [])
   console.log('全部通过')
 } catch (e) {
   console.error(e)
   const f = ctx.pages().flatMap((p) => p.frames()).find((x) => x.url().includes('widget.html'))
   if (f) console.error('填写窗口：', await f.locator('body').innerText().catch(() => ''))
-  console.error('管理页：', (await ctx.pages().find((x) => x.url().includes('manage.html'))?.locator('main').innerText())?.slice(0, 900))
+  console.error('管理页：', (await ctx.pages().find((x) => x.url().includes('manage.html'))?.locator('#root').innerText())?.slice(-1200))
   console.error('页面错误：', errors)
   process.exitCode = 1
 } finally {

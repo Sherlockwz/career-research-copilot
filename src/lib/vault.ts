@@ -1,7 +1,7 @@
 // 用户资料的纯数据操作：取值、排序、合并、冲突检测
-import type { Conflict, Edit, Extraction, Group, GroupType, Kind, Vault } from './types.ts'
+import type { Conflict, Doubt, Edit, Extraction, From, Group, GroupType, Kind, Vault } from './types.ts'
 import { canonicalKey, keyLabel, TYPE_LABEL } from './concepts.ts'
-import { norm, parseDate } from './text.ts'
+import { norm, parseDate, regions } from './text.ts'
 
 export const uid = () => crypto.randomUUID().slice(0, 8)
 
@@ -42,6 +42,12 @@ function derive(v: Vault, key: string): string | undefined {
       const now = new Date()
       const before = now.getMonth() + 1 < d.m || (now.getMonth() + 1 === d.m && now.getDate() < d.d)
       return String(now.getFullYear() - d.y - (before ? 1 : 0))
+    }
+    case 'province':
+      return regions(b.address ?? '')[0]
+    case 'city': {
+      const r = regions(b.address ?? '')
+      return /^(北京|上海|天津|重庆|香港|澳门)/.test(r[0] ?? '') ? r[0] : r[1]
     }
     case 'idType':
       return b.idNumber && /^\d{17}[\dXx]$/.test(b.idNumber) ? '居民身份证' : undefined
@@ -104,7 +110,7 @@ export function applyEdits(v: Vault, edits: Edit[]): (string | undefined)[] {
     if (e.long) {
       const same = v.groups.find((g) => g.type === 'qa' && norm(g.fields.question ?? '') === norm(e.label))
       if (same) same.fields.answer = e.value
-      else v.groups.push({ id: uid(), type: 'qa', fields: { question: e.label, answer: e.value }, source: e.host })
+      else v.groups.push({ id: uid(), type: 'qa', fields: { question: e.label, answer: e.value }, from: [{ kind: 'page', name: e.host, at: Date.now() }] })
       return undefined
     }
     const key = canonicalKey('basic', e.label, v.kind)
@@ -162,19 +168,37 @@ function sameEntry(type: GroupType, a: Record<string, string>, b: Record<string,
   return ids.every((k) => alike(a[k], b[k])) && (SECOND[type] ?? []).every((k) => compatible(k, a[k], b[k]))
 }
 
-/** 第一份带名字的资料决定这个用户叫什么、是人还是公司 */
-export function identify(v: Vault, ex: Extraction): void {
-  const name = ex.groups.find((g) => g.type === 'basic')?.fields.name
-  if (v.unnamed && name) {
-    v.name = name
-    v.kind = ex.kind
-    delete v.unnamed
-  }
-  if (!v.nameEn) v.nameEn = basicOf(v).nameEn || ex.nameEn || undefined
+/** 资料主人的姓名，和用户名（给自己看的）分开 */
+export const owner = (v: Vault): { name: string; nameEn: string } => {
+  const b = basicOf(v)
+  return { name: b.name?.trim() ?? '', nameEn: b.nameEn?.trim() || v.nameEn || '' }
+}
+
+export function freeName(name: string, taken: string[]): string {
+  let to = name
+  for (let i = 2; taken.includes(to); i++) to = `${name} ${i}`
+  return to
+}
+/** 新用户用第一份资料里的姓名起名，重名时加编号；之后用户随便改 */
+export function identify(v: Vault, name: string | undefined, kind: Kind, taken: string[] = []): void {
+  if (!vaultSize(v)) v.kind = kind
+  if (!v.unnamed || !name) return
+  v.name = freeName(name, taken)
+  v.kind = kind
+  delete v.unnamed
+}
+
+/** 模型的提问：没有问题文字的丢掉 */
+function toDoubts(raw: unknown): Doubt[] {
+  return (Array.isArray(raw) ? raw : []).flatMap((x): Doubt[] => {
+    const q = typeof x === 'string' ? x : String(x?.q ?? '')
+    if (!q.trim()) return []
+    return [{ q: q.trim().slice(0, 200), options: (Array.isArray(x?.options) ? x.options : []).map(String).filter((o: string) => o.trim()).slice(0, 6), ...(x?.multi === true ? { multi: true } : {}), ...(x?.about ? { about: String(x.about).slice(0, 300) } : {}) }]
+  }).slice(0, 5)
 }
 
 /** 模型根据用户的一句话给出的改动 */
-export interface Ops { set: [string, string][]; add: Extraction['groups']; remove: string[]; search: string[]; reply: string; kind?: Kind; nameEn: string }
+export interface Ops { set: [string, string][]; add: Extraction['groups']; remove: string[]; search: string[]; reply: string; kind?: Kind; nameEn: string; asks: Doubt[] }
 export function toOps(raw: any): Ops {
   const ex = toExtraction({ entries: raw?.add })
   const str = (x: unknown) => (typeof x === 'string' || typeof x === 'number' ? String(x).trim() : '')
@@ -182,13 +206,12 @@ export function toOps(raw: any): Ops {
     set: Object.entries(raw?.set ?? {}).map(([k, x]): [string, string] => [k.replace(/^@/, ''), str(x)]).filter(([k, x]) => k.includes('.') && x),
     add: ex.groups, remove: (Array.isArray(raw?.remove) ? raw.remove : []).map((x: unknown) => str(x).replace(/^@/, '')).filter(Boolean),
     search: (Array.isArray(raw?.search) ? raw.search : []).map(str).filter(Boolean).slice(0, 4), reply: str(raw?.reply),
-    kind: raw?.kind === 'org' ? 'org' : raw?.kind === 'person' ? 'person' : undefined, nameEn: str(raw?.nameEn),
+    kind: raw?.kind === 'org' ? 'org' : raw?.kind === 'person' ? 'person' : undefined, nameEn: str(raw?.nameEn), asks: toDoubts(raw?.ask),
   }
 }
 
-/** 执行改动，返回给用户看的说明。引用先全部定位再修改，避免编号错位 */
-export function applyOps(v: Vault, ops: Ops, source: string): string[] {
-  const out: string[] = []
+/** 执行改动，返回和现有资料对不上的地方。引用先全部定位再修改，避免编号错位 */
+export function applyOps(v: Vault, ops: Ops, from: From): Conflict[] {
   if (ops.kind && (v.unnamed || !vaultSize(v))) v.kind = ops.kind
   const at = (ref: string) => {
     const m = ref.match(/^(\w+)(?:\.(\d+))?(?:\.(.+))?$/)
@@ -198,29 +221,13 @@ export function applyOps(v: Vault, ops: Ops, source: string): string[] {
   }
   const sets = ops.set.map(([ref, value]) => ({ t: at(ref), value }))
   const gone = ops.remove.map(at)
-  for (const { t, value } of sets) {
-    if (!t?.g || !t.key) continue
-    const key = canonicalKey(t.type, t.key, v.kind)
-    const old = t.g.fields[key]?.trim()
-    if (old === value) continue
-    t.g.fields[key] = value
-    out.push(`${keyLabel(t.type, key, v.kind)}${old ? `：${old.slice(0, 24)} → ${value.slice(0, 24)}` : `：${value.slice(0, 40)}`}`)
-  }
+  for (const { t, value } of sets) if (t?.g && t.key) t.g.fields[canonicalKey(t.type, t.key, v.kind)] = value
   for (const t of gone) {
     if (!t?.g) continue
-    if (t.key) { delete t.g.fields[canonicalKey(t.type, t.key, v.kind)]; out.push(`删去${keyLabel(t.type, canonicalKey(t.type, t.key, v.kind), v.kind)}`) }
-    else if (t.type !== 'basic') { out.push(`删去「${groupTitle(t.g)}」`); v.groups = v.groups.filter((g) => g !== t.g) }
+    if (t.key) delete t.g.fields[canonicalKey(t.type, t.key, v.kind)]
+    else if (t.type !== 'basic') v.groups = v.groups.filter((g) => g !== t.g)
   }
-  if (ops.add.length) {
-    const before = v.groups.length
-    mergeExtraction(v, { kind: v.kind, category: '', title: '', titleEn: '', nameEn: '', groups: ops.add }, source)
-    v.groups.slice(before).forEach((g) => out.push(`新增${g.section ?? TYPE_LABEL[g.type]}「${groupTitle(g)}」`))
-    if (v.groups.length === before) out.push('补充了已有条目')
-  }
-  const name = basicOf(v).name
-  if (v.unnamed && name) { v.name = name; delete v.unnamed }
-  if (ops.nameEn && !v.nameEn) v.nameEn = ops.nameEn
-  return out
+  return mergeExtraction(v, { kind: v.kind, category: '', title: '', titleEn: '', nameEn: ops.nameEn, groups: ops.add }, from)
 }
 
 /** 解析出的姓名与用户资料不同：多半传错了人的文件 */
@@ -235,10 +242,13 @@ export function nameMismatch(v: Vault, ex: Extraction): string | null {
   return theirs.name
 }
 
-/** 就地合并：只补空缺、不覆盖已有值；基本信息的不一致以冲突形式返回，由用户决定 */
-export function mergeExtraction(v: Vault, ex: Extraction, source: string): Conflict[] {
+/** 就地合并：只补空缺、不覆盖已有值；对不上的以冲突形式返回，由用户决定 */
+export function mergeExtraction(v: Vault, ex: Extraction, from: From): Conflict[] {
   const conflicts: Conflict[] = []
-  for (const g of ex.groups) {
+  const credit = (g: Group) => { g.from = [from, ...(g.from ?? []).filter((x) => x.kind !== from.kind || (x.id ?? x.name) !== (from.id ?? from.name))].slice(0, 5) }
+  const groups = [...ex.groups]
+  if (ex.nameEn && !owner(v).nameEn && !groups.some((g) => g.type === 'basic' && (g.fields.nameEn || g.fields.英文名))) groups.push({ type: 'basic', fields: { nameEn: ex.nameEn } })
+  for (const g of groups) {
     const fields: Record<string, string> = {}
     for (const [k, val] of Object.entries(g.fields)) if (val.trim()) fields[canonicalKey(g.type, k, v.kind)] ??= val.trim()
     if (!Object.keys(fields).length) continue
@@ -247,21 +257,26 @@ export function mergeExtraction(v: Vault, ex: Extraction, source: string): Confl
       if (target) {
         for (const [k, val] of Object.entries(fields)) {
           const cur = target.fields[k]?.trim()
-          if (!cur) target.fields[k] = val
+          if (!cur) { target.fields[k] = val; credit(target) }
           else if (g.type === 'skill') {
             const have = new Set(cur.split(/[,，、;；]/).map(norm))
             const add = val.split(/[,，、;；]/).filter((s) => s.trim() && !have.has(norm(s)))
-            if (add.length) target.fields[k] = `${cur}、${add.map((s) => s.trim()).join('、')}`
-          } else if (!alike(cur, val) && !(k === 'birthday' && compatible('date', cur, val)) && k !== 'summary') {
-            conflicts.push({ key: k, current: cur, incoming: val })
+            if (add.length) { target.fields[k] = `${cur}、${add.map((s) => s.trim()).join('、')}`; credit(target) }
+          } else if (!alike(cur, val) && !(k === 'birthday' && compatible('date', cur, val))) {
+            conflicts.push({ group: target.id, key: k, current: cur, incoming: val })
           }
         }
         continue
       }
     }
     const hit = v.groups.find((x) => x.type === g.type && sameEntry(g.type, x.fields, fields))
-    if (hit) for (const [k, val] of Object.entries(fields)) hit.fields[k] = hit.fields[k]?.trim() || val
-    else v.groups.push({ id: uid(), type: g.type, ...(g.section ? { section: g.section } : {}), fields, source })
+    if (hit) {
+      for (const [k, val] of Object.entries(fields)) {
+        const cur = hit.fields[k]?.trim()
+        if (!cur) { hit.fields[k] = val; credit(hit) }
+        else if (!compatible(k, cur, val)) conflicts.push({ group: hit.id, key: k, current: cur, incoming: val })
+      }
+    } else v.groups.push({ id: uid(), type: g.type, ...(g.section ? { section: g.section } : {}), fields, from: [from] })
   }
   return conflicts
 }
@@ -290,7 +305,7 @@ export function toExtraction(raw: unknown): Extraction {
     const t = (TYPES.has(type as string) && type !== 'basic' ? type : 'other') as GroupType
     if (Object.keys(fields).length) groups.push({ type: t, ...(t === 'other' && str(section) ? { section: str(section).slice(0, 16) } : {}), fields })
   }
-  return { kind, category: str(r.category) || '其他', title: str(r.title).slice(0, 40), titleEn: str(r.titleEn).slice(0, 60), nameEn: str(r.nameEn).slice(0, 60), groups }
+  return { kind, category: str(r.category) || '其他', title: str(r.title).slice(0, 40), titleEn: str(r.titleEn).slice(0, 60), nameEn: str(r.nameEn).slice(0, 60), groups, asks: toDoubts(r.ask) }
 }
 
 export const groupTitle = (g: Group) => {
@@ -298,4 +313,12 @@ export const groupTitle = (g: Group) => {
   const main = f.school || f.organization || f.title || f.language || f.question || f.name || f.items || ''
   const sub = f.major || f.role || f.level || f.relation || ''
   return [main, sub].filter(Boolean).join(' · ') || `未命名${keyLabel(g.type, 'title') === '名称' ? '' : TYPE_LABEL[g.type]}`
+}
+
+/** 分区标题：用户改过的优先 */
+export const sectionTitle = (v: Vault, g: Pick<Group, 'type' | 'section'>) =>
+  g.type === 'other' && g.section ? g.section : v.titles?.[g.type] || (g.type === 'basic' ? '基本信息' : TYPE_LABEL[g.type])
+export function renameSection(v: Vault, g: Pick<Group, 'type' | 'section'>, name: string): void {
+  if (g.type === 'other') { for (const x of v.groups) if (x.type === 'other' && x.section === g.section) x.section = name || undefined }
+  else v.titles = { ...v.titles, [g.type]: name || undefined }
 }

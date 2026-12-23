@@ -1,5 +1,5 @@
-// chrome.storage.local：模型、数据源、填写记忆、token 用量、当前用户
-import type { Edit, ModelSettings, Protocol, Provider, Source, UsageEntry, Vault } from './types.ts'
+// chrome.storage.local：模型、连接器、填写记忆、token 用量、当前用户
+import type { Edit, ModelSettings, Protocol, Provider, Source, SourceIndex, UsageEntry, Vault } from './types.ts'
 import type { MemoryItem, SiteMemory } from './match.ts'
 
 async function get<T>(key: string, fallback: T): Promise<T> {
@@ -20,22 +20,28 @@ export const getModels = () => get<ModelSettings>('models', { active: '', provid
 export const changeModels = (fn: (m: ModelSettings) => void) => serial(async () => {
   const m = structuredClone(await getModels())
   fn(m)
-  const all = modelKeys(m)
-  if (!all.includes(m.active)) m.active = all[0] ?? ''
+  if (!m.providers.some((p) => m.active.startsWith(`${p.id}|`))) m.active = ''
   await set('models', m)
 })
 export const modelKeys = (m: ModelSettings) => m.providers.flatMap((p) => p.models.map((x) => `${p.id}|${x}`))
+/** 选用一个模型，之后默认就用它；列表里没有的（手动输入的）顺便记下 */
+export const useModel = (key: string) => changeModels((m) => {
+  const p = m.providers.find((x) => key.startsWith(`${x.id}|`))
+  if (!p) return
+  m.active = key
+  if (!p.models.includes(modelName(key))) p.models.push(modelName(key))
+})
 export const modelName = (key: string) => key.slice(key.indexOf('|') + 1)
 export function activeModel(m: ModelSettings): (Provider & { model: string }) | null {
   const p = m.providers.find((x) => m.active.startsWith(`${x.id}|`))
-  return p?.apiKey && p.baseUrl ? { ...p, model: modelName(m.active) } : null
+  return p?.apiKey && p.baseUrl && modelName(m.active) ? { ...p, model: modelName(m.active) } : null
 }
 export const modelReady = (m: ModelSettings) => !!activeModel(m)
 
 export const getActiveVault = () => get('activeVault', '')
 export const setActiveVault = (id: string) => set('activeVault', id)
 
-// ---- 数据源：每个用户各有各的 ----
+// ---- 连接器：每个用户各有各的 ----
 export const getSources = () => get<Source[]>('sources', [])
 export const sourcesOf = async (vaultId: string) => (await getSources()).filter((s) => s.vaultId === vaultId)
 export const saveSource = (s: Source) => serial(async () => {
@@ -43,13 +49,32 @@ export const saveSource = (s: Source) => serial(async () => {
   const i = all.findIndex((x) => x.id === s.id)
   await set('sources', i < 0 ? [...all, s] : all.with(i, s))
 })
-export const removeSource = (id: string) => serial(async () => set('sources', (await getSources()).filter((x) => x.id !== id)))
+/** 只改几个属性，不会把别处刚续期的授权覆盖回去 */
+export const patchSource = (id: string, p: Partial<Source>) => serial(async () => {
+  await set('sources', (await getSources()).map((x) => (x.id === id ? { ...x, ...p } : x)))
+})
+export const removeSource = (id: string) => serial(async () => {
+  await set('sources', (await getSources()).filter((x) => x.id !== id))
+  await chrome.storage.local.remove(indexKey(id))
+})
+const indexKey = (id: string) => `index:${id}`
+export const getIndex = (id: string) => get<SourceIndex | null>(indexKey(id), null)
+export const saveIndex = (id: string, x: SourceIndex) => set(indexKey(id), x)
+/** 上次把页面整理到了哪个连接器 */
+export const getClipTo = () => get('clipTo', '')
+export const setClipTo = (id: string) => set('clipTo', id)
+
+// ---- 还没发送的输入：切换用户、关掉页面都不丢 ----
+const draftKey = (vaultId: string) => `draft:${vaultId}`
+export const getDraft = (vaultId: string) => get(draftKey(vaultId), '')
+export const setDraft = (vaultId: string, text: string) => (text ? set(draftKey(vaultId), text) : chrome.storage.local.remove(draftKey(vaultId)))
 
 // ---- 填写记忆：每个用户各记各的，只存「字段 → 资料引用」，不存内容 ----
 export type Memory = Record<string, SiteMemory>
 const memKey = (vaultId: string) => `memory:${vaultId}`
 export const memoryOf = (vaultId: string) => get<Memory>(memKey(vaultId), {})
 export const siteMemory = async (vaultId: string, host: string) => (await memoryOf(vaultId))[host] ?? {}
+export const setMemory = (vaultId: string, m: Memory) => serial(() => set(memKey(vaultId), m))
 export const remember = (vaultId: string, host: string, items: Record<string, MemoryItem>) => serial(async () => {
   if (!Object.keys(items).length) return
   const all = await memoryOf(vaultId)
@@ -64,8 +89,9 @@ export const forget = (vaultId: string, host?: string) => serial(async () => {
 })
 /** 删除用户时一并清掉设置里属于它的部分 */
 export const dropUser = (vaultId: string) => serial(async () => {
-  await set('sources', (await getSources()).filter((x) => x.vaultId !== vaultId))
-  await chrome.storage.local.remove(memKey(vaultId))
+  const all = await getSources()
+  await set('sources', all.filter((x) => x.vaultId !== vaultId))
+  await chrome.storage.local.remove([memKey(vaultId), draftKey(vaultId), ...all.filter((x) => x.vaultId === vaultId).map((x) => indexKey(x.id))])
 })
 
 /** 不再自动弹出填写按钮的网站 */

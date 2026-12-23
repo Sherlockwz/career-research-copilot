@@ -1,8 +1,9 @@
 // IndexedDB：用户资料与原始文件。浏览器扩展的各页面共享同一个库，改动通过 BroadcastChannel 通知。
-import type { Doc, DocMeta, Kind, Vault } from './types.ts'
-import { newVault, uid } from './vault.ts'
+import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate'
+import type { Doc, DocMeta, From, Kind, Source, SourceIndex, Vault } from './types.ts'
+import { freeName, newVault, uid, vaultSize } from './vault.ts'
 import { canonicalKey } from './concepts.ts'
-import { dropUser } from './store.ts'
+import { dropUser, getDraft, getIndex, memoryOf, saveIndex, saveSource, setDraft, setMemory, sourcesOf, type Memory } from './store.ts'
 
 const channel = new BroadcastChannel('zhitian')
 export const notify = () => channel.postMessage(1)
@@ -73,7 +74,11 @@ export async function deleteDoc(id: string) {
   notify()
 }
 
-// ---- 备份 ----
+/** 新建后什么都没放、一个字都没写的用户，离开时直接丢掉 */
+export const isBlank = async (v: Vault): Promise<boolean> =>
+  !!v.unnamed && !vaultSize(v) && !v.nameEn && !v.asks?.length && !v.changes?.length && !(await getDraft(v.id)).trim() && !(await docsOf(v.id)).length && !(await sourcesOf(v.id)).length
+
+// ---- 导出与导入 ----
 export const toBase64 = async (b: Blob): Promise<string> => {
   const bytes = new Uint8Array(await b.arrayBuffer())
   let s = ''
@@ -82,25 +87,77 @@ export const toBase64 = async (b: Blob): Promise<string> => {
 }
 export const fromBase64 = (s: string, mime: string) => new Blob([Uint8Array.from(atob(s), (c) => c.charCodeAt(0))], { type: mime })
 
-interface Backup { app: 'zhitian'; version: 1; vaults: Vault[]; docs: (DocMeta & { data: string })[] }
-
-export async function exportBackup(): Promise<Blob> {
-  const vaults = await listVaults()
-  const docs: Backup['docs'] = []
-  for (const v of vaults) for (const { blob, ...m } of await docsOf(v.id)) docs.push({ ...m, data: await toBase64(blob) })
-  return new Blob([JSON.stringify({ app: 'zhitian', version: 1, vaults, docs } satisfies Backup)], { type: 'application/json' })
+interface Backup {
+  app: 'zhitian'
+  version: 2
+  users: { vault: Vault; docs: (DocMeta & { file?: string })[]; memory: Memory; sources: Source[]; indexes: Record<string, SourceIndex>; draft?: string }[]
 }
 
-/** 以新 ID 导入，不覆盖现有用户资料 */
-export async function importBackup(text: string): Promise<number> {
-  const b = JSON.parse(text) as Backup
-  if (b.app !== 'zhitian' || !Array.isArray(b.vaults)) throw new Error('这不是智填的备份文件')
-  for (const v of b.vaults) {
-    const id = uid()
-    await putVault({ ...v, kind: v.kind ?? 'person', id })
-    for (const { data, ...m } of (b.docs ?? []).filter((d) => d.vaultId === v.id)) await putDoc({ ...m, id: uid(), vaultId: id, blob: fromBase64(data, m.mime) })
+/** 导出一个或全部用户：资料、文件、连接器和目录、填写记忆。授权和 API Key 不带，避免随文件泄露 */
+export async function exportUsers(ids?: string[]): Promise<Blob> {
+  const files: Zippable = {}
+  const users: Backup['users'] = []
+  for (const vault of (await listVaults()).filter((v) => !ids || ids.includes(v.id))) {
+    const docs: Backup['users'][0]['docs'] = []
+    for (const { blob, ...m } of await docsOf(vault.id)) {
+      const file = m.gone ? undefined : `files/${m.id}/${m.name.replace(/[\\/:*?"<>|]/g, '_')}`
+      if (file) files[file] = [new Uint8Array(await blob.arrayBuffer()), { level: 0 }]
+      docs.push({ ...m, file })
+    }
+    const sources = await sourcesOf(vault.id)
+    const indexes: Record<string, SourceIndex> = {}
+    for (const s of sources) { const x = await getIndex(s.id); if (x) indexes[s.id] = x }
+    users.push({ vault, docs, memory: await memoryOf(vault.id), indexes, draft: (await getDraft(vault.id)) || undefined, sources: sources.map(({ oauth: _, ...s }) => ({ ...s, token: '', offline: s.kind === 'mcp' && (!!s.token || !!_) ? true : s.offline })) })
   }
-  return b.vaults.length
+  files['data.json'] = strToU8(JSON.stringify({ app: 'zhitian', version: 2, users } satisfies Backup))
+  return new Blob([zipSync(files, { level: 6 }) as Uint8Array<ArrayBuffer>], { type: 'application/zip' })
+}
+
+/** 作为新用户加进来，不覆盖现有的。也认得 1.1 及以前的 JSON 备份 */
+export async function importUsers(file: Blob): Promise<Vault[]> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const bad = new Error('这不是从这里导出的文件')
+  let users: Backup['users']
+  let blobOf: (d: DocMeta & { file?: string; data?: string }) => Blob
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+    const zip = unzipSync(bytes)
+    if (!zip['data.json']) throw bad
+    const b = JSON.parse(strFromU8(zip['data.json'])) as Backup
+    if (b.app !== 'zhitian' || !Array.isArray(b.users)) throw bad
+    users = b.users
+    blobOf = (d) => new Blob(d.file && zip[d.file] ? [zip[d.file] as Uint8Array<ArrayBuffer>] : [], { type: d.mime })
+  } else {
+    let b: any
+    try { b = JSON.parse(strFromU8(bytes)) } catch { throw bad }
+    if (b.app !== 'zhitian' || !Array.isArray(b.vaults)) throw bad
+    users = b.vaults.map((vault: Vault) => ({ vault, docs: (b.docs ?? []).filter((d: DocMeta) => d.vaultId === vault.id), memory: {}, sources: [], indexes: {} }))
+    blobOf = (d) => fromBase64(d.data!, d.mime)
+  }
+  const out: Vault[] = []
+  const taken = (await listVaults()).map((v) => v.name)
+  for (const u of users) {
+    const id = uid()
+    // 所有编号都换新的，「来自」和连接器目录里的引用跟着换
+    const to = new Map<string, string>()
+    for (const x of [...u.docs, ...(u.sources ?? [])]) to.set(x.id, uid())
+    const moved = (f: From): From => ({ ...f, id: f.id && (to.get(f.id) ?? f.id) })
+    const vault: Vault = { ...u.vault, kind: u.vault.kind ?? 'person', id, name: freeName(u.vault.name, taken), createdAt: Date.now() + out.length, groups: u.vault.groups.map((g) => ({ ...g, ...(g.from ? { from: g.from.map(moved) } : {}) })) }
+    vault.changes = vault.changes?.map((c) => ({ ...c, from: moved(c.from) }))
+    vault.asks = vault.asks?.map((a) => ({ ...a, from: moved(a.from) }))
+    for (const d of u.docs) {
+      const { file: _, data: __, ...m } = d as DocMeta & { file?: string; data?: string }
+      await putDoc({ ...m, id: to.get(d.id)!, vaultId: id, blob: blobOf(d) })
+    }
+    for (const s of u.sources ?? []) {
+      await saveSource({ ...s, id: to.get(s.id)!, vaultId: id })
+      if (u.indexes?.[s.id]) await saveIndex(to.get(s.id)!, u.indexes[s.id])
+    }
+    if (Object.keys(u.memory ?? {}).length) await setMemory(id, u.memory)
+    if (u.draft) await setDraft(id, u.draft)
+    taken.push(vault.name)
+    out.push(await putVault(vault))
+  }
+  return out
 }
 
 /** 旧版（求职科研助手 0.1.x）的个人资料，首次启动时转成一个用户 */
@@ -120,7 +177,7 @@ export async function migrateLegacy(): Promise<Vault | null> {
   const sum = p.summaries?.[0]
   if (sum) v.groups[0].fields.summary = sum.zh || sum.en || ''
   const add = (type: Vault['groups'][number]['type'], fields: Record<string, string>) =>
-    Object.keys(fields).length && v.groups.push({ id: uid(), type, fields, source: '旧版数据' })
+    Object.keys(fields).length && v.groups.push({ id: uid(), type, fields, from: [{ kind: 'doc', name: '旧版数据', at: Date.now() }] })
   for (const e of p.education ?? []) add('education', pick(e, { school: 'school|schoolEn', degree: 'degree', major: 'major|majorEn', gpa: 'gpa', startDate: 'startDate', endDate: 'endDate', city: 'city', courses: 'courses', description: 'description' }))
   for (const e of p.experiences ?? []) {
     const named = e.type === 'project' || e.type === 'research'

@@ -1,88 +1,80 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Protocol, Provider, TaskKind, UsageEntry } from '../lib/types.ts'
-import { exportBackup, importBackup } from '../lib/db.ts'
-import { ask, endpointUrl, listModels } from '../lib/llm.ts'
-import { changeModels, clearUsage, getFillStats, getModels, getUsage } from '../lib/store.ts'
+import type { Protocol, Provider, TaskKind, UsageEntry, Vault } from '../lib/types.ts'
+import { exportUsers, importUsers, listVaults } from '../lib/db.ts'
+import { endpointUrl, hostOf, listModels, refreshModels } from '../lib/llm.ts'
+import { changeModels, clearUsage, getFillStats, getModels, getUsage, setActiveVault } from '../lib/store.ts'
 import { uid } from '../lib/vault.ts'
-import { dayStart, fmt, Icon, msg, useLive } from '../ui/kit.tsx'
+import { Avatar, dayStart, fmt, Icon, msg, Modal, sure, toast, useLive } from '../ui/kit.tsx'
 
 // ---- 模型 ----
 const PROTOCOL: Record<Protocol, string> = { openai: 'OpenAI 兼容', anthropic: 'Anthropic 兼容' }
-const hostOf = (u: string) => { try { return new URL(endpointUrl('openai', u)).host } catch { return u } }
 
 export function Models() {
   const m = useLive(getModels, [])
   const [editing, setEditing] = useState<string>()
+  useEffect(() => { void refreshModels() }, [])
   if (!m) return null
-  const form = editing ?? (m.providers.length ? undefined : 'new')
   return (
     <>
-      <header className="head"><div><h1>模型</h1><p>可以存很多个，填写时随时换。选中的是默认使用的。</p></div></header>
-      {m.providers.map((p) => form === p.id ? <ProviderForm key={p.id} from={p} close={() => setEditing(undefined)} /> : (
-        <section key={p.id} className="sec"><h2><b>{hostOf(p.baseUrl)}</b><small>{PROTOCOL[p.protocol]}</small></h2><div>
-          {p.models.map((x) => { const k = `${p.id}|${x}`; return <label key={k} className="opt"><input type="radio" name="model" checked={m.active === k} onChange={() => void changeModels((y) => { y.active = k })} /><span className="grow">{x}</span><button className="icon" aria-label={`移除 ${x}`} title="移除" onClick={() => void changeModels((y) => { y.providers = y.providers.map((z) => (z.id === p.id ? { ...z, models: z.models.filter((n) => n !== x) } : z)).filter((z) => z.models.length) })}><Icon n="x" /></button></label> })}
-          <div className="row"><button className="link" onClick={() => setEditing(p.id)}>修改或添加这里的模型</button></div>
-        </div></section>
-      ))}
-      {form === 'new' ? <ProviderForm close={m.providers.length ? () => setEditing(undefined) : undefined} /> : <p className="after"><button className="btn" onClick={() => setEditing('new')}><Icon n="plus" />添加另一个接口</button></p>}
+      <header className="head"><div><h1>模型</h1><p>在这里连接接口，用哪个模型到用的时候再选。</p></div></header>
+      {!m.providers.length && <p className="none">还没有连接。OpenAI 兼容和 Anthropic 兼容的地址都可以。</p>}
+      {m.providers.length > 0 && <ul className="list">{m.providers.map((p) => (
+        <li key={p.id}><Icon n="chip" /><div className="grow"><b>{hostOf(p.baseUrl)}</b><p className="dim small">{PROTOCOL[p.protocol]}，{p.models.length ? `${p.models.length} 个模型可用` : '没有提供模型列表，用的时候直接输入模型名'}</p></div>
+          <button className="link" onClick={() => setEditing(p.id)}>修改</button>
+          <button className="icon danger" title="删除这个接口" aria-label={`删除 ${hostOf(p.baseUrl)}`} onClick={async () => { if (await sure({ title: `删除「${hostOf(p.baseUrl)}」？`, body: '保存的 API Key 会一起删掉。', action: '删除' })) await changeModels((y) => { y.providers = y.providers.filter((z) => z.id !== p.id) }) }}><Icon n="trash" /></button></li>
+      ))}</ul>}
+      <p className="after"><button className={`btn ${m.providers.length ? '' : 'main'}`} onClick={() => setEditing('new')}><Icon n="plus" />{m.providers.length ? '连接另一个接口' : '连接接口'}</button></p>
+      {editing && <ProviderForm from={m.providers.find((p) => p.id === editing)} close={() => setEditing(undefined)} />}
       <p className="dim small after">Key 只存在这台电脑，直接发往你填的地址。整理文件时发送文件内容；填表时只发送域名、字段标签和相关资料，不发送整个网页。</p>
     </>
   )
 }
 
-function ProviderForm({ from, close }: { from?: Provider; close?: () => void }) {
+function ProviderForm({ from, close }: { from?: Provider; close: () => void }) {
   const [p, setP] = useState<Provider>(from ?? { id: uid(), protocol: 'openai', baseUrl: '', apiKey: '', models: [] })
-  const [all, setAll] = useState<string[]>([])
-  const [q, setQ] = useState('')
   const [busy, setBusy] = useState(false)
-  const [note, setNote] = useState<{ ok: boolean; text: string }>()
-  const set = (x: Partial<Provider>) => { setP({ ...p, ...x }); setNote(undefined) }
+  const [note, setNote] = useState('')
+  const set = (x: Partial<Provider>) => { setP({ ...p, ...x }); setNote('') }
   let url = ''
   try { url = p.baseUrl.trim() ? endpointUrl(p.protocol, p.baseUrl) : '' } catch { /* 还没输完 */ }
-  const fetchModels = async () => {
-    // 有的中转站不提供列表，手动输入即可
-    if (p.apiKey && url) setAll(await listModels({ ...p, apiKey: p.apiKey.trim() }).catch(() => []))
-  }
-  useEffect(() => { void fetchModels() }, [p.protocol])
-  const toggle = (x: string) => set({ models: p.models.includes(x) ? p.models.filter((y) => y !== x) : [...p.models, x] })
-  const typed = q.trim()
-  const shown = all.filter((x) => !p.models.includes(x) && x.toLowerCase().includes(typed.toLowerCase())).slice(0, 24)
   const save = async () => {
-    const models = p.models.length ? p.models : typed ? [typed] : []
-    if (!models.length) return setNote({ ok: false, text: '请至少选一个模型' })
-    const clean: Provider = { ...p, baseUrl: p.baseUrl.trim(), apiKey: p.apiKey.trim(), models }
-    setP(clean)
+    const clean: Provider = { ...p, baseUrl: p.baseUrl.trim(), apiKey: p.apiKey.trim() }
     setBusy(true)
-    setNote(undefined)
+    setNote('')
     try {
-      await ask({ task: 'test', target: '连接测试', system: '只输出 JSON', user: '输出 {"ok":true}', maxTokens: 1000, using: { ...clean, model: models[0] } })
-      await changeModels((m) => {
-        m.providers = m.providers.some((x) => x.id === clean.id) ? m.providers.map((x) => (x.id === clean.id ? clean : x)) : [...m.providers, clean]
-        if (!from) m.active = `${clean.id}|${models[0]}`
-      })
-      close?.()
-    } catch (e) { setNote({ ok: false, text: `没有连上，未保存。${msg(e)}` }) } finally { setBusy(false) }
+      let text = ''
+      try {
+        const list = await listModels(clean)
+        clean.models = [...new Set([...(from?.models ?? []), ...list])]
+        text = list.length ? `已连接 ${hostOf(clean.baseUrl)}，有 ${list.length} 个模型，用的时候再选。` : `已保存。${hostOf(clean.baseUrl)} 没有给出模型列表，用的时候直接输入模型名。`
+      } catch (e) {
+        const status = (e as { status?: number }).status
+        // Key 不对或连不上就不存；只是没有列表接口的，照常可用
+        if (!status || status === 401 || status === 403) throw e
+        text = `已保存。${hostOf(clean.baseUrl)} 不提供模型列表，Key 是否有效要到第一次使用时才知道；用的时候直接输入模型名。`
+      }
+      clean.at = Date.now()
+      await changeModels((m) => { m.providers = m.providers.some((x) => x.id === clean.id) ? m.providers.map((x) => (x.id === clean.id ? clean : x)) : [...m.providers, clean] })
+      toast(text)
+      close()
+    } catch (e) { setNote(`没有连上，未保存。${msg(e)}`) } finally { setBusy(false) }
   }
   return (
-    <form className="sec form" onSubmit={(e) => { e.preventDefault(); void save() }}>
-      <h2>{from ? '修改接口' : '添加接口'}</h2>
-      <div>
-        <label><span>地址</span><input className="input" required value={p.baseUrl} placeholder="https://api.example.com" onChange={(e) => { const u = e.target.value; set({ baseUrl: u, ...(/anthropic|\/messages\/?$/.test(u) ? { protocol: 'anthropic' as const } : {}) }) }} onBlur={() => void fetchModels()} /></label>
+    <Modal title={from ? '修改接口' : '连接接口'} close={close}>
+      <form className="form" onSubmit={(e) => { e.preventDefault(); void save() }}>
+        <label><span>地址</span><input className="input" required value={p.baseUrl} placeholder="https://api.example.com" onChange={(e) => { const u = e.target.value; set({ baseUrl: u, ...(/anthropic|\/messages\/?$/.test(u) ? { protocol: 'anthropic' as const } : {}) }) }} /></label>
         <div className="seg" role="group" aria-label="接口协议">{(['openai', 'anthropic'] as Protocol[]).map((x) => <button key={x} type="button" aria-pressed={p.protocol === x} onClick={() => set({ protocol: x })}>{PROTOCOL[x]}</button>)}</div>
-        {url && <p className="dim small">实际请求 {url}</p>}
-        <label><span>API Key</span><input className="input" type="password" required autoComplete="off" value={p.apiKey} onChange={(e) => set({ apiKey: e.target.value })} onBlur={() => void fetchModels()} /></label>
-        <label><span>模型</span><input className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder={all.length ? `搜索 ${all.length} 个可用模型，可选多个` : '输入模型名后回车，可加多个'} onKeyDown={(e) => { if (e.key === 'Enter' && typed) { e.preventDefault(); toggle(shown.length === 1 ? shown[0] : typed); setQ('') } }} /></label>
-        <div className="tags">{p.models.map((x) => <button key={x} type="button" aria-pressed="true" onClick={() => toggle(x)}>{x}<Icon n="x" /></button>)}{shown.map((x) => <button key={x} type="button" aria-pressed="false" onClick={() => { toggle(x); setQ('') }}>{x}</button>)}</div>
-        <p className="dim small">轻量模型就够用。要读图片和扫描件，选支持图片输入的。</p>
-        {note && <p className="say bad" role="alert">{note.text}</p>}
-        <div className="row"><button className="btn main" disabled={busy}>{busy ? <><span className="spin" />正在测试</> : '测试并保存'}</button>{close && <button type="button" className="btn" onClick={close}>取消</button>}</div>
-      </div>
-    </form>
+        <p className="dim small clip" title={url}>{url ? `实际请求 ${url}` : '填域名或完整地址都可以'}</p>
+        <label><span>API Key</span><input className="input" type="password" required autoComplete="off" value={p.apiKey} onChange={(e) => set({ apiKey: e.target.value })} /></label>
+        <p className="oops small" role="alert" title={note}>{note}</p>
+        <div className="row"><button type="button" className="btn" onClick={close}>取消</button><button className="btn main" disabled={busy}>{busy ? <><span className="spin" />正在连接</> : '连接'}</button></div>
+      </form>
+    </Modal>
   )
 }
 
 // ---- 用量 ----
-const TASK: Record<TaskKind, string> = { fill: '填写表单', parse: '整理资料', edit: '更新资料', mcp: '数据源查找', analyze: '分析页面', test: '连接测试' }
+const TASK: Record<TaskKind, string> = { fill: '填写表单', parse: '整理资料', edit: '更新资料', mcp: '连接器查找', analyze: '分析页面', clip: '整理网页', test: '连接测试' }
 const sum = (us: UsageEntry[]) => us.reduce((n, u) => n + u.input + u.output, 0)
 
 export function Usage() {
@@ -103,7 +95,7 @@ export function Usage() {
   )
   return (
     <>
-      <header className="head"><h1>用量</h1><span className="grow" />{usage.length > 0 && <button className="link quiet" onClick={() => { if (confirm('清空用量记录？')) void clearUsage() }}>清空记录</button>}</header>
+      <header className="head"><h1>用量</h1><span className="grow" />{usage.length > 0 && <button className="link danger" onClick={async () => { if (await sure({ title: '清空用量记录？', action: '清空' })) await clearUsage() }}>清空记录</button>}</header>
       <div className="stats">
         <div><span className="dim small">今天</span><b>{fmt(per[13].total)}</b></div>
         <div><span className="dim small">近 7 天</span><b>{fmt(sum(usage.filter((u) => u.at >= dayStart(6))))}</b></div>
@@ -124,22 +116,39 @@ export function Usage() {
   )
 }
 
-// ---- 备份 ----
+// ---- 导入与导出 ----
+export const saveFile = (b: Blob, name: string) => {
+  const u = URL.createObjectURL(b)
+  Object.assign(document.createElement('a'), { href: u, download: name.replace(/[\\/:*?"<>|]/g, '_') }).click()
+  setTimeout(() => URL.revokeObjectURL(u), 60_000)
+}
+const today = () => new Date().toISOString().slice(0, 10)
+export const exportOne = async (v: Vault) => saveFile(await exportUsers([v.id]), `${v.name}-${today()}.zip`)
+
 export function Backup() {
+  const vaults = useLive(listVaults, []) ?? []
   const pick = useRef<HTMLInputElement>(null)
-  const [note, setNote] = useState('')
-  const save = async () => {
-    const u = URL.createObjectURL(await exportBackup())
-    Object.assign(document.createElement('a'), { href: u, download: `智填备份-${new Date().toISOString().slice(0, 10)}.json` }).click()
-    setTimeout(() => URL.revokeObjectURL(u), 60_000)
+  const [busy, setBusy] = useState(false)
+  const run = async (f: () => Promise<string>) => {
+    setBusy(true)
+    try { const text = await f(); if (text) toast(text) } catch (e) { toast({ bad: true, text: msg(e) }) } finally { setBusy(false) }
   }
-  const load = async (f: File) => { try { setNote(`已导入 ${await importBackup(await f.text())} 个用户`) } catch (x) { setNote(x instanceof SyntaxError ? '这不是智填的备份文件' : msg(x)) } }
+  const load = (fs: File[]) => run(async () => {
+    const got: Vault[] = []
+    for (const f of fs) got.push(...(await importUsers(f)))
+    if (got[0]) await setActiveVault(got[0].id)
+    return `已导入${got.map((v) => `「${v.name}」`).join('、')}。连接器需要重新授权后才能用。`
+  })
   return (
     <>
-      <header className="head"><div><h1>备份</h1><p>所有资料只存在这台电脑的浏览器里，卸载扩展会一并删除。</p></div></header>
-      <section className="sec"><h2>导出</h2><div><p>包含所有用户的资料和文件，没有加密，请妥善保管。不含 API Key 和数据源授权。</p><p><button className="btn main" onClick={() => void save()}>导出备份</button></p></div></section>
-      <section className="sec"><h2>导入</h2><div><p>作为新用户加进来，不会覆盖现有的。</p><p><button className="btn" onClick={() => pick.current?.click()}>选择备份文件</button></p>{note && <p className="say" role="status">{note}</p>}</div></section>
-      <input ref={pick} type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void load(f) }} />
+      <header className="head"><div><h1>导入与导出</h1><p>所有内容只存在这台电脑的浏览器里，卸载扩展会一并删除。</p></div></header>
+      <section className="sec"><h2>导出</h2><div>
+        <p>每个用户一个 zip：资料、文件原件、连接器和它的目录、填写记忆。没有加密，请妥善保管。不含 API Key 和连接器授权。</p>
+        <ul className="list tight">{vaults.map((v) => <li key={v.id}><Avatar id={v.id} name={v.name} /><b className="grow clip">{v.name}</b><button className="link" disabled={busy} onClick={() => void run(async () => { await exportOne(v); return '' })}>导出</button></li>)}</ul>
+        {vaults.length > 1 && <p style={{ marginTop: 14 }}><button className="btn" disabled={busy} onClick={() => void run(async () => { saveFile(await exportUsers(), `顺手-全部用户-${today()}.zip`); return '' })}>全部导出到一个文件</button></p>}
+      </div></section>
+      <section className="sec"><h2>导入</h2><div><p>作为新用户加进来，不会覆盖现有的。以前版本导出的 JSON 备份也能导入。</p><p><button className="btn" disabled={busy} onClick={() => pick.current?.click()}>{busy ? <><span className="spin" />正在处理</> : '选择文件'}</button></p></div></section>
+      <input ref={pick} type="file" accept=".zip,.json" multiple hidden onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ''; if (fs.length) void load(fs) }} />
     </>
   )
 }

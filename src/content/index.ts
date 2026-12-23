@@ -1,7 +1,7 @@
 // 页面脚本：挂在隔离环境的全局对象上，由填写窗口通过 scripting.executeScript 调用。从不提交表单。
 import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from '../lib/types.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
-import { collect, DATE_BOX, mainText, shownValue, type Control } from './dom.ts'
+import { collect, DATE_BOX, mainText, onScreen, pageMarkdown, shownValue, type Control } from './dom.ts'
 import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -13,12 +13,19 @@ function create() {
   const tracked = new WeakMap<Element, Track & { vaultId: string; host: string }>()
   /** 上传组件收下文件后常会清空输入框，自己记住附过什么，避免重复上传 */
   const attached = new WeakMap<Element, string>()
+  /** 点开过的自定义下拉框有哪些选项 */
+  const seen = new WeakMap<Element, string[]>()
+  /** 上次看到的值，用来发现用户自己改了什么 */
+  const last = new WeakMap<Element, string>()
   let busy = false
 
   const isOurs = (c: Control) => { const m = mine.get(c.el); return !!m && m.shown === shownValue(c, c.field.options) && !!m.shown }
 
   function scan(): { info: PageInfo; fields: PageField[] } {
-    controls = new Map(collect().map((c) => [c.id, c]))
+    controls = new Map(collect().map((c) => {
+      if (c.kind === 'combo' && seen.has(c.el)) c.field.options = seen.get(c.el)!
+      return [c.id, c]
+    }))
     for (const el of mine.keys()) if (!el.isConnected) mine.delete(el)
     return {
       info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100) },
@@ -55,18 +62,20 @@ function create() {
     el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value, inputType: 'insertText' }))
   }
 
-  const OPTION = '[role=option],[class*="select-item-option"],[class*="select-dropdown__item"],[class*="select-option"],[class*="select__option"],[role=listbox] li,[class*="dropdown"] li'
+  const OPTION = '[role=option],[class*="select-item-option"],[class*="select-dropdown__item"],[class*="select-option"],[class*="select__option"],[role=listbox] li,[class*="dropdown"] li,[class*="option"],[class*="cascader"] li,[class*="picker"] li,[class*="select"] li,[class*="select"] dd,[class*="menu-item"]'
   const visible = (el: Element) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
   const optionsNow = () => {
     const all = [...document.querySelectorAll(OPTION)].filter(visible)
     return all.filter((o) => !all.some((p) => p !== o && o.contains(p)))
   }
 
-  async function pickFromCombo(c: Control, value: string): Promise<boolean> {
+  /** 地区等多级选择写作「省/市/区」，逐级点下去 */
+  async function pickFromCombo(c: Control, path: string): Promise<boolean> {
+    const [value, ...deeper] = seen.has(c.el) || !/^[^/]+(\/[^/]+){1,3}$/.test(path) ? [path] : path.split('/')
     const input = c.el.matches('input') ? c.el as HTMLInputElement : c.box.querySelector('input')
     const trigger = c.box.querySelector('[class*="selector"],[class*="__control"],[class*="selection"]') ?? input ?? c.box
     const before = new Set(optionsNow())
-    const search = async (ms: number) => {
+    const search = async (ms: number, value: string) => {
       for (let t = 0; t <= ms; t += 60) {
         const list = optionsNow().filter((o) => !before.has(o))
         const i = matchOption(list.map((o) => squash(o.textContent ?? '')), value)
@@ -76,17 +85,25 @@ function create() {
     }
     input?.focus()
     press(trigger)
-    let hit = await search(420)
+    let hit = await search(420, value)
     if (!hit && input && !input.readOnly) {
       type(input, value)
-      hit = await search(1300)
+      hit = await search(1300, value)
     }
     if (hit) {
       hit.scrollIntoView({ block: 'nearest' })
       press(hit)
       await sleep(80)
-      return true
+      for (const next of deeper) {
+        const more = await search(900, next)
+        if (!more) break
+        press(more)
+        await sleep(80)
+      }
+      return !!shownValue(c, []) || !deeper.length
     }
+    const list = optionsNow().filter((o) => !before.has(o)).map((o) => squash(o.textContent ?? '')).filter((t) => t && t.length <= 60)
+    if (list.length) seen.set(c.el, [...new Set(list)].slice(0, 300))
     if (input && !input.readOnly && input.value) type(input, '')
     key(input ?? trigger, 'Escape')
     ;(input ?? c.el).blur()
@@ -100,17 +117,41 @@ function create() {
         const s = el as HTMLSelectElement
         const i = value ? [...s.options].findIndex((o) => squash(o.text) === value) : 0
         if (i < 0) return false
+        // layui 靠点击自己画的选项来联动下一级，只改原生下拉框不会生效
+        const own = c.skin && [...c.skin.querySelectorAll<HTMLElement>('[lay-value]')].find((d) => d.getAttribute('lay-value') === s.options[i].value && (!value || squash(d.textContent ?? '') === value))
+        if (own) {
+          own.click()
+          await sleep(20)
+          if (s.selectedIndex === i) return true
+        }
         s.selectedIndex = i
         fire(s, 'input', 'change')
+        await sleep(c.skin ? 40 : 0)
+        const face = c.skin && !own && value ? squash(c.skin.querySelector('input')?.value || c.skin.textContent || '') : value
+        if (c.skin && !face.includes(value)) {
+          press(c.skin.querySelector('[class*="current"],[class*="title"],[class*="selection"],button,a') ?? c.skin)
+          await sleep(120)
+          const list = optionsNow()
+          const o = list[list.findIndex((x) => squash(x.textContent ?? '') === value)]
+          if (o) press(o)
+          await sleep(40)
+          if (s.selectedIndex !== i) { s.selectedIndex = i; fire(s, 'input', 'change') }
+        }
         return s.selectedIndex === i
       }
       case 'radio':
       case 'checkbox': {
         const want = new Set(value.split('|'))
+        const isOn = (m: HTMLElement) => (m as HTMLInputElement).checked || m.getAttribute('aria-checked') === 'true'
         c.members.forEach((m, i) => {
-          const on = (m as HTMLInputElement).checked || m.getAttribute('aria-checked') === 'true'
+          const on = isOn(m)
           const should = want.has(c.field.options[i])
-          if (on !== should && (c.kind === 'checkbox' || should)) m.click()
+          if (on !== should && (c.kind === 'checkbox' || should)) {
+            // 原生按钮被藏起来时点旁边画出来的那个，点了没用再点原生的
+            const face = m.nextElementSibling
+            if (!onScreen(m) && face instanceof HTMLElement && onScreen(face) && /radio|check/i.test(face.className)) face.click()
+            if (isOn(m) === on) m.click()
+          }
           else if (on && !should && m instanceof HTMLInputElement && !value) { m.checked = false; fire(m, 'input', 'change') }
         })
         await sleep(20)
@@ -119,6 +160,13 @@ function create() {
       case 'combo':
         return value ? pickFromCombo(c, value) : false
       default: {
+        // 只读的日期框：值直接写进去，不去惊动日历弹层
+        if ((el as HTMLInputElement).readOnly) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value)
+          fire(el, 'input', 'change')
+          await sleep(20)
+          return shownValue(c, []) === value
+        }
         type(el, value)
         if (c.kind === 'date' && el.closest('[class*="picker"],[class*="date-editor"]')) key(el, 'Enter')
         fire(el, 'change')
@@ -180,7 +228,7 @@ function create() {
         const shown = it.file ? it.file.name : shownValue(c, c.field.options)
         if (ok) done(c, it.review, before)
         if (ok && it.file) attached.set(c.el, it.file.name)
-        out.push({ fieldId: it.fieldId, ok, shown })
+        out.push({ fieldId: it.fieldId, ok, shown, ...(ok || !seen.has(c.el) ? {} : { options: seen.get(c.el) }) })
       }
       for (let i = 0; i + 1 < items.length; i++) {
         const [a, b] = [controls.get(items[i].fieldId), controls.get(items[i + 1].fieldId)]
@@ -193,6 +241,8 @@ function create() {
         }
       }
       focused?.focus?.({ preventScroll: true })
+      remember()
+      setTimeout(remember, 700)
     } finally { busy = false }
     return out
   }
@@ -230,23 +280,42 @@ function create() {
   /** 便宜的变化检测：多步表单切换、动态新增经历时提示填写窗口重新识别 */
   function fingerprint() {
     let n = 0
-    for (const el of document.querySelectorAll<HTMLElement>('input,textarea,select')) if (el.offsetParent) n++
-    return `${location.href}|${n}`
+    let full = 0
+    let options = 0
+    for (const el of document.querySelectorAll<HTMLInputElement>('input:not([type=hidden]),textarea,select')) {
+      if (el.offsetParent) n++
+      if (el instanceof HTMLSelectElement) options += el.options.length
+      if (/radio|checkbox/.test(el.type) ? el.checked : el.value) full++
+    }
+    return `${location.href}|${n}|${full}|${options}`
   }
 
-  // 用户亲手改的值才记录（isTrusted），填写过程中触发的事件不算
-  document.addEventListener('change', (e) => {
-    if (busy || !e.isTrusted) return
-    const el = e.composedPath()[0] as Element
-    const t = tracked.get(el)
-    const c = t && controls.get(t.fieldId)
-    if (!t || !c || c.kind === 'file') return
-    target(c).style.outline = mine.get(c.el)?.outline ?? ''
-    const { fieldId: _, ...rest } = t
-    void chrome.runtime.sendMessage({ type: 'edit', edit: { ...rest, long: c.kind === 'long', value: shownValue(c, c.field.options) } }).catch(() => {})
+  const remember = () => { for (const c of controls.values()) if (tracked.has(c.el)) last.set(c.el, shownValue(c, c.field.options)) }
+
+  // 自绘的下拉框和日历不会发出可信的 change 事件，所以在用户点过、改过之后统一比对一遍
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function compare() {
+    if (busy) return
+    for (const c of controls.values()) {
+      const t = tracked.get(c.el)
+      if (!t || c.kind === 'file' || !c.el.isConnected) continue
+      // 还在输入的先不算
+      if ((c.kind === 'text' || c.kind === 'long') && c.el.contains(document.activeElement)) continue
+      const now = shownValue(c, c.field.options)
+      if (now === last.get(c.el)) continue
+      last.set(c.el, now)
+      target(c).style.outline = mine.get(c.el)?.outline ?? ''
+      const { fieldId: _, ...rest } = t
+      void chrome.runtime.sendMessage({ type: 'edit', edit: { ...rest, long: c.kind === 'long', value: now } }).catch(() => {})
+    }
+  }
+  for (const type of ['change', 'click', 'focusout']) document.addEventListener(type, (e) => {
+    if (!e.isTrusted) return
+    clearTimeout(timer)
+    timer = setTimeout(compare, 260)
   }, true)
 
-  return { scan, apply, undo, locate, fingerprint, text: mainText }
+  return { scan, apply, undo, locate, fingerprint, text: mainText, markdown: pageMarkdown }
 }
 
 declare global { var __zhitian: ReturnType<typeof create> | undefined }

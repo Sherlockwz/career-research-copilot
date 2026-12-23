@@ -1,6 +1,6 @@
 // 两种通用协议：OpenAI Chat Completions 与 Anthropic Messages。地址任意，兼容官方、中转站和自部署。
 import type { Protocol, Provider, TaskKind } from './types.ts'
-import { activeModel, addUsage, getModels } from './store.ts'
+import { activeModel, addUsage, changeModels, getModels } from './store.ts'
 
 export interface ImagePart { mime: string; data: string }
 export interface Ask {
@@ -25,6 +25,8 @@ export function endpointUrl(protocol: Protocol, baseUrl: string, what: 'chat' | 
   if (!/\/v\d[^/]*(\/|$)/.test(new URL(b).pathname)) b += '/v1'
   return b + (what === 'chat' ? full : '/models')
 }
+
+export const hostOf = (u: string) => { try { return new URL(endpointUrl('openai', u)).host } catch { return u } }
 
 const headers = (p: Protocol, key: string): Record<string, string> =>
   p === 'openai'
@@ -76,7 +78,7 @@ function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
 
 export async function ask(a: Ask): Promise<{ text: string; input: number; output: number }> {
   const e = a.using ?? activeModel(await getModels())
-  if (!e) throw new Error('还没有配置模型')
+  if (!e) throw new Error('还没有选模型')
   const p = e.protocol
   const url = endpointUrl(p, e.baseUrl)
   const memo = `${url}|${e.model}`
@@ -127,4 +129,13 @@ export async function listModels({ protocol: p, ...e }: Pick<Provider, 'protocol
   if (!r.ok) throw await explain(r, url)
   const j = await r.json().catch(() => ({}))
   return (Array.isArray(j.data) ? j.data : []).map((m: { id: string }) => m.id).filter(Boolean)
+}
+
+/** 模型列表一天取一次，存起来供选择 */
+export async function refreshModels(): Promise<void> {
+  for (const p of (await getModels()).providers) {
+    if (Date.now() - (p.at ?? 0) < 86_400_000) continue
+    const list = await listModels(p).catch(() => [])
+    await changeModels((m) => { const x = m.providers.find((y) => y.id === p.id); if (x) { x.at = Date.now(); x.models = [...new Set([...x.models, ...list])] } })
+  }
 }

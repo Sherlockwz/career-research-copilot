@@ -1,6 +1,7 @@
 // Service worker：在网页与填写窗口之间传话、响应图标与快捷键、暂存用户改动
 import type { Edit, PageField, WidgetRequest } from './lib/types.ts'
 import { listVaults, migrateLegacy } from './lib/db.ts'
+import { refreshDue } from './lib/refresh.ts'
 import { changeEdits, getActiveVault, getMuted, migrateSettings, setActiveVault, setMuted } from './lib/store.ts'
 
 // API Key 存在 storage.local，禁止页面脚本读取
@@ -19,6 +20,10 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
     for (const t of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) void inject(t.id!).catch(() => {})
   }
 })
+
+// 每小时看一眼有没有到期该更新的连接器
+void chrome.alarms.get('refresh').then((a) => { if (!a) void chrome.alarms.create('refresh', { delayInMinutes: 5, periodInMinutes: 60 }) })
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'refresh') void refreshDue() })
 
 const inject = (tabId: number) => chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] })
 const reqKey = (tabId: number) => `req:${tabId}`

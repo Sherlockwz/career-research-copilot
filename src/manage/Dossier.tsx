@@ -1,59 +1,106 @@
-// 一个用户的档案。不需要选类别或字段：文件、文字、网址、一句话都放进同一个框，由模型整理。
+// 一个用户的档案：左边是整理好的资料，右边是固定的 AI 面板。不需要选类别或字段。
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { Doc, Group, GroupType, Source, Vault } from '../lib/types.ts'
-import { edit } from '../lib/ai.ts'
+import type { Change, Doc, From, Group, GroupType, Source, SourceIndex, Vault } from '../lib/types.ts'
 import { keyLabel, TYPE_LABEL } from '../lib/concepts.ts'
-import { createVault, deleteDoc, deleteVault, docsOf, updateDoc, updateVault } from '../lib/db.ts'
-import { acceptHeld, addFiles, moveHeld, parseDoc, textFile } from '../lib/ingest.ts'
+import { deleteDoc, deleteVault, docsOf, updateDoc, updateVault } from '../lib/db.ts'
+import { adoptConflicts, parseDoc } from '../lib/ingest.ts'
 import { fileName } from '../lib/match.ts'
-import { absorbSource, addSource, gather, named } from '../lib/sources.ts'
-import { forget, getModels, memoryOf, modelReady, removeSource, setActiveVault, sourcesOf } from '../lib/store.ts'
-import { applyOps, groupsOf, groupTitle, vaultSize } from '../lib/vault.ts'
-import { Avatar, Icon, msg, useLive } from '../ui/kit.tsx'
+import { pathOf } from '../lib/mcp.ts'
+import { EVERY, everyOf, refresh, refreshDue } from '../lib/refresh.ts'
+import { live } from '../lib/review.ts'
+import { absorbSource, addSource, indexSource, reconnect, writable } from '../lib/sources.ts'
+import { forget, getIndex, getModels, memoryOf, modelReady, patchSource, removeSource, sourcesOf } from '../lib/store.ts'
+import { groupsOf, groupTitle, owner, renameSection, sectionTitle, vaultSize } from '../lib/vault.ts'
+import { Avatar, day, Icon, Modal, msg, sure, useLive } from '../ui/kit.tsx'
+import { ModelPicker } from '../ui/ModelPicker.tsx'
+import { Dock, Mark, size } from './Dock.tsx'
+import { exportOne } from './Settings.tsx'
 
-const TABS = ['资料', '文件', '数据源', '填写记忆'] as const
+const TABS = ['资料', '文件', '连接器', '填写记忆'] as const
 type Tab = (typeof TABS)[number]
 /** 本页面已经开始解析的文件；其余处于 parsing 的是上次中断的 */
 const started = new Set<string>()
 const parse = (id: string) => { started.add(id); return parseDoc(id) }
 
-export function Dossier({ vault }: { vault?: Vault }) {
-  const id = vault?.id ?? ''
-  const docs = useLive(() => docsOf(id), [id]) ?? []
-  const sources = useLive(() => sourcesOf(id), [id]) ?? []
-  const ready = useLive(async () => modelReady(await getModels()), [])
+/** 正在做的事和上一次的结果，统一显示在面板固定的一行里 */
+export interface Act {
+  busy: string
+  note?: { text: string; bad?: boolean; tidy?: string }
+  step: (s: string) => void
+  tell: (text: string, bad?: boolean) => void
+  run: (first: string, f: () => Promise<string | { text: string; tidy?: string }>) => Promise<boolean>
+}
+function useAct(): Act {
+  const [busy, step] = useState('')
+  const [note, setNote] = useState<Act['note']>()
+  const run: Act['run'] = async (first, f) => {
+    setNote(undefined)
+    step(first)
+    try { const r = await f(); setNote(typeof r === 'string' ? (r ? { text: r } : undefined) : r); return true } catch (e) { setNote({ text: msg(e), bad: true }); return false } finally { step('') }
+  }
+  return { busy, note, step, run, tell: (text, bad) => setNote({ text, bad }) }
+}
+
+interface Spot { group: string; key?: string; n: number }
+export function Dossier({ vault }: { vault: Vault }) {
+  const id = vault.id
+  const docs = useLive(() => docsOf(id), [id])
+  const sources = useLive(() => sourcesOf(id), [id])
+  const models = useLive(getModels, [])
+  const act = useAct()
   const [tab, setTab] = useState<Tab>('资料')
+  const [spot, setSpot] = useState<Spot>()
+  /** 正在写整理说明的连接器 */
+  const [tidying, setTidying] = useState('')
+  const ready = !!models && modelReady(models)
   useEffect(() => {
-    if (ready) for (const d of docs) if (d.status === 'pending' && !started.has(d.id)) void parse(d.id)
+    for (const d of docs ?? []) if (d.conflicts?.length) void adoptConflicts(d)
+    if (ready) for (const d of docs ?? []) if (d.status === 'pending' && !started.has(d.id)) void parse(d.id)
   }, [docs, ready])
-  if (ready === undefined) return null
-  const blank = !vault || (!vaultSize(vault) && !docs.length && !sources.length)
-  const count: Record<Tab, number> = { 资料: 0, 文件: docs.filter((d) => !d.held).length, 数据源: sources.length, 填写记忆: 0 }
+  useEffect(() => { void sourcesOf(id).then(refreshDue) }, [id])
+  // 都读到了再一起显示，避免一块一块跳出来
+  if (!models || !docs || !sources) return <><main className="page" /><aside className="dock" /></>
+  const kept = docs.filter((d) => !d.held && !d.gone && d.status !== 'staged')
+  const count: Record<Tab, number> = { 资料: 0, 文件: kept.length, 连接器: sources.length, 填写记忆: 0 }
+  const connect = async (address: string, token: string, every?: number) => {
+    const ok = await act.run('正在连接', async () => {
+      const s = await addSource(id, address, token, act.step, every)
+      act.step('正在记下里面有哪些内容')
+      const n = (await indexSource(s).catch(() => null))?.items.length
+      return { text: `已连接「${s.name}」${n ? `，记下了 ${n} 个页面的目录` : ''}。还没有整理内容`, tidy: s.id }
+    })
+    if (!ok) throw new Error('没有连上')
+  }
+  const tidy = sources.find((s) => s.id === tidying)
   return (
     <>
-      {vault && !vault.unnamed ? <Head vault={vault} /> : <header className="head"><h1>{blank ? '放点资料进来' : '正在认识这位用户'}</h1><p>简历、奖状、营业执照、个人主页都行。是谁、有哪些内容，AI 会自己整理。</p></header>}
-      {!ready && <p className="say warn">还没有添加模型，文件会先存着，内容暂时整理不了。<a href="#model">去添加模型</a></p>}
-      <Intake vault={vault} docs={docs} sources={sources} ready={ready} />
-      {vault && !blank && (
-        <>
-          <div className="tabs" role="tablist">{TABS.map((t) => <button key={t} role="tab" aria-selected={t === tab} onClick={() => setTab(t)}>{t}{count[t] > 0 && <small>{count[t]}</small>}</button>)}</div>
-          {tab === '资料' ? <Facts vault={vault} /> : tab === '文件' ? <Files vault={vault} docs={docs} /> : tab === '数据源' ? <Sources vault={vault} sources={sources} ready={ready} /> : <Memory vault={vault} />}
-        </>
-      )}
-      {vault && blank && <p className="after"><button className="link quiet" onClick={() => void deleteVault(vault.id)}>不要这个空白用户了</button></p>}
+      <main className="page split">
+        <div className="page-top"><div><Head vault={vault} />
+        <div className="tabs" role="tablist">{TABS.map((t) => <button key={t} role="tab" aria-selected={t === tab} onClick={() => setTab(t)}>{t}<small>{count[t] || ''}</small></button>)}</div></div></div>
+        <div className="page-body" key={tab}><div>
+        {tab === '资料' ? <Facts vault={vault} docs={docs} spot={spot} /> : tab === '文件' ? <Files vault={vault} docs={kept} /> : tab === '连接器' ? <Connectors vault={vault} sources={sources} act={act} connect={connect} setTidying={setTidying} /> : <Memory vault={vault} />}
+        </div></div>
+      </main>
+      <Dock vault={vault} docs={docs} sources={sources} ready={ready} act={act} started={started} parse={(x) => void parse(x)} onTidy={setTidying} connect={connect} onJump={(group, key) => { setTab('资料'); setSpot({ group, key, n: Date.now() }) }} />
+      {tidy && <Tidy s={tidy} ready={ready} busy={!!act.busy} close={() => setTidying('')} go={(n) => { setTidying(''); void act.run(`正在看 ${tidy.name}`, () => absorbSource(vault, tidy, n, act.step)) }} />}
     </>
   )
 }
 
 function Head({ vault }: { vault: Vault }) {
+  const who = owner(vault)
+  const [v, set] = useState(vault.name)
+  useEffect(() => set(vault.name), [vault.name])
+  const save = () => { const x = v.trim(); if (!x) set(vault.name); else if (x !== vault.name) void updateVault(vault.id, (y) => { y.name = x; delete y.unnamed }) }
   return (
     <header className="head">
       <Avatar id={vault.id} name={vault.name} />
       <div>
-        <Text className="title" label="名称" value={vault.name} save={(x) => { if (x) void updateVault(vault.id, (v) => { v.name = x }) }} />
-        <p><Text label="英文名" value={vault.nameEn ?? ''} hint="英文名" save={(x) => void updateVault(vault.id, (v) => { v.nameEn = x || undefined })} /><span className="dot">{vault.kind === 'org' ? '公司或机构' : '个人'}</span></p>
+        <input className="title" aria-label="用户名" title="用户名只给自己看，同一个人可以建几份不同的身份。填表用的姓名在「基本信息」里" value={v} onChange={(e) => set(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur() }} />
+        <p className="clip">{vault.kind === 'org' ? '公司或机构' : '个人'}<span className="dot">{who.name ? `填表用的${vault.kind === 'org' ? '名称' : '姓名'}：${who.name}${who.nameEn && who.nameEn !== who.name ? `（${who.nameEn}）` : ''}` : '还没有资料，从右边放进来'}</span></p>
       </div>
-      <button className="icon" title="删除这个用户" aria-label="删除这个用户" onClick={() => { if (confirm(`删除「${vault.name}」和其中的所有资料、文件、数据源、填写记忆？此操作不能撤销。`)) void deleteVault(vault.id) }}><Icon n="trash" /></button>
+      <button className="icon" title="导出这个用户" aria-label="导出这个用户" onClick={() => void exportOne(vault)}><Icon n="up" /></button>
+      <button className="icon danger" title="删除这个用户" aria-label="删除这个用户" onClick={async () => { if (await sure({ title: `删除「${vault.name}」？`, body: '资料、文件、连接器和填写记忆会全部删除，不能恢复。需要的话先导出一份。', action: '全部删除' })) await deleteVault(vault.id) }}><Icon n="trash" /></button>
     </header>
   )
 }
@@ -65,153 +112,92 @@ function Text({ value, save, label, hint, className = '' }: { value: string; sav
   return <textarea className={`text ${className}`} rows={1} aria-label={label} placeholder={hint} value={v} onChange={(e) => set(e.target.value)} onBlur={() => { if (v.trim() !== value) save(v.trim()) }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.blur() } }} />
 }
 
-// ---- 唯一的入口 ----
-interface Done { text: string; bad?: boolean; undo?: () => Promise<unknown> }
-
-function Intake({ vault, docs, sources, ready }: { vault?: Vault; docs: Doc[]; sources: Source[]; ready: boolean }) {
-  const [text, setText] = useState('')
-  const [busy, setBusy] = useState('')
-  const [done, setDone] = useState<Done[]>([])
-  const [over, setOver] = useState(false)
-  const pick = useRef<HTMLInputElement>(null)
-
-  const target = async () => {
-    if (vault) return vault
-    const v = await createVault()
-    await setActiveVault(v.id)
-    return v
-  }
-  const files = async (fs: File[]) => {
-    if (!fs.length) return
-    const { skipped } = await addFiles((await target()).id, fs)
-    setDone(skipped.map((s) => ({ text: s })))
-  }
-  const say = async (v: Vault, t: string) => {
-    setBusy('正在整理')
-    let ops = await edit(v, t)
-    if (ops.search.length && sources.length) {
-      setBusy('正在数据源中查找')
-      const found = await gather(named(sources, t), ops.search, 1500)
-      if (found.length) { setBusy('正在整理'); ops = await edit(v, t, found) }
-      else return setDone([{ text: '数据源里没有找到相关内容' }])
-    }
-    let out: string[] = []
-    let before: Vault | undefined
-    await updateVault(v.id, (x) => { before = structuredClone(x); out = applyOps(x, ops, '你的描述') })
-    if (!out.length) return setDone([{ text: ops.reply || '没有需要更新的内容' }])
-    setDone([{ text: out.join('；'), undo: () => updateVault(v.id, (x) => { const { updatedAt: _, ...old } = before!; if (!old.unnamed) delete x.unnamed; Object.assign(x, old) }) }])
-  }
-  const submit = async () => {
-    const t = text.trim()
-    if (!t || busy) return
-    setDone([])
-    setBusy('正在整理')
-    try {
-      const v = await target()
-      const link = t.match(/^((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]\S*)?|https?:\/\/\S+)(?:\s+(\S{8,}))?$/)
-      if (link) {
-        const s = await addSource(v.id, link[1], link[2] ?? '', setBusy)
-        setDone([{ text: ready ? await absorbSource(v, s, setBusy) : `已接入 ${s.name}` }])
-      } else if (t.length > 400) await files([textFile(t)])
-      else await say(v, t)
-      setText('')
-    } catch (e) { setDone([{ text: msg(e), bad: true }]) } finally { setBusy('') }
-  }
-
-  // 整个页面都能接文件
-  const drop = useRef(files)
-  drop.current = files
-  useEffect(() => {
-    const on = (e: DragEvent) => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); setOver(true) } }
-    const off = (e: DragEvent) => { if (!e.relatedTarget) setOver(false) }
-    const got = (e: DragEvent) => { if (e.dataTransfer?.files.length) { e.preventDefault(); setOver(false); void drop.current([...e.dataTransfer.files]) } }
-    addEventListener('dragover', on); addEventListener('dragleave', off); addEventListener('drop', got)
-    return () => { removeEventListener('dragover', on); removeEventListener('dragleave', off); removeEventListener('drop', got) }
-  }, [])
-
-  const reading = docs.filter((d) => started.has(d.id) && (d.status === 'parsing' || (d.status === 'pending' && ready)))
-  return (
-    <section aria-label="添加资料">
-      <div className={`intake ${over ? 'over' : ''}`}>
-        <textarea rows={2} aria-label="添加资料" value={text} disabled={!!busy} onChange={(e) => setText(e.target.value)}
-          placeholder={over ? '松手就收下' : '拖入文件，粘贴文字或网址；也可以直接说：手机号换成 138…，上个月刚拿了软考证书'}
-          onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); void files([...e.clipboardData.files]) } }}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit() } }} />
-        <div className="row"><button className="btn" onClick={() => pick.current?.click()}><Icon n="clip" />选文件</button><span className="grow" />{busy ? <span className="row dim"><span className="spin" />{busy}</span> : <button className="btn main" disabled={!text.trim()} onClick={() => void submit()}>交给 AI 整理</button>}</div>
-        <input ref={pick} type="file" multiple hidden onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ''; void files(fs) }} />
-      </div>
-      <div className="feed" aria-live="polite">
-        {reading.map((d) => <p key={d.id} className="say"><span className="spin" />正在阅读 {d.name}</p>)}
-        {done.map((d) => <p key={d.text} className={`say ${d.bad ? 'bad' : ''}`}><span className="grow">{d.text}</span>{d.undo && <button className="link" onClick={async () => { await d.undo!(); setDone([]) }}>撤销</button>}<button className="link quiet" onClick={() => setDone(done.filter((x) => x !== d))}>知道了</button></p>)}
-        {docs.map((d) => <Ask key={d.id} d={d} vault={vault!} ready={ready} />)}
-      </div>
-    </section>
-  )
-}
-
-const settle = (id: string, key: string) => updateDoc(id, (x) => { x.conflicts = x.conflicts?.filter((c) => c.key !== key); if (!x.conflicts?.length) x.conflicts = undefined })
-
-/** 只有拿不准时才来问一句 */
-function Ask({ d, vault, ready }: { d: Doc; vault: Vault; ready: boolean }) {
-  const other = d.held?.groups.find((g) => g.type === 'basic')?.fields.name
-  const broken = ready && (d.status === 'error' || (d.status === 'parsing' && !started.has(d.id)))
-  return (
-    <>
-      {broken && <p className="say bad"><span className="grow">{d.name}：{d.error ?? '上次没有读完'}</span><button className="link" onClick={() => void parse(d.id)}>重试</button></p>}
-      {other && <p className="say warn"><span className="grow">{d.name} 上写的是「{other}」，不是「{vault.name}」，先没有存。</span><button className="link" onClick={async () => { const v = await moveHeld(d.id); if (v) await setActiveVault(v.id) }}>放到「{other}」名下</button><button className="link" onClick={() => void acceptHeld(d.id)}>就是同一个，存入</button></p>}
-      {d.conflicts?.map((c) => (
-        <p key={c.key} className="say warn"><span className="grow">{keyLabel('basic', c.key, vault.kind)}：现在是「{c.current}」，{d.title || d.name}里是「{c.incoming}」</span>
-          <button className="link" onClick={async () => { await updateVault(d.vaultId, (v) => { const g = v.groups.find((x) => x.type === 'basic'); if (g) g.fields[c.key] = c.incoming }); await settle(d.id, c.key) }}>换成新的</button><button className="link" onClick={() => void settle(d.id, c.key)}>不换</button>
-        </p>
-      ))}
-    </>
-  )
-}
-
 // ---- 资料 ----
-const Row = ({ title, children }: { title: string; children: ReactNode }) => <section className="sec"><h2>{title}</h2><div>{children}</div></section>
+const Row = ({ title, children }: { title: ReactNode; children: ReactNode }) => <section className="sec"><h2>{title}</h2><div>{children}</div></section>
+const Title = ({ vault, g }: { vault: Vault; g: Pick<Group, 'type' | 'section'> }) => <Text label="分区标题" value={sectionTitle(vault, g)} save={(x) => void updateVault(vault.id, (v) => renameSection(v, g, x))} />
 
-function Facts({ vault }: { vault: Vault }) {
+/** 来自哪里：原件还在就能点开，不在就说明是哪天的什么 */
+function Origin({ g, docs }: { g: Group; docs: Doc[] }) {
+  const legacy = g.source ? docs.find((d) => d.title === g.source || d.name === g.source) : undefined
+  const list: From[] = g.from ?? (g.source ? [{ kind: 'doc', id: legacy?.id, name: g.source, at: 0 }] : [])
+  if (!list.length) return null
+  return (
+    <span className="origin dim small">来自 {list.map((f, i) => {
+      const d = f.kind === 'doc' ? docs.find((x) => x.id === f.id && !x.gone) : undefined
+      const when = f.at ? day(f.at) : ''
+      return <span key={i}>{i > 0 && '、'}{d ? <button className="link" title={`打开 ${d.name}`} onClick={() => view(d, d.name)}>{d.name}</button>
+        : f.kind === 'doc' ? (when ? `${when}上传的「${f.name}」（原件已不在）` : f.name)
+        : f.kind === 'conn' ? `${when}从连接器「${f.name}」整理` : f.kind === 'page' ? `${when}在 ${f.name} 填写时存入` : `${when}你自己写的`}</span>
+    })}</span>
+  )
+}
+
+function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }) {
+  const box = useRef<HTMLDivElement>(null)
+  // 从面板跳过来：滚到那一条并闪一下
+  useEffect(() => {
+    if (!spot) return
+    const at = box.current?.querySelector(`[data-g="${spot.group}"]`)
+    const el = (spot.key && at?.querySelector(`[data-k="${CSS.escape(spot.key)}"]`)) || at
+    if (!el) return
+    el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+    el.classList.remove('flash')
+    void (el as HTMLElement).offsetWidth
+    el.classList.add('flash')
+  }, [spot])
+  const pending = live(vault)
   const basic = vault.groups.find((g) => g.type === 'basic')
   const facts = Object.entries(basic?.fields ?? {}).filter(([, x]) => x.trim())
   const kinds = (Object.keys(TYPE_LABEL) as GroupType[]).filter((t) => t !== 'basic')
-  const rows = kinds.flatMap((t): [string, Group[]][] => {
+  const rows = kinds.flatMap((t): Group[][] => {
     const gs = groupsOf(vault, t)
-    return t === 'other' ? [...Map.groupBy(gs, (g) => g.section ?? TYPE_LABEL.other)] : gs.length ? [[TYPE_LABEL[t], gs]] : []
+    return t === 'other' ? [...Map.groupBy(gs, (g) => g.section ?? '').values()] : gs.length ? [gs] : []
   })
-  if (!vaultSize(vault)) return <p className="none">还没有整理出内容。</p>
+  if (!vaultSize(vault)) return <p className="none">还没有内容。把简历、奖状、营业执照拖进来，或在右边写一句话，是谁、有哪些经历，AI 会自己整理。</p>
   return (
-    <div className="facts">
-      {facts.length > 0 && <Row title="基本信息"><dl className="kv">{facts.map(([k, x]) => (
-        <div key={k} className={x.length > 28 ? 'wide' : ''}><dt>{keyLabel('basic', k, vault.kind)}</dt><dd><Text label={keyLabel('basic', k, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => { const g = v.groups.find((y) => y.type === 'basic')!; if (n) g.fields[k] = n; else delete g.fields[k] })} /></dd></div>
-      ))}</dl></Row>}
-      {rows.map(([t, gs]) => <Row key={t} title={t}>{gs.map((g) => <Entry key={g.id} vault={vault} g={g} />)}</Row>)}
+    <div className="facts" ref={box}>
+      {basic && facts.length > 0 && <Row title={<Title vault={vault} g={basic} />}><dl className="kv" data-g={basic.id}>{facts.map(([k, x]) => { const c = pending.find((y) => y.group === basic.id && y.key === k); return (
+        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><dt>{keyLabel('basic', k, vault.kind)}</dt><dd><Text label={keyLabel('basic', k, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => { const g = v.groups.find((y) => y.type === 'basic')!; if (n) g.fields[k] = n; else delete g.fields[k] })} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={keyLabel('basic', k, vault.kind)} /></span>}</dd></div>
+      ) })}</dl><Origin g={basic} docs={docs} /></Row>}
+      {rows.map((gs) => <Row key={gs[0].type + (gs[0].section ?? '')} title={<Title vault={vault} g={gs[0]} />}>{gs.map((g) => <Entry key={g.id} vault={vault} g={g} docs={docs} pending={pending.filter((c) => c.group === g.id)} />)}</Row>)}
     </div>
   )
 }
 
 const LONG = ['description', 'answer', 'courses', 'items', 'summary']
-/** 平时像简历里的一条，点开才是可编辑的字段 */
-function Entry({ vault, g }: { vault: Vault; g: Group }) {
+/** 平时像简历里的一条，点开就能改，点别处收起 */
+function Entry({ vault, g, docs, pending }: { vault: Vault; g: Group; docs: Doc[]; pending: Change[] }) {
   const [open, setOpen] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const born = performance.now()
+    // 用 click 而不是 pointerdown：输入框要先失去焦点，把改动存好。打开它的那一下不算
+    const off = (e: MouseEvent) => { if (e.timeStamp > born && !e.composedPath().some((x) => x === box.current || (x as Element).localName === 'dialog')) setOpen(false) }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { (document.activeElement as HTMLElement)?.blur(); setOpen(false) } }
+    document.addEventListener('click', off)
+    document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('click', off); document.removeEventListener('keydown', esc) }
+  }, [open])
   const f = g.fields
   const title = groupTitle(g)
   const when = f.date || [f.startDate, f.endDate].filter(Boolean).join(' 至 ')
   const body = LONG.map((k) => f[k]).filter((x) => x && x !== title).join('\n')
   const sub = Object.entries(f).filter(([k, x]) => x && !title.includes(x) && !/date$/i.test(k) && !LONG.includes(k)).map(([, x]) => x).join('，')
   if (!open) return (
-    <button className="entry" onClick={() => setOpen(true)} title="点击修改"><b>{title}</b>{when && <time>{when}</time>}{sub && <span>{sub}</span>}{body && <p>{body}</p>}</button>
+    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><button className="entry" onClick={() => setOpen(true)} title="点击修改"><b>{title}</b>{when && <time>{when}</time>}{sub && <span>{sub}</span>}{body && <p>{body}</p>}</button>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
   )
+  // 名称和分区标题一样时不重复显示
+  const shown = Object.entries(f).filter(([k, x]) => x.trim() && !(k === 'title' && x === sectionTitle(vault, g)))
   return (
-    <div className="entry open">
-      <dl className="kv one">{Object.entries(f).filter(([, x]) => x.trim()).map(([k, x]) => <div key={k}><dt>{keyLabel(g.type, k)}</dt><dd><Text label={keyLabel(g.type, k)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) { if (n) y.fields[k] = n; else delete y.fields[k] } })} /></dd></div>)}</dl>
-      <div className="row"><button className="link" onClick={() => setOpen(false)}>收起</button><button className="link quiet" onClick={() => void updateVault(vault.id, (v) => { v.groups = v.groups.filter((x) => x.id !== g.id) })}>删除这条</button>{g.source && <span className="dim small">来自 {g.source}</span>}</div>
+    <div className="entry open" ref={box} data-g={g.id}>
+      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><dt>{keyLabel(g.type, k)}</dt><dd><Text label={keyLabel(g.type, k)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) { if (n) y.fields[k] = n; else delete y.fields[k] } })} /></dd></div>)}</dl>
+      <div className="row"><Origin g={g} docs={docs} /><span className="grow" /><button className="link danger" onClick={async () => { if (await sure({ title: `删除「${title.slice(0, 40)}」？`, body: '删除后不能恢复。', action: '删除' })) await updateVault(vault.id, (v) => { v.groups = v.groups.filter((x) => x.id !== g.id) }) }}>删除这条</button></div>
     </div>
   )
 }
 
 // ---- 文件 ----
-const size = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 const view = (d: Doc, name: string) => {
   const u = URL.createObjectURL(d.blob)
   const a = Object.assign(document.createElement('a'), { href: u })
@@ -222,67 +208,96 @@ const view = (d: Doc, name: string) => {
 }
 
 function Files({ vault, docs }: { vault: Vault; docs: Doc[] }) {
-  docs = docs.filter((d) => !d.held)
-  if (!docs.length) return <p className="none">还没有文件。放进来的原件会一直留着，网页要上传时直接选。</p>
+  if (!docs.length) return <p className="none">还没有文件。留了原件的会放在这里，网页要上传时直接选。</p>
   return (
     <ul className="list">{docs.map((d) => {
-      const names = (['zh', 'en'] as const).map((l) => ({ l, full: fileName(vault, { ...d, titleEn: d.titleEn ?? '' }, l) }))
+      const names = (['zh', 'en'] as const).map((l) => ({ l, full: fileName(owner(vault), { ...d, titleEn: d.titleEn ?? '' }, l) }))
+      const base = d.name.replace(/\.[A-Za-z0-9]{1,5}$/, '')
       return (
         <li key={d.id}><Icon n="file" />
           <div className="grow">
             {names.map(({ l, full }) => {
               const key = l === 'zh' ? 'title' : 'titleEn'
-              const who = l === 'zh' ? vault.name : vault.nameEn || vault.name
-              const base = d.name.replace(/\.[A-Za-z0-9]{1,5}$/, '')
-              return <div key={l} className="fname"><small>{l === 'zh' ? '中' : 'EN'}</small><span>{who}_</span><Text label={l === 'zh' ? '中文文件名' : '英文文件名'} value={d[key] || (l === 'en' ? d.title : '') || base} save={(x) => void updateDoc(d.id, (y) => { y[key] = x })} /><span>{full.match(/\.\w+$/)?.[0]}</span></div>
+              return (
+                <div key={l} className="fname"><small>{l === 'zh' ? '中' : 'EN'}</small><span className="who">{((n) => n && `${n}_`)(l === 'zh' ? owner(vault).name : owner(vault).nameEn || owner(vault).name)}</span>
+                  <Short label={l === 'zh' ? '中文文件名' : '英文文件名'} value={d[key] || (l === 'en' ? d.title : '') || base} save={(x) => void updateDoc(d.id, (y) => { y[key] = x })} />
+                  <span className="who">{full.match(/\.\w+$/)?.[0]}</span></div>
+              )
             })}
             <p className="dim small">{d.category !== '其他' ? `${d.category}，` : ''}原名 {d.name}，{size(d.size)}{d.status === 'stored' && d.error ? `，${d.error}` : ''}</p>
+            {d.remark && <p className="dim small">备注：{d.remark}</p>}
           </div>
           <button className="link" onClick={() => view(d, names[0].full)}>打开</button>
-          <button className="icon" title="删除文件（已整理的资料会保留）" aria-label={`删除 ${d.name}`} onClick={() => { if (confirm(`删除「${names[0].full}」？已整理出的资料会保留。`)) void deleteDoc(d.id) }}><Icon n="trash" /></button>
+          <button className="icon danger" title="删除文件" aria-label={`删除 ${d.name}`} onClick={async () => { if (await sure({ title: `删除「${names[0].full}」？`, body: '原件会被删掉，已经整理出的资料会保留。', action: '删除' })) await deleteDoc(d.id) }}><Icon n="trash" /></button>
         </li>
       )
     })}</ul>
   )
 }
+/** 一行的短输入：宽度跟着内容走，前后的文字让位而不重叠 */
+function Short({ value, save, label }: { value: string; save: (s: string) => void; label: string }) {
+  const [v, set] = useState(value)
+  useEffect(() => set(value), [value])
+  return <input className="short" aria-label={label} value={v} onChange={(e) => set(e.target.value)} onBlur={() => { if (!v.trim()) set(value); else if (v.trim() !== value) save(v.trim()) }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur() }} />
+}
 
-// ---- 数据源 ----
-const ago = (t?: number) => (t ? `${new Date(t).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' })}整理过` : '还没有整理过')
-
-function Sources({ vault, sources, ready }: { vault: Vault; sources: Source[]; ready: boolean }) {
+// ---- 连接器 ----
+function Connectors({ vault, sources, act, connect, setTidying }: { vault: Vault; sources: Source[]; act: Act; connect: (address: string, token: string, every?: number) => Promise<void>; setTidying: (id: string) => void }) {
   const [url, setUrl] = useState('')
   const [token, setToken] = useState('')
-  const [busy, setBusy] = useState('')
-  const [note, setNote] = useState<{ bad?: boolean; text: string }>()
-  const run = async (f: () => Promise<string>) => {
-    setNote(undefined)
-    setBusy('正在连接')
-    try { setNote({ text: await f() }) } catch (e) { setNote({ bad: true, text: msg(e) }) } finally { setBusy('') }
-  }
-  const add = (address: string, t = '') => run(async () => {
-    const s = await addSource(vault.id, address, t, setBusy)
-    setUrl(''); setToken('')
-    return ready ? absorbSource(vault, s, setBusy) : `已接入 ${s.name}`
-  })
+  const [every, setEvery] = useState(7)
+  const [outline, setOutline] = useState<Source>()
+  const add = (address: string, t = '') => void connect(address, t, every).then(() => { setUrl(''); setToken('') }, () => {})
+  const again = (s: Source) => void act.run('请在弹出的窗口中授权', async () => { const x = await reconnect(s, ''); act.step('正在记下里面有哪些内容'); await indexSource(x).catch(() => null); return `「${x.name}」已重新连接` })
+  const update = (s: Source) => void act.run(`正在更新 ${s.name}`, async () => ((await refresh(s)) ? { text: `「${s.name}」有新内容，还没有整理`, tidy: s.id } : `「${s.name}」已是最新`))
+  const busy = !!act.busy
   return (
     <>
-      <p className="lead">只给「{vault.name}」用。填表时资料里没有的，会来这里找；找到的长期信息自动存进资料。</p>
-      {sources.length > 0 && <ul className="list">{sources.map((s) => (
-        <li key={s.id}><Icon n={s.kind === 'web' ? 'globe' : 'plug'} /><div className="grow"><b>{s.name}</b><p className="dim small clip">{s.url}，{ago(s.at)}</p></div>
-          <button className="link" disabled={!!busy || !ready} onClick={() => void run(() => absorbSource(vault, s, setBusy))}>重新整理</button>
-          <button className="icon" title="移除" aria-label={`移除 ${s.name}`} onClick={() => { if (confirm(`移除「${s.name}」？已整理的资料会保留。`)) void removeSource(s.id) }}><Icon n="trash" /></button></li>
-      ))}</ul>}
-      <form className="add" onSubmit={(e) => { e.preventDefault(); void add(url, token.trim()) }}>
+      <p className="lead">只给「{vault.name}」用。填表时资料里没有的，会来这里找；也可以把网页整理进有写入权限的连接器。</p>
+      <form className="add" onSubmit={(e) => { e.preventDefault(); add(url, token.trim()) }}>
         <label><span>地址</span><input className="input" required value={url} onChange={(e) => setUrl(e.target.value)} placeholder="个人主页、GitHub、Nootion 或任意 MCP 地址" /></label>
-        <label><span>访问令牌</span><input className="input" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} placeholder="没有就不填" /></label>
-        <button className="btn main" disabled={!!busy}>接入</button>
+        <label><span>访问令牌</span><input className="input" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} placeholder="一般不用填" /></label>
+        <label><span>更新周期</span><Every value={every} set={setEvery} /></label>
+        <button className="btn main" disabled={busy}>连接</button>
       </form>
-      <div className="feed">
-        {busy ? <p className="say"><span className="spin" />{busy}</p> : note && <p className={`say ${note.bad ? 'bad' : ''}`} role="status">{note.text}</p>}
-        {!busy && !sources.some((s) => s.url.includes('mcp.notion.com')) && <p><button className="link" onClick={() => void add('https://mcp.notion.com/mcp')}>用网页授权连接 Notion</button></p>}
-      </div>
+      <p className="dim small hint">需要授权或登录的，会打开它自己的页面让你确认，自建的服务和个人页面也一样。<button className="link" disabled={busy} onClick={() => add('https://mcp.notion.com/mcp')}>直接连接 Notion</button></p>
+      <ul className="list">{sources.map((s) => (
+        <li key={s.id} className="conn"><Icon n={s.kind === 'web' ? 'globe' : 'plug'} />
+          <div className="grow"><b className="clip">{s.name}</b><p className="dim small clip" title={s.url}>{s.url}</p>
+            <p className={`small clip ${s.trouble ? 'bad' : 'dim'}`} title={s.trouble}>{s.offline ? '还没有授权' : s.trouble ? `上次更新失败：${s.trouble}` : `${s.kind === 'web' ? '网页，只读' : writable(s) ? '可读，可新建页面' : '只读'}，${s.news ? '有新内容还没整理' : s.at ? `${day(s.at)}整理过` : '还没有整理过'}`}</p>
+          </div>
+          <div className="conn-do">
+            <div>{s.offline ? <button className="link" disabled={busy} onClick={() => again(s)}>重新连接</button> : <><button className="link" disabled={busy} onClick={() => setTidying(s.id)}>现在整理</button>{(s.kind === 'mcp' || s.signedIn) && <button className="link quiet" disabled={busy} title="换账号，或改成可以写入" onClick={() => again(s)}>重新授权</button>}</>}</div>
+            <div>{s.kind === 'mcp' && <button className="icon" title="看目录" aria-label={`${s.name} 的目录`} onClick={() => setOutline(s)}><Icon n="list" /></button>}<button className="icon" title={s.seen ? `立即更新，上次是${day(s.seen)}` : '立即更新'} aria-label={`更新 ${s.name}`} disabled={busy || s.offline} onClick={() => update(s)}><Icon n="again" /></button><Every value={everyOf(s)} set={(n) => void patchSource(s.id, { every: n })} name={s.name} />
+              <button className="icon danger" title="移除" aria-label={`移除 ${s.name}`} onClick={async () => { if (await sure({ title: `移除「${s.name}」？`, body: '保存的授权和目录会删掉，已经整理出的资料会保留。', action: '移除' })) await removeSource(s.id) }}><Icon n="trash" /></button></div>
+          </div></li>
+      ))}</ul>
+      {outline && <Outline s={outline} close={() => setOutline(undefined)} />}
     </>
   )
+}
+const Every = ({ value, set, name }: { value: number; set: (n: number) => void; name?: string }) => (
+  <select className={name ? 'every' : 'input'} aria-label={name ? `${name} 的更新周期` : '更新周期'} title="多久自动看一次有没有新内容。只更新目录和网页内容，不花 token，也不会自动改资料" value={value} onChange={(e) => set(+e.target.value)}>{EVERY.map(([n, t]) => <option key={n} value={n}>{t}更新</option>)}</select>
+)
+/** 整理前说一句要什么，只读相关的页面 */
+function Tidy({ s, busy, ready, go, close }: { s: Source; busy: boolean; ready: boolean; go: (note: string) => void; close: () => void }) {
+  const [v, set] = useState('')
+  return (
+    <Modal title={`整理 ${s.name}`} close={close}>
+      <form className="form" onSubmit={(e) => { e.preventDefault(); if (!busy && ready) go(v.trim()) }}>
+        <label><span>要整理哪些内容</span><textarea className="input area" rows={3} autoFocus value={v} onChange={(e) => set(e.target.value)} placeholder="例如：只要论文和获奖；看「求职」下面的页面。不写就由 AI 从目录里挑" onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form!.requestSubmit() } }} /></label>
+        <div className="row"><ModelPicker /><span className="grow" /><button className="btn main" disabled={busy || !ready}>开始整理</button></div>
+      </form>
+    </Modal>
+  )
+}
+/** 记住的目录：页面标题，加上读过之后的一句概括 */
+function Outline({ s, close }: { s: Source; close: () => void }) {
+  const idx = useLive(() => getIndex(s.id), [s.id])
+  const line = (x: SourceIndex['items'][0]) => <li key={x.id}><span>{pathOf(idx!, x)}</span>{x.sum && <small>{x.sum}</small>}</li>
+  const items = idx?.items ?? []
+  const read = items.filter((x) => x.sum)
+  return <Modal title={`${s.name} 的目录`} close={close}><p className="dim small">{items.length ? `记得 ${items.length} 个页面${read.length ? `，读过 ${read.length} 个` : ''}。找东西时先看这里，直接去读对应的页面。` : '还没有目录，点「立即更新」读取。'}</p><ul className="outline">{[...read, ...items.filter((x) => !x.sum)].slice(0, 300).map(line)}</ul></Modal>
 }
 
 // ---- 填写记忆 ----
@@ -293,7 +308,7 @@ function Memory({ vault }: { vault: Vault }) {
   return (
     <>
       <p className="lead">记住的是「{vault.name}」在每个网站的字段对应关系，不含具体内容。哪个网站总填错，就让它忘掉重来。</p>
-      <ul className="list">{hosts.map(({ h, n }) => <li key={h}><Icon n="globe" /><div className="grow"><b>{h}</b><p className="dim small">记住了 {n} 个字段</p></div><button className="link" onClick={() => void forget(vault.id, h)}>忘掉</button></li>)}</ul>
+      <ul className="list">{hosts.map(({ h, n }) => <li key={h}><Icon n="globe" /><div className="grow"><b>{h}</b><p className="dim small">记住了 {n} 个字段</p></div><button className="link danger" onClick={async () => { if (await sure({ title: `忘掉 ${h}？`, body: '下次在这个网站填写时会重新识别。', action: '忘掉' })) await forget(vault.id, h) }}>忘掉</button></li>)}</ul>
     </>
   )
 }

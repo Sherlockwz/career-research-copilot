@@ -4,7 +4,7 @@ import type { ImagePart } from './llm.ts'
 
 export interface DocContent { text: string; images: ImagePart[]; note?: string }
 
-const MAX_SCAN_PAGES = 6
+const MAX_SCAN_PAGES = 24
 const decode = (s: string) =>
   s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, '&')
 export const tidy = (s: string) => s.replace(/\r/g, '').replace(/[ \t\u00a0\u3000]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{2,}/g, '\n').trim()
@@ -50,14 +50,17 @@ async function readPdf(file: Blob): Promise<DocContent> {
   const pdf = await task.promise.catch((e: Error) => { throw new Error(e.name === 'PasswordException' ? 'PDF 有密码，请先解除密码' : 'PDF 无法打开，文件可能已损坏') })
   try {
     const parts: string[] = []
+    // 逐页判断：几乎没有文字的页是扫描件或图片，转成图片看
+    const scans: number[] = []
     for (let i = 1; i <= pdf.numPages; i++) {
       const { items } = await (await pdf.getPage(i)).getTextContent()
-      parts.push(items.map((it) => ('str' in it ? it.str + (it.hasEOL ? '\n' : ' ') : '')).join(''))
+      const t = items.map((it) => ('str' in it ? it.str + (it.hasEOL ? '\n' : ' ') : '')).join('')
+      parts.push(t)
+      if (t.replace(/\s/g, '').length < 40) scans.push(i)
     }
     const text = tidy(parts.join('\n'))
-    if (text.replace(/\s/g, '').length >= 40) return { text, images: [] }
     const images: ImagePart[] = []
-    for (let i = 1; i <= Math.min(pdf.numPages, MAX_SCAN_PAGES); i++) {
+    for (const i of scans.slice(0, MAX_SCAN_PAGES)) {
       const page = await pdf.getPage(i)
       const base = page.getViewport({ scale: 1 })
       const viewport = page.getViewport({ scale: 1400 / Math.max(base.width, base.height) })
@@ -67,7 +70,7 @@ async function readPdf(file: Blob): Promise<DocContent> {
       await page.render({ canvas, viewport }).promise
       images.push(await shrink(canvas, canvas.width, canvas.height))
     }
-    return { text, images, note: pdf.numPages > MAX_SCAN_PAGES ? `扫描件共 ${pdf.numPages} 页，只识别了前 ${MAX_SCAN_PAGES} 页` : undefined }
+    return { text, images, note: scans.length > MAX_SCAN_PAGES ? `图片页共 ${scans.length} 页，只识别了前 ${MAX_SCAN_PAGES} 页` : undefined }
   } finally { void task.destroy() }
 }
 

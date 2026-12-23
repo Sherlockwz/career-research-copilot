@@ -10,6 +10,6 @@ for (const e of readdirSync('dist', { recursive: true, withFileTypes: true })) {
   const path = join(e.parentPath, e.name)
   files[relative('dist', path).split(sep).join('/')] = readFileSync(path)
 }
-const out = `release/zhitian-v${version}.zip`
+const out = `release/shunshou-v${version}.zip`
 writeFileSync(out, zipSync(files, { level: 9 }))
 console.log('已生成', out)

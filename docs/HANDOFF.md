@@ -8,8 +8,8 @@
 widget.html / manage.html  网页里的填写窗口、资料页（同时是选项页）
 public/manifest.json       扩展清单
 scripts/build.mjs          两次构建：页面与后台用 ESM；content.js 单独打成 IIFE
-scripts/package.mjs        dist/ → release/zhitian-v<版本>.zip
-src/background.ts          网页与填写窗口之间传话、图标与快捷键、旧版迁移、暂存用户改动
+scripts/package.mjs        dist/ → release/shunshou-v<版本>.zip
+src/background.ts          网页与填写窗口之间传话、图标与快捷键、旧版迁移、暂存用户改动、每小时看一次有没有连接器该更新
 src/content/overlay.ts     右下角按钮、上传框旁的按钮、填写窗口的位置
 src/content/dom.ts         ★ 找控件、推断标签与区块
 src/content/index.ts       ★ 填入、撤销、定位、监听用户改动
@@ -18,28 +18,45 @@ src/lib/match.ts           ★ 本地匹配、多段经历编号、附件匹配
 src/lib/fill.ts            ★ 一键填写的完整流程
 src/lib/ai.ts              全部提示词
 src/lib/llm.ts             两种协议、参数兼容、用量记录
-src/lib/sources.ts         数据源：接入、查找、整理进资料（网页与 MCP）
-src/lib/mcp.ts             MCP 客户端（Streamable HTTP、OAuth）
-src/lib/docs.ts, ingest.ts 文件取文字、入库、解析合并
+src/lib/sources.ts         连接器：接入、查找、整理进资料（网页与 MCP）
+src/lib/mcp.ts             MCP 客户端（Streamable HTTP、OAuth）、目录、新建页面
+src/lib/web.ts, refresh.ts 网页连接器取正文、登录后读取；按周期更新
+src/lib/docs.ts, ingest.ts 文件取文字、入库、解析合并、一句话更新、回答提问
+src/lib/review.ts          ★ AI 改动的记录、接受、拒绝，以及提问（纯函数）
 src/lib/vault.ts           用户资料的取值、合并、写回、一句话更新（纯函数）
-src/lib/db.ts, store.ts    IndexedDB（用户资料、原件）/ chrome.storage（模型、数据源、用量、记忆）
+src/lib/db.ts, store.ts    IndexedDB（用户资料、原件）/ chrome.storage（模型、连接器、用量、记忆）
 src/lib/page.ts            扩展页面 → 网页的桥，汇总各 iframe
-src/widget, src/manage     界面；src/ui 为共用样式
+src/widget                 网页里的窗口
+src/manage                 资料页：Dossier 中间一栏，Dock 右边的 AI 整理，Settings 其余页面
+src/ui                     共用样式与组件（可搜索下拉、确认弹窗、提示）
 tests/                     单元测试；tests/e2e 为真实浏览器测试
 ```
 
 ## 一次填写的流程
 
-识别页面 → 本地匹配 → 剩余字段合并问一次模型 → 仍缺的去数据源查 → 填入 → 长期有用的自动存进资料 → 分成已填、待核对、没填上。
+识别页面 → 本地匹配 → 剩余字段合并问一次模型 → 仍缺的去连接器查 → 填入 → 长期有用的自动存进资料 → 分成已填、待核对、没填上。
 
-模型优先返回引用（`@education.0.school`）而不是值，由程序取值并适配控件格式。引用不存在、选项对不上、数据源答案在原文中找不到的，一律丢弃。
+模型优先返回引用（`@education.0.school`）而不是值，由程序取值并适配控件格式。引用不存在、选项对不上、连接器答案在原文中找不到的，一律丢弃。
+
+## AI 改动怎么处理
+
+模型给出的内容分两种：
+
+- **没有冲突的**：直接写进资料，同时用 `track` 记进 `Vault.changes`。拒绝时按记录还原；用户后来自己改过的，不再算待确认。
+- **有冲突或拿不准的**：不写，存进 `Vault.asks`，等用户回答。`applyOps`、`mergeExtraction` 都返回冲突列表，调用方必须转成提问，不能丢掉。
 
 ## 改动时要守住的约定
 
+- **布局不动**：资料页三栏、网页窗口（372×660）都是固定的，只在各自的区域内滚动。新出现的提示放进预留的位置或浮层（`toast`、`Modal`、`Combobox`），不要插进文档流。端到端测试里的 `steady()` 会检查。
+- **用户名不是姓名**：`Vault.name` 是配置名，填表和文件名用 `owner(v)`。
+
 - **不混人**：带「紧急联系人」「父亲」等限定的字段不使用本人信息，存回时用 `fullLabel` 带上归属；换用户先撤销上一位的内容。
-- **按用户隔离**：资料、文件、数据源、填写记忆都带 `vaultId`，删除用户时一并删除。代码里的 `Vault` 就是界面上的「用户」。
+- **按用户隔离**：资料、文件、连接器、填写记忆都带 `vaultId`，删除用户时一并删除。代码里的 `Vault` 就是界面上的「用户」。
 - **填写窗口只认后台登记过的请求**：`widget.html` 对网页开放嵌入，但没有经过真实点击（`isTrusted`）登记就什么也不显示。不要去掉这层。
-- **不越界**：不提交表单，不勾选单个同意框，不碰密码、验证码、支付字段；MCP 只调用只读工具。
+- **不越界**：不提交表单，不勾选单个同意框，不碰密码、验证码、支付字段；MCP 只调用只读工具，只有「整理到连接器」会调用新建页面的工具。
+- **接入不整理**：连接和定期更新只记目录，不调用模型；用户点「现在整理」才读正文。
+- 授权用自己开的窗口（`consent`），不用 `launchWebAuthFlow`。有的服务登录后会落在首页，忘了回授权页，`consent` 会带回去。
+- 代码内部的 `zhitian`（数据库名等）是旧名字，改了会丢用户数据。
 - **不浪费**：能本地解决的不问模型；新增请求都要带 `task` 以进入用量统计。
 - `sectionOf` 中同级标题互相隔断，否则字段会归到上一个区块。
 - 待存改动由后台和填写窗口同时读写，必须经过 `changeEdits`。
@@ -58,6 +75,6 @@ tests/                     单元测试；tests/e2e 为真实浏览器测试
 
 ## 待办
 
-- 省市区级联选择器。
+- 单个面板里连续选几级的级联选择器。
 - 自动点击「添加一条」以容纳多段经历。
 - 用真实招聘网站积累更多识别用例。
