@@ -111,7 +111,7 @@ function Pick({ tabId, field: f, vaults, vault, close, back }: { tabId: number; 
       <Top title={f.label ? `选文件：${f.label.slice(0, 14)}` : '选择文件'} close={close} back={back} />
       <div className="w-body">
         <div className="lines"><UserLine vaults={vaults} vault={vault} />
-          {ok.length > 0 && <div className="line"><span>文件</span><Combobox inline label="文件" placeholder="选择文件" value={d?.id ?? ''} onChange={setId} search="搜索文件" options={ok.map(({ x }) => ({ id: x.id, label: x.title || x.name, hint: x.name }))} /></div>}</div>
+          {ok.length > 0 && <div className="line"><span>文件</span><Combobox inline label="文件" placeholder="选择文件" value={d?.id ?? ''} onChange={setId} search="搜索文件" options={ok.map(({ x }) => ({ id: x.id, label: x.title || x.name, hint: [x.folder?.replaceAll('/', ' / '), x.name].filter(Boolean).join(' / ') }))} /></div>}</div>
         {docs && !ok.length && <p className="dim">{docs.length ? `「${vault.name}」的文件格式都不符合这里的要求${f.accept ? `（${f.accept}）` : ''}。` : `「${vault.name}」还没有文件。`}</p>}
         {ok.length > 0 && <div className={d ? undefined : 'off'} inert={!d}>
           <div className="names" role="radiogroup" aria-label="上传时的文件名">
@@ -182,12 +182,16 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
     const soon = () => { clearTimeout(t); t = setTimeout(() => { if (!abort.current) void look() }, 180) }
     const h = (c: Record<string, unknown>, area: string) => { if (area === 'session' && 'edits' in c) soon() }
     chrome.storage.onChanged.addListener(h)
+    // 窗口关掉后只是藏起来，不用再盯着网页；再打开时马上看一眼
+    let shown = true
+    const eye = new IntersectionObserver(([e]) => { const was = shown; shown = e.isIntersecting; if (shown && !was) soon() })
+    eye.observe(document.documentElement)
     const i = setInterval(async () => {
-      if (document.hidden || abort.current) return
-      const p = await page.fingerprint(tabId).catch(() => print.current)
+      if (document.hidden || !shown || abort.current) return
+      const p = await page.fingerprint(tabId, false).catch(() => print.current)
       if (p !== print.current) { print.current = p; soon() }
     }, 1500)
-    return () => { clearInterval(i); clearTimeout(t); chrome.storage.onChanged.removeListener(h) }
+    return () => { eye.disconnect(); clearInterval(i); clearTimeout(t); chrome.storage.onChanged.removeListener(h) }
   }, [look, tabId])
 
   // 上传框单独算，不计在填了几项里

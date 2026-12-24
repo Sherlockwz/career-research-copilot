@@ -5,7 +5,7 @@ export type GroupType =
   | 'award' | 'certificate' | 'publication' | 'exam' | 'language' | 'skill' | 'family' | 'qa' | 'other'
 
 /** 内容从哪里来：哪份文件、哪个连接器，或用户自己说的 */
-export interface From { kind: 'doc' | 'conn' | 'say' | 'page'; id?: string; name: string; at: number; /** 网页的地址 */ url?: string }
+export interface From { kind: 'doc' | 'conn' | 'say' | 'page'; id?: string; name: string; at: number; /** 网页的地址 */ url?: string; /** 因为用户的哪句话去看的，进度和改动列在那句话下面 */ said?: { name: string; at: number } }
 
 /** 一组信息：基本信息一组；每段教育/实习/获奖各一组。fields 的键是标准键（见 concepts.ts）或中文自定义标签。 */
 export interface Group {
@@ -38,7 +38,7 @@ export interface Change { id: string; from: From; at: number; kind: 'set' | 'add
 /** 模型提出的问题 */
 export interface Doubt { q: string; options: string[]; multi?: boolean; /** 相关的原文 */ about?: string }
 /** 等用户回答的问题。fix 为两处说法冲突，选了就直接改；hold 为主人对不上、先没存的内容 */
-export interface Ask extends Doubt { id: string; from: From; at: number; say?: string; fix?: { group: string; key: string; current: string; incoming: string }; hold?: Extraction; /** 问要不要把这个网页加进连接器：读到的内容先留着，加入后拿它比较有没有更新 */ join?: Source; /** 回答的是这一条的名称，例如有效期是哪份证件的 */ name?: string; /** 放错地方的一项该归到哪里：to 与 options 一一对应，是条目 id、new:类型、keep 或 del */ move?: { key: string; to: string[] } }
+export interface Ask extends Doubt { id: string; from: From; at: number; say?: string; fix?: { group: string; key: string; current: string; incoming: string }; hold?: Extraction; /** 问要不要把这个网页加进连接器：读到的内容先留着，加入后拿它比较有没有更新 */ join?: Source; /** 不知道要看哪份文件：选好后带着原话去看，ids 与 options 一一对应 */ read?: { text: string; ids: string[] }; /** 回答的是这一条的名称，例如有效期是哪份证件的 */ name?: string; /** 放错地方的一项该归到哪里：to 与 options 一一对应，是条目 id、new:类型、keep 或 del */ move?: { key: string; to: string[] } }
 
 /** 一个用户（一份身份）：某个人，或一家公司、一个机构。同一个人可以有几份 */
 export interface Vault {
@@ -59,6 +59,8 @@ export interface Vault {
   /** 用户改过的分区标题：类型 → 标题 */
   titles?: Partial<Record<GroupType, string>>
   groups: Group[]
+  /** 用户建的文件夹，空的也留着 */
+  folders?: string[]
   /** AI 改过、等用户接受或拒绝的地方 */
   changes?: Change[]
   /** AI 拿不准、等用户回答的问题 */
@@ -81,6 +83,8 @@ export interface Doc {
   hash: string
   blob: Blob
   category: string
+  /** 放在哪个文件夹，如「证件/身份证」 */
+  folder?: string
   /** 文件的中英文短名，如「简历」/「Resume」，与姓名组成上传用的文件名 */
   title: string
   titleEn?: string

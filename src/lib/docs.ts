@@ -85,9 +85,12 @@ async function readPdf(file: Blob, { signal, on }: Reader): Promise<DocContent> 
     const scans: number[] = []
     for (let i = 1; i <= pdf.numPages; i++) {
       signal?.throwIfAborted()
-      const { items } = await (await pdf.getPage(i)).getTextContent()
+      const page = await pdf.getPage(i)
+      const { items } = await page.getTextContent()
       const t = joinItems(items)
       parts.push(t)
+      // 看过的页不留在内存里
+      page.cleanup()
       if (t.replace(/\s/g, '').length < 40) scans.push(i)
     }
     const text = tidy(parts.join('\n'))
@@ -104,6 +107,7 @@ async function readPdf(file: Blob, { signal, on }: Reader): Promise<DocContent> 
       await page.render({ canvas, viewport }).promise
       if (!blank(canvas)) images.push(await shrink(canvas, canvas.width, canvas.height))
       canvas.width = canvas.height = 0
+      page.cleanup()
     }
     return { text, images, note: scans.length > MAX_SCAN_PAGES ? `图片页共 ${scans.length} 页，只识别了前 ${MAX_SCAN_PAGES} 页` : undefined }
   } finally { void task.destroy() }

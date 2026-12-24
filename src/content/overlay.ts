@@ -1,7 +1,7 @@
 // 网页上的两个入口：右下角的填写按钮、上传框旁的「从这里选择」。都画在封闭的 Shadow DOM 里，不改动网页自身的结构。
 import type { PageField } from '../lib/types.ts'
 import { CONCEPTS, ORG_CONCEPTS, TYPE_LABEL } from '../lib/concepts.ts'
-import { adders, collect, type Control } from './dom.ts'
+import { adders, collect, doing, type Control } from './dom.ts'
 
 interface Count { total: number; known: number; texts: number; files: number; password: boolean }
 
@@ -205,17 +205,29 @@ export function startOverlay(): void {
   // ---- 识别：页面有变化时重新数一遍 ----
   let timer: ReturnType<typeof setTimeout> | undefined
   let last = 0
+  /** 看一次花了多久。页面越大隔得越久，识别最多占用 4% 的时间 */
+  let cost = 0
+  let missed = false
   function look() {
     timer = undefined
+    // 看不见的标签页不看，切回来再看；正在填写时也不看
+    if (document.hidden) { missed = true; return }
+    if (doing.on) return later()
+    const t0 = performance.now()
+    recount()
+    cost = performance.now() - t0
     last = Date.now()
+  }
+  function recount() {
     const cs = collect()
     syncChips(cs.filter((c) => c.kind === 'file'))
     const fs = cs.map((c) => c.field)
     const count: Count = { total: fs.length, known: fs.filter(isKnown).length, texts: fs.filter((f) => TEXTS.has(f.kind)).length, files: fs.filter((f) => f.kind === 'file').length, password: !!document.querySelector('input[type=password]') }
     if (top) { counts.set(0, count); void paint() } else if (count.total) void send({ type: 'count', count })
   }
-  const later = () => { timer ??= setTimeout(look, Math.max(500, 2500 - (Date.now() - last))) }
+  const later = () => { timer ??= setTimeout(() => requestIdleCallback(look, { timeout: 1000 }), Math.max(500, Math.min(15_000, Math.max(2500, cost * 25)) - (Date.now() - last))) }
   new MutationObserver((ms) => { if (ms.some((m) => [...m.addedNodes, ...m.removedNodes].some((n) => n.nodeType === 1 && n !== host))) later() }).observe(document.documentElement, { childList: true, subtree: true })
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && missed) { missed = false; later() } })
   look()
 
   if (!top) return

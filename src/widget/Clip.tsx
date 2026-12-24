@@ -86,7 +86,7 @@ export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; i
 
   // ---- 图片 ----
   const [pics, setPics] = useState<{ key: string; src: string; name: string; on: boolean; n?: number; near?: string; mine?: boolean; blob?: Blob }[]>([])
-  useEffect(() => { void page.pageImages(tabId).then((xs) => setPics((p) => [...p.filter((x) => x.blob), ...xs.map((x, i) => ({ key: x.src, src: x.src, name: x.alt || `图片 ${i + 1}`, n: i + 1, on: x.main && xs.slice(0, i).filter((y) => y.main).length < 4 }))])).catch(() => {}) }, [tabId])
+  useEffect(() => { void page.pageImages(tabId).then((xs) => setPics((p) => [...p.filter((x) => x.blob), ...xs.map((x, i) => ({ key: x.src, src: x.src, name: x.alt || `图片 ${i + 1}`, n: i + 1, on: x.main }))])).catch(() => {}) }, [tabId])
   const [snipping, setSnipping] = useState(false)
   const snip = async () => {
     setSnipping(true); setErr('')

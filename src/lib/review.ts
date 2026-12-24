@@ -82,15 +82,16 @@ export function reject(v: Vault, ids: string[]): void {
 }
 
 /** 按条目归成一块一块，方便整块接受或拒绝 */
-export interface Block { id: string; title: string; section: string; kind: Change['kind']; from: From; changes: Change[]; fields: [string, string][] }
+export interface Block { id: string; /** 同一条资料先后被改过几回的，各算各的 */ key: string; title: string; section: string; kind: Change['kind']; from: From; changes: Change[]; fields: [string, string][] }
 export function blocks(v: Vault): Block[] {
   const by = new Map<string, Block>()
   for (const c of live(v)) {
     const g = (c.snap ?? v.groups.find((x) => x.id === c.group)) as Group
-    const b = by.get(c.group) ?? { id: c.group, section: sectionTitle(v, g), title: g.type === 'basic' ? '' : groupTitle(g), kind: c.kind, from: c.from, changes: [], fields: [] }
+    const key = `${c.group}|${c.from.said?.at ?? c.from.id ?? c.from.at}`
+    const b = by.get(key) ?? { id: c.group, key, section: sectionTitle(v, g), title: g.type === 'basic' ? '' : groupTitle(g), kind: c.kind, from: c.from, changes: [], fields: [] }
     b.changes.push(c)
     if (c.kind !== 'set') b.fields = everyField(g).map(([k, x]) => [fieldName(g, k, x, v.kind), x])
-    by.set(c.group, b)
+    by.set(key, b)
   }
   return [...by.values()]
 }

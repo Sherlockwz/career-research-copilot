@@ -26,7 +26,7 @@ export async function decide(vault: Vault, ids: string[], ok: boolean) {
 interface Q { id: string; q: string; from: string; options: string[]; multi?: boolean; about?: string; write: boolean; doc?: Doc; ask?: Ask }
 const SKIP = '跳过这个问题'
 /** 按选项直接处理，不用模型 */
-const local = (a: Ask) => !!(a.fix || a.hold || a.join || a.move || a.name)
+const local = (a: Ask) => !!(a.read || a.fix || a.hold || a.join || a.move || a.name)
 export const useJobs = () => useSyncExternalStore(onJobs, jobs)
 interface Props { vault: Vault; docs: Doc[]; sources: Source[]; ready: boolean; parse: (d: Doc) => void; onTidy: (id: string) => void; onJump: (group: string, key?: string) => void; link: (address: string, token: string, note: string) => Promise<boolean> }
 
@@ -62,7 +62,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
     h.step('正在整理')
     return got
   }
-  const told = (r: { made: number; asked: number; reply: string }) => (r.made || r.asked ? '' : r.reply || '没有需要更新的内容')
+  const told = (r: { made: number; asked: number; reply: string }) => r.reply || (r.made || r.asked ? '' : '没有需要更新的内容')
   // 说出去的话立刻变成一条，输入框马上空出来；没做成就把话还给输入框
   const submit = () => {
     const t = text.trim()
@@ -83,7 +83,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
     })()
     const at = Date.now()
     // 改资料要一句一句来，后一句能看到前一句的结果
-    void startJob({ id: `say:${at}`, vaultId: vault.id, name: t, icon: 'user', lane: `edit:${vault.id}`, step: '正在整理' }, async (h) => told(await say(vault.id, t, { kind: 'say', name: t.slice(0, 60), at }, look(t, h), t, h.signal))).then(back)
+    void startJob({ id: `say:${at}`, vaultId: vault.id, name: t, icon: 'user', lane: `edit:${vault.id}`, step: '正在整理' }, async (h) => told(await say(vault.id, t, { kind: 'say', name: t.slice(0, 60), at }, look(t, h), t, h))).then(back)
   }
 
   const answered = (c: Q) => { const a = answers[c.id]; return !!a && (a.picks.length > 0 || !!a.text.trim()) }
@@ -98,11 +98,11 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
       } else if (!local(c.ask!) && a.picks.some((i) => c.options[i] === SKIP)) await updateVault(vault.id, (v) => { v.asks = v.asks?.filter((x) => x.id !== c.id) })
       else asks.push({ id: c.id, ...a })
     }
-    const open = asks.some((a) => { const q = vault.asks?.find((x) => x.id === a.id); return q && (!local(q) || (q.move && !a.picks.length)) })
+    const open = asks.some((a) => { const q = vault.asks?.find((x) => x.id === a.id); return q && (!local(q) || q.read || (q.move && !a.picks.length)) })
     if (open && !ready) throw new Error('先选一个模型，回答要交给它更新资料')
-    const r = asks.length ? await answerAsks(vault.id, asks, look('', h), h.signal) : null
+    const r = asks.length ? await answerAsks(vault.id, asks, look('', h), h) : null
     setAnswers((x) => Object.fromEntries(Object.entries(x).filter(([id]) => !filled.some((c) => c.id === id))))
-    if (r && !r.made && !r.asked && r.reply) toast(r.reply)
+    return r?.reply || ''
   })
 
   // 整个页面都能接文件
@@ -137,7 +137,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
                   <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} />
                   {t.asks.map((c) => <Question key={c.id} c={c} off={busy} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />)}
                   {t.asks.length > 0 && <button className="btn main reply-go" disabled={!filled.length || busy} onClick={() => send(t, filled)}><span>提交回答</span>{t.asks.length > 1 && <small>{filled.length} / {t.asks.length}</small>}<Icon n="up" /></button>}
-                  {t.blocks.length > 0 && <div className="diffs">{t.blocks.map((b) => <Diff key={b.id} b={b} vault={vault} jump={onJump} />)}
+                  {t.blocks.length > 0 && <div className="diffs">{t.blocks.map((b) => <Diff key={b.key} b={b} vault={vault} jump={onJump} />)}
                     {t.blocks.length > 1 && <footer><span className="grow dim small">{ids.length} 处改动</span><button className="link danger" onClick={() => void decide(vault, ids, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, ids, true)}>接受</button></footer>}</div>}
                 </div>}
               </>}
@@ -164,6 +164,8 @@ interface Turn { id: string; name: string; icon: string; at: number; doc?: Doc; 
 function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
   const by = new Map<string, Turn>()
   const at = (f: From): Turn => {
+    // 看文件是因为用户说了那句话，改动就列在那句话下面
+    if (f.said) return at({ kind: 'say', ...f.said })
     const id = f.kind === 'say' ? `say:${f.at}` : `${f.kind}:${f.id ?? f.name}`
     const t = by.get(id) ?? { id, name: f.name, icon: f.kind === 'doc' ? 'file' : f.kind === 'conn' ? (f.url ? 'globe' : 'plug') : f.kind === 'page' ? 'globe' : 'user', at: f.at, asks: [], blocks: [] }
     by.set(id, t)
@@ -176,7 +178,7 @@ function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
     if (QUEUED.includes(d.status)) t.doc = d
     if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${owner(vault).name}」。怎么处理？`, options: ['是同一个，存进来', `放到「${other}」名下`, '内容不要'] })
   }
-  for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: local(a) ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold && !a.join })
+  for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: local(a) ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold && !a.join && !a.read })
   for (const b of blocks(vault)) at(b.from).blocks.push(b)
   for (const j of work) if (j.vaultId === vault.id) {
     const t = by.get(j.id) ?? { id: j.id, name: j.name, icon: j.icon, at: j.at, asks: [], blocks: [] }

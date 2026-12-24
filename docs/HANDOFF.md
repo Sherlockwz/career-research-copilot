@@ -20,6 +20,7 @@ src/lib/fill.ts            ★ 一键填写的完整流程
 src/lib/judge.ts           ★ 模型的答案能不能直接填（纯函数）；keepTo 保证答案只出自选中的那一条
 src/lib/whole.ts           ★ 读文件时照原文补齐正文，找出漏掉的内容（纯函数）
 src/lib/pics.ts            ★ 图片在笔记里的位置：占位、找位置、把正文切成几段（纯函数）
+src/lib/shelf.ts           ★ 文件夹的增删改移、按用户的话找文件、核对数字是不是原文里有的（纯函数）
 src/lib/lang.ts            页面与字段的语言，姓名拆分，中文换英文
 src/lib/ai.ts              全部提示词
 src/lib/llm.ts             两种协议、参数兼容、用量记录

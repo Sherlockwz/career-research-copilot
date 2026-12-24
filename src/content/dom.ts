@@ -22,6 +22,8 @@ export interface Control {
 const FILLABLE = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]),textarea,select,[contenteditable=""],[contenteditable=true],[contenteditable=plaintext-only],[role=combobox],[aria-haspopup=listbox],[role=radiogroup],[role=radio],[role=checkbox]'
 const SELECT_BOX = '.ant-select,.el-select,.ivu-select,.arco-select,.semi-select,.t-select,.n-select,.next-select,.rc-select,.v-select,.multiselect,.ud__select,[class*="select-wrapper"],[class*="Select-root"],[class*="select__control"]'
 export const DATE_BOX = '.ant-picker,.el-date-editor,.ivu-date-picker,.arco-picker,.semi-datepicker,.t-date-picker,.n-date-picker,.next-date-picker,.react-datepicker-wrapper,.ud__picker,[class*="date-picker"],[class*="datepicker"]'
+/** 正在填写：旁边的识别先停一停 */
+export const doing = { on: false }
 /** 永远不碰：密码、验证码、支付、搜索框 */
 const FORBIDDEN = /密码|口令|验证码|校验码|安全码|动态码|信用卡|银行卡号|搜索|优惠码|password|passcode|captcha|verification code|verify code|one.?time|\botp\b|\bcvv\b|\bcvc\b|credit card|card number|\bsearch\b|coupon/i
 const PLACEHOLDER = /^[-—\s]*(请|點|点击)?\s*(选择|輸入|输入|填写|选|please\s+select|select|choose|pick|enter)?[^a-z0-9\u4e00-\u9fff]*$|^(请选择|请输入|please select|select an? |choose |--)/i
@@ -32,11 +34,17 @@ const DATEISH = /日期|时间|年月|生日|\bdate\b|birth|\bdob\b|laydate|wdat
 const SEPARATOR = /^(至|到|-|~|–|—|\/|to|年|月|日|\*|:|：|\+)$/i
 const SKIP_TAG = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'svg', 'OPTION', 'SELECT', 'TEXTAREA', 'INPUT', 'BUTTON', 'IFRAME'])
 
-export function allRoots(root: Document | ShadowRoot = document): (Document | ShadowRoot)[] {
+let roots: { at: number; xs: (Document | ShadowRoot)[] } | undefined
+/** 页面和里面的 Shadow DOM。要把所有元素走一遍，同一次识别里不重复走 */
+export function allRoots(): (Document | ShadowRoot)[] {
+  if (!roots || performance.now() - roots.at > 400) { const xs = findRoots(document); roots = { at: performance.now(), xs } }
+  return roots.xs.filter((r) => r === document || (r as ShadowRoot).host.isConnected)
+}
+function findRoots(root: Document | ShadowRoot): (Document | ShadowRoot)[] {
   const out = [root]
   for (const el of root.querySelectorAll<HTMLElement>('*')) {
     const s = el.shadowRoot ?? (el.localName.includes('-') ? chrome.dom?.openOrClosedShadowRoot?.(el) : null)
-    if (s) out.push(...allRoots(s))
+    if (s) out.push(...findRoots(s))
   }
   return out
 }
@@ -251,7 +259,8 @@ export function unseen(c: Pick<Control, 'el' | 'box' | 'members'> & { skin?: HTM
   const face = skin && faceOf(skin)
   if (face === null) return false
   const own = squash(s.selectedOptions[0]?.text ?? '')
-  return !norm(face) || (PLACEHOLDER.test(face) && face !== own) || [...s.options].some((o) => squash(o.text) === face && face !== own)
+  if (face && face === own) return false
+  return !norm(face) || PLACEHOLDER.test(face) || [...s.options].some((o) => squash(o.text) === face && face !== own)
 }
 export function shownValue(c: Pick<Control, 'kind' | 'el' | 'box' | 'members'> & { skin?: HTMLElement }, options: string[]): string {
   const { el } = c
@@ -435,10 +444,19 @@ const UP_TEXT = /上传|(选择|添加|浏览)(本地)?(文件|附件)|拖(拽|�
 const NOT_UP = /上传(记录|历史|说明|须知|日志|列表|中|失败|成功|人|者|时间|日期|进度|视频|作品集锦)|已上传|批量|下载|预览|模板|uploaded|uploading|upload (history|date|time)|download/i
 const ABOUT_DOC = /简历|附件|证明|证书|证件|材料|成绩单|文件|照片|执照|作品|论文|获奖|resume|\bcv\b|document|transcript|attachment|certificate|cover letter|portfolio/i
 const words = (el: Element) => squash((el.textContent ?? '').replace(/[\ue000-\uf8ff]/g, ''))
+const UP_WORD = /上传|文件|附件|拖|upload|choose|select|browse|add|attach|drag|drop|file/i
+/** 文字里提到上传的地方，连同外面几层。整页的 div 一个个取文字太慢，先圈出来 */
+function aboutFiles(root: Document | ShadowRoot): Set<Element> {
+  const out = new Set<Element>()
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) if (UP_WORD.test(n.nodeValue ?? '')) for (let p = n.parentElement; p && !out.has(p); p = p.parentElement) out.add(p)
+  return out
+}
 function uploaders(out: Control[]): Control[] {
   const files = out.filter((c) => c.kind === 'file')
   const got: Control[] = []
-  for (const root of allRoots()) for (const el of root.querySelectorAll<HTMLElement>(UP_BOX)) {
+  for (const root of allRoots()) { const marked = aboutFiles(root); for (const el of root.querySelectorAll<HTMLElement>(UP_BOX)) {
+    if (!marked.has(el) && !(el.localName === 'input' || el.hasAttribute('aria-label'))) continue
     if (got.some((c) => c.box.contains(el)) || el.closest('nav,header,footer,[role=navigation],[role=menu],[data-zhitian]') || (el.localName === 'div' && el.childElementCount > 6) || el.querySelector(FILLABLE)) continue
     if (el instanceof HTMLAnchorElement && /^https?:/.test(el.href) && el.href.split('#')[0] !== location.href.split('#')[0]) continue
     const own = squash(words(el) || (el as HTMLInputElement).value || el.getAttribute('aria-label') || '')
@@ -462,7 +480,7 @@ function uploaders(out: Control[]): Control[] {
     c.field.id = c.id
     if (own !== label) c.field.hint = own
     got.push(c)
-  }
+  } }
   return got
 }
 
@@ -526,7 +544,15 @@ export function adders(): { el: HTMLElement; type: GroupType; section: string; t
 }
 
 /** 页面上专门说明用什么语言填写的句子 */
+let rules: { at: number; where: string; xs: string[] } | undefined
 export function langRules(): string[] {
+  // 要把整页文字看一遍，而说明不常变
+  if (rules && rules.where === location.href && Date.now() - rules.at < 15_000) return rules.xs
+  const xs = readRules()
+  rules = { at: Date.now(), where: location.href, xs }
+  return xs
+}
+function readRules(): string[] {
   const out = new Set<string>()
   const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
   for (let n = walk.nextNode(); n && out.size < 4; n = walk.nextNode()) {

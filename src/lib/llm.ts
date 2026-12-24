@@ -110,6 +110,7 @@ async function receive(r: Response, a: Ask, stop: AbortController): Promise<stri
   let raw = '', rest = '', text = ''
   let begun = false
   let checked = 0
+  let told = 0
   let why: Error | undefined
   for (;;) {
     const t = setTimeout(() => { why = new Garbled(begun ? '模型写到一半没有动静了' : '等了四分钟，模型还没有开始回答'); stop.abort() }, begun ? IDLE : FIRST)
@@ -130,7 +131,8 @@ async function receive(r: Response, a: Ask, stop: AbortController): Promise<stri
       if (x || d.choices?.[0]?.delta?.reasoning_content || d.choices?.[0]?.delta?.reasoning || d.delta?.thinking) begun = true
       if (typeof x === 'string') text += x
     } catch { /* [DONE] 等 */ }
-    if (begun) a.on?.(text)
+    // 进度一秒看几次就够了。每来一个字就把全文重新看一遍，写得越长越卡
+    if (begun && Date.now() - told > 200) { told = Date.now(); a.on?.(text) }
     if (text.length - checked > 400) { checked = text.length; if (looping(text)) { stop.abort(); throw new Garbled('模型一直在重复同一句话') } }
   }
 }

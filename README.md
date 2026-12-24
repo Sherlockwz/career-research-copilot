@@ -13,7 +13,7 @@ Chrome 扩展，做两件事：
 
 需要 Chrome 123 或更高版本（Edge 等同内核浏览器也可尝试）。
 
-1. 下载 **[shunshou-v1.9.0.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.9.0.zip)** 并解压。
+1. 下载 **[shunshou-v1.10.0.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.10.0.zip)** 并解压。
 2. 打开 `chrome://extensions`，开启右上角「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的那个文件夹。
 
@@ -62,6 +62,10 @@ Chrome 扩展，做两件事：
 | doc、HEIC 等其他格式 | 只保存原件 |
 
 单个文件上限 25 MB。同一份内容有中英文两个版本时，两种写法都会保存。每份文件会得到中英文两个名字，例如「张晓雨_简历.pdf」和「Zhang Xiaoyu_Resume.pdf」，整个名字都可以改。
+
+「文件」里可以建文件夹，把文件拖进去，也可以点「按类别归好」。点一份文件，右边能改名、换文件夹、写备注，或者让 AI 重新整理一遍。
+
+内容在上传过的文件里时，直接说一句就行，例如「身份证日期更新一下，pdf 里有」。AI 会去看对应的文件；看不出是哪份就先问你。文字文件里找不到原文的数字不会写进资料。
 
 ### 每一项都说清是哪一份、哪一段的
 

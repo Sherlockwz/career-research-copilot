@@ -2,10 +2,13 @@
 import type { Adder, ApplyItem, ApplyResult, Mark, PageField, PageInfo, Track } from '../lib/types.ts'
 import { sectionType } from '../lib/concepts.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
-import { adders, collect, DATE_BOX, openDialog, isPlaceholderOption, langRules, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, unseen, type Control } from './dom.ts'
+import { adders, collect, DATE_BOX, openDialog, doing, isPlaceholderOption, langRules, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, unseen, type Control } from './dom.ts'
 import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/** 让页面先画一帧、处理完用户的点击。看不见的标签页不画，直接接着做 */
+const breathe = () => (document.hidden ? sleep(0) : new Promise<void>((ok) => { const t = setTimeout(ok, 60); requestAnimationFrame(() => { clearTimeout(t); setTimeout(ok) }) }))
 
 function create() {
   let controls = new Map<string, Control>()
@@ -26,6 +29,7 @@ function create() {
   /** 上次看到的值，用来发现用户自己改了什么 */
   const last = new WeakMap<Element, string>()
   let busy = false
+  const work = (on: boolean) => { busy = doing.on = on }
 
   const valueOf = (c: Control) => shownValue(c, c.field.options)
   const isOurs = (c: Control) => { const m = mine.get(c.el); return !!m && m.shown === valueOf(c) && !!m.shown }
@@ -133,7 +137,10 @@ function create() {
   const visible = (el: Element) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
   const optionsNow = () => {
     const all = [...document.querySelectorAll(OPTION)].filter(visible)
-    return all.filter((o) => !all.some((p) => p !== o && o.contains(p)))
+    // 只留最里面那一层。选项多时不能两两比较
+    const outer = new Set<Element>()
+    for (const o of all) for (let p = o.parentElement; p && !outer.has(p); p = p.parentElement) outer.add(p)
+    return all.filter((o) => !outer.has(o))
   }
 
   /** 地区等多级选择写作「省/市/区」，逐级点下去 */
@@ -334,7 +341,7 @@ function create() {
     }
   }
   let later: ReturnType<typeof setTimeout> | undefined
-  new MutationObserver(() => { if (framed.size) later ??= setTimeout(() => { later = undefined; repaint() }, 120) }).observe(document, { childList: true, subtree: true })
+  new MutationObserver(() => { if (framed.size) later ??= setTimeout(() => { later = undefined; repaint() }, busy ? 500 : 120) }).observe(document, { childList: true, subtree: true })
 
   /** 用户点过或按过键的控件，记下它的变化之后就清掉。脚本自己填写时引发的 input、focusout 也带着可信标记，分不出来，所以只认这几种 */
   const hands = new Map<Element, number>()
@@ -368,8 +375,9 @@ function create() {
   async function apply(items: ApplyItem[], tracks: Track[], vaultId: string, host: string): Promise<ApplyResult[]> {
     // 用户刚改、还没来得及记下的，先记下，别被这次填写盖过去
     void compare(true)
-    busy = true
+    work(true)
     const out: ApplyResult[] = []
+    let rest = performance.now()
     try {
       const focused = document.activeElement as HTMLElement | null
       const done = (c: Control, review: boolean | undefined, before: string) => {
@@ -388,6 +396,8 @@ function create() {
       for (const it of items) {
         const c = find(it.fieldId, it.like)
         if (!c) { out.push({ fieldId: it.fieldId, ok: false, shown: '' }); continue }
+        // 填得多时隔一会儿让一让，页面照样能滚动、能点
+        if (performance.now() - rest > 40) { await breathe(); rest = performance.now() }
         const before = valueOf(c)
         if (before && before === it.value) already.add(c.el)
         else already.delete(c.el)
@@ -410,7 +420,7 @@ function create() {
         }
       }
       focused?.focus?.({ preventScroll: true })
-    } finally { busy = false; if (items.length) filledAt = Date.now() }
+    } finally { work(false); if (items.length) filledAt = Date.now() }
     if (!items.length) return out
     settle()
     // 有的页面稍后才带出下一级、或把内容改成自己的格式
@@ -420,7 +430,7 @@ function create() {
 
   /** 撤销本扩展填入、且用户没有再改过的内容 */
   async function undo(): Promise<number> {
-    busy = true
+    work(true)
     let n = 0
     try {
       for (const [el, m] of mine) {
@@ -439,7 +449,7 @@ function create() {
       given.clear()
       for (const c of controls.values()) last.set(c.el, valueOf(c))
       filledAt = 0
-    } finally { busy = false }
+    } finally { work(false) }
     return n
   }
 
@@ -475,8 +485,8 @@ function create() {
     const own = all.find((d) => d.getAttribute('lay-value') === s.value)
     // layui 点已经选中的那一项没有反应，换一项再换回来
     const other = own && all.find((d) => d !== own && d.getAttribute('lay-value') && !/disabled/.test(d.className))
-    busy = true
-    try { if (own && other) { other.click(); await sleep(30); own.click() } else fire(s, 'input', 'change') } finally { busy = false }
+    work(true)
+    try { if (own && other) { other.click(); await sleep(30); own.click() } else fire(s, 'input', 'change') } finally { work(false) }
   }
 
   /** edit：直接开始改，文字全选中，画出来的下拉框点开 */
@@ -497,13 +507,17 @@ function create() {
     let n = 0
     let full = 0
     let options = 0
+    let sum = 0
     for (const el of document.querySelectorAll<HTMLInputElement>('input:not([type=hidden]),textarea,select')) {
       if (el.offsetParent) n++
       if (el instanceof HTMLSelectElement) options += el.options.length
-      if (/radio|checkbox/.test(el.type) ? el.checked : el.value) full++
+      const v = /radio|checkbox/.test(el.type) ? (el.checked ? '1' : '') : el.value
+      if (v) full++
+      // 值换了也算变化。只取长度和头尾，不必整段算
+      sum = (sum * 31 + v.length * 7 + (v.charCodeAt(0) || 0) + (v.charCodeAt(v.length - 1) || 0)) | 0
     }
     settle()
-    return `${location.href}|${n}|${full}|${options}|${[...given.values()].join()}`
+    return `${location.href}|${n}|${full}|${options}|${sum}|${[...given.values()].join()}`
   }
 
   // 自绘的下拉框和日历不会发出可信的 change 事件，所以在用户点过、改过之后统一比对一遍

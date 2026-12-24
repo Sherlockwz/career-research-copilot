@@ -8,6 +8,8 @@ export const canAccess = (url?: string) => !!url && /^https?:/.test(url) && !/^h
 type Got<T> = { frameId: number; result?: T }
 /** 上次见过表单的框架。网页里嵌着一直加载不完的广告、地图时，只问这几个 */
 const useful = new Map<number, number[]>()
+/** 放不进脚本的框架，不必每次都试 */
+const bare = new Map<number, Set<string>>()
 const SLOW = '网页没有响应，刷新页面后再试'
 /** 在所有框架里执行。有的框架永远不回应：等一会儿就单独去问主页面和有表单的那几个 */
 async function everywhere<T>(tabId: number, func: () => T, ms = 3000): Promise<Got<Awaited<T>>[]> {
@@ -30,15 +32,19 @@ export async function ready(tabId: number): Promise<void> {
 }
 
 export async function scan(tabId: number): Promise<{ info: PageInfo; fields: PageField[]; adders: Adder[] }> {
-  await ready(tabId)
-  const rs = await everywhere(tabId, () => globalThis.__zhitian?.scan())
+  // 已经有脚本的框架直接用，只有出现了新的框架才再放一次
+  const known = bare.get(tabId) ?? new Set<string>()
+  const read = () => everywhere(tabId, () => (globalThis.__zhitian ? globalThis.__zhitian.scan() : `${performance.timeOrigin}`))
+  let rs = await read()
+  const lone = () => rs.filter((r) => typeof r.result !== 'object' || !r.result).map((r) => `${r.frameId}|${r.result}`)
+  if (!rs.length || lone().some((k) => !known.has(k))) { await ready(tabId); rs = await read(); bare.set(tabId, new Set(lone())) }
   const fields: PageField[] = []
   let info: PageInfo = { load: 0, host: '', path: '', title: '', heading: '' }
   const rules: string[] = []
   const adders: Adder[] = []
   for (const r of rs.sort((a, b) => a.frameId - b.frameId)) {
     const got = r.result
-    if (!got) continue
+    if (!got || typeof got === 'string') continue
     if (r.frameId === 0) info = got.info
     if (got.fields.length) rules.push(...(got.info.rules ?? []))
     fields.push(...got.fields.map((f) => ({ ...f, id: `${r.frameId}:${f.id}` })))
@@ -97,9 +103,17 @@ export async function locate(tabId: number, id: string, edit = false): Promise<v
   const [frame, own] = split(id)
   await chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own, edit] as [string, boolean], func: (x, e) => globalThis.__zhitian?.locate(x, e) })
 }
-export async function fingerprint(tabId: number): Promise<string> {
-  const rs = await everywhere(tabId, () => globalThis.__zhitian?.fingerprint() ?? location.href)
-  return rs.map((r) => r.result).join('\n')
+/** 平时只问有表单的几个框架，隔几次才全部问一遍：广告、统计之类的框架不用一直打扰 */
+let turn = 0
+const prints = new Map<number, Map<number, string>>()
+export async function fingerprint(tabId: number, all = true): Promise<string> {
+  const func = () => globalThis.__zhitian?.fingerprint() ?? location.href
+  const whole = all || turn++ % 5 === 0 || !prints.has(tabId)
+  const rs = whole ? await everywhere(tabId, func) : await within(chrome.scripting.executeScript({ target: { tabId, frameIds: useful.get(tabId) ?? [0] }, func, injectImmediately: true }), 3000, SLOW)
+  const had = whole ? new Map<number, string>() : prints.get(tabId)!
+  for (const r of rs) had.set(r.frameId, String(r.result))
+  prints.set(tabId, had)
+  return [...had].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('\n')
 }
 export async function pageMarkdown(tabId: number, limit: number, pics: string[] = []): Promise<string> {
   await ready(tabId)

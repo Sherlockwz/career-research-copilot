@@ -76,9 +76,18 @@ export function Src({ list, children }: { list: Origin[]; children: ReactNode })
 export function useLive<T>(load: () => Promise<T>, deps: unknown[]): T | undefined {
   const [v, set] = useState<T>()
   const seq = useRef(0)
+  const on = useRef(-1)
+  const more = useRef(false)
   const run = useCallback(() => {
-    const n = ++seq.current
-    void load().then((x) => { if (n === seq.current) set(x) })
+    // 正在读的时候又有变化：读完再读一次就够，不一次次叠起来
+    if (on.current === seq.current) { more.current = true; return }
+    const n = seq.current
+    on.current = n
+    void load().then((x) => { if (n === seq.current) set(x) }).finally(() => {
+      if (n !== seq.current) return
+      on.current = -1
+      if (more.current) { more.current = false; run() }
+    })
   }, deps)
   useEffect(() => {
     run()

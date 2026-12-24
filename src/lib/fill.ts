@@ -427,9 +427,14 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     // 逐级选的下拉框，下一级常要等网页去取，多等一会儿
     const slow = levels(pre.fields).size > 0 || pre.open.some((f) => f.kind === 'select' && !f.options.length)
     let hold = false
+    let seen = ''
     for (let i = 0; i < (hold ? 32 : slow ? 9 : 5) && !next; i++) {
       await new Promise((ok) => setTimeout(ok, 260))
       signal.throwIfAborted()
+      // 页面没有动静就不重新识别；最后一次和该提醒页面的那次总要看
+      const print = await page.fingerprint(tabId, false).catch(() => '')
+      if (i && print && print === seen && i !== 8 && i !== (hold ? 31 : slow ? 8 : 4)) continue
+      seen = print
       const p = await preview(tabId, vault, chosen)
       if (p.info.load !== info.load) break
       for (const f of p.fields) {
