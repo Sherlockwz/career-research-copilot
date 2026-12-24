@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Protocol, Provider, TaskKind, UsageEntry, Vault } from '../lib/types.ts'
 import { clashes, exportAll, exportUser, importBackup, listVaults, readBackup, type Incoming } from '../lib/db.ts'
 import { endpointUrl, hostOf, listModels, refreshModels, reloadModels } from '../lib/llm.ts'
-import { changeModels, clearUsage, getFillStats, getModels, getUsage, modelsOf, setActiveVault, useModel } from '../lib/store.ts'
+import { changeModels, clearUsage, getFillStats, getModels, getUsage, modelsOf, setActiveVault } from '../lib/store.ts'
 import { uid } from '../lib/vault.ts'
 import { Avatar, dayStart, fmt, Icon, Modal, msg, sure, toast, useLive } from '../ui/kit.tsx'
 
@@ -18,14 +18,14 @@ export function Models() {
   return (
     <>
       <header className="head"><h1>模型</h1></header>
-      {m.providers.map((p) => form === p.id ? <ProviderForm key={p.id} from={p} close={() => setEditing(undefined)} /> : <Provided key={p.id} p={p} active={m.active} edit={() => setEditing(p.id)} />)}
+      {m.providers.map((p) => form === p.id ? <ProviderForm key={p.id} from={p} close={() => setEditing(undefined)} /> : <Provided key={p.id} p={p} edit={() => setEditing(p.id)} />)}
       {form === 'new' ? <ProviderForm close={m.providers.length ? () => setEditing(undefined) : undefined} /> : <p className="after"><button className="btn" onClick={() => setEditing('new')}><Icon n="plus" />添加另一个接口</button></p>}
     </>
   )
 }
 
-/** 一个接口和它的模型列表，点一个就用它 */
-function Provided({ p, active, edit }: { p: Provider; active: string; edit: () => void }) {
+/** 一个接口和它有哪些模型。用哪个在用的时候选 */
+function Provided({ p, edit }: { p: Provider; edit: () => void }) {
   const [q, setQ] = useState('')
   const [busy, setBusy] = useState(false)
   const host = hostOf(p.baseUrl)
@@ -36,18 +36,17 @@ function Provided({ p, active, edit }: { p: Provider; active: string; edit: () =
     setBusy(true)
     try { const n = await reloadModels(p.id); toast(n ? `${host} 有 ${n} 个模型` : `${host} 没有给出模型列表，可以直接输入模型名`) } catch (e) { toast({ bad: true, text: `没有刷新成功：${msg(e)}` }) } finally { setBusy(false) }
   }
-  const use = (x: string) => { setQ(''); void useModel(`${p.id}|${x}`) }
   return (
     <section className="sec prov"><h2><b>{host}</b><small>{PROTOCOL[p.protocol]}</small></h2><div>
       <div className="row prov-top">
-        <input className="input" aria-label={`在 ${host} 里找模型`} value={q} onChange={(e) => setQ(e.target.value)} placeholder={all.length ? `搜索 ${all.length} 个模型` : '输入模型名后回车'} onKeyDown={(e) => { if (e.key === 'Enter' && typed && !e.nativeEvent.isComposing) use(all.find((x) => x === typed) ?? (shown.length === 1 ? shown[0] : typed)) }} />
+        <input className="input" aria-label={`在 ${host} 里找模型`} value={q} onChange={(e) => setQ(e.target.value)} placeholder={all.length ? `搜索 ${all.length} 个模型` : '没有模型列表'} disabled={!all.length} />
         <button className="icon" title="刷新模型列表" aria-label={`刷新 ${host} 的模型列表`} disabled={busy} onClick={() => void reload()}>{busy ? <span className="spin" /> : <Icon n="again" />}</button>
         <button className="link" onClick={edit}>修改</button>
         <button className="link danger" aria-label={`删除 ${host}`} onClick={async () => { if (await sure({ title: `删除「${host}」？`, body: '保存的 API Key 会一起删掉。', action: '删除' })) await changeModels((y) => { y.providers = y.providers.filter((z) => z.id !== p.id) }) }}>删除</button>
       </div>
-      <div className="models" style={{ height: Math.min(254, Math.max(1, all.length) * 35 + 8) }} role="radiogroup" aria-label={`${host} 的模型`}>
-        {shown.map((x) => { const k = `${p.id}|${x}`; return <label key={k} className="opt"><input type="radio" name="model" checked={active === k} onChange={() => void useModel(k)} /><span className="grow clip" title={x}>{x}</span></label> })}
-        {!shown.length && <p className="dim small">{typed ? `按回车使用「${typed}」` : '没有模型列表'}</p>}
+      <div className="models" style={{ height: Math.min(254, Math.max(1, all.length) * 35 + 8) }} role="list" aria-label={`${host} 的模型`}>
+        {shown.map((x) => <p key={x} role="listitem" className="clip" title={x}>{x}</p>)}
+        {!shown.length && typed && <p className="dim">没有找到</p>}
       </div>
     </div></section>
   )

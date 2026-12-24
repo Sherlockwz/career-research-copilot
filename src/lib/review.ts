@@ -104,7 +104,7 @@ function clash(v: Vault, c: Conflict, from: From): Ask {
   const where = g && type !== 'basic' ? `「${groupTitle(g)}」的` : ''
   const long = LONG.test(c.key)
   return {
-    id: uid(), from, at: Date.now(), q: `${where}${fieldName({ type }, c.key, c.incoming, v.kind) || TYPE_LABEL[type]}，「${from.name}」里写的和现有资料不一样，用哪个？`,
+    id: uid(), from, at: Date.now(), q: `${where}${fieldName(g ?? { type }, c.key, c.incoming, v.kind) || TYPE_LABEL[type]}，${from.kind === 'say' ? '你说的' : `「${from.name}」里写的`}和现有资料不一样，用哪个？`,
     options: [`保留现在的：${c.current}`, `换成新的：${c.incoming}`, ...(long ? ['两段都留'] : [])], fix: { group: c.group, key: c.key, current: c.current, incoming: c.incoming },
   }
 }

@@ -3,6 +3,7 @@ import type { Edit, PageField, WidgetRequest } from './lib/types.ts'
 import { listVaults, migrateLegacy } from './lib/db.ts'
 import { refreshDue } from './lib/refresh.ts'
 import { changeEdits, getActiveVault, getMuted, migrateSettings, setActiveVault, setMuted } from './lib/store.ts'
+import { chooseFile } from './content/choose.ts'
 
 // API Key 存在 storage.local，禁止页面脚本读取
 void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
@@ -46,11 +47,13 @@ async function fromToolbar(tab: chrome.tabs.Tab | undefined, go: boolean) {
 chrome.action.onClicked.addListener((tab) => void fromToolbar(tab, false))
 chrome.commands.onCommand.addListener((c, tab) => { if (c === 'fill-page') void fromToolbar(tab, true) })
 
+
 type Msg =
   | { type: 'edit'; edit: Edit }
   | { type: 'open'; field?: PageField; near?: unknown }
   | { type: 'count'; count: unknown }
   | { type: 'boot' }
+  | { type: 'choose'; key: string; file: { name: string; mime: string; data: string } }
   | { type: 'mute' }
   | { type: 'hello' }
   | { type: 'size'; w: number; h: number; x?: number; y?: number }
@@ -72,6 +75,11 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
         return open(tabId, m.field ? { mode: 'pick', field: { ...m.field, id: `${sender.frameId}:${m.field.id}` }, at: Date.now() } : { mode: 'fill', at: Date.now() }, sender.frameId === 0 ? m.near : undefined)
       case 'count':
         return chrome.tabs.sendMessage(tabId, { type: 'count', frameId: sender.frameId, count: m.count }, { frameId: 0 })
+      // 网页自己的脚本才能接到的上传框，要在网页那一侧接
+      case 'choose': {
+        const [r] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [sender.frameId ?? 0] }, world: 'MAIN', func: chooseFile, args: [m.key, m.file] })
+        return r?.result
+      }
       case 'boot':
         return { muted: (await getMuted()).includes(host), size: (await chrome.storage.local.get('size')).size }
       case 'size':
@@ -86,7 +94,7 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       }
     }
   }
-  if (!['edit', 'open', 'count', 'boot', 'mute', 'hello', 'size'].includes(m.type)) return
+  if (!['edit', 'open', 'count', 'boot', 'choose', 'mute', 'hello', 'size'].includes(m.type)) return
   run().then((x) => reply(x ?? null), () => reply(null))
   return true
 })

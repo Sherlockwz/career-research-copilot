@@ -1,7 +1,8 @@
 // 页面脚本：挂在隔离环境的全局对象上，由填写窗口通过 scripting.executeScript 调用。从不提交表单。
-import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from '../lib/types.ts'
+import type { Adder, ApplyItem, ApplyResult, Mark, PageField, PageInfo, Track } from '../lib/types.ts'
+import { sectionType } from '../lib/concepts.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
-import { collect, DATE_BOX, isPlaceholderOption, langRules, mainText, onScreen, pageMarkdown, shownValue, skinOf, type Control } from './dom.ts'
+import { adders, collect, DATE_BOX, openDialog, isPlaceholderOption, langRules, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, type Control } from './dom.ts'
 import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -16,6 +17,8 @@ function create() {
   /** 用户亲手改过或核对过的，不再当成网页的默认值 */
   const trusted = new WeakSet<Element>()
   const tracked = new WeakMap<Element, Track & { vaultId: string; host: string }>()
+  /** 填的时候本来就是这个值：组件多半没有通知页面 */
+  const already = new WeakSet<Element>()
   /** 上传组件收下文件后常会清空输入框，自己记住附过什么，避免重复上传 */
   const attached = new WeakMap<Element, string>()
   /** 点开过的自定义下拉框有哪些选项 */
@@ -33,17 +36,47 @@ function create() {
     const s = c.el as HTMLSelectElement
     return s.options.length > 1 && s.selectedIndex === 0 && !isPlaceholderOption(s.options[0]) && ![...s.options].some((o) => o.defaultSelected)
   }
-  function scan(): { info: PageInfo; fields: PageField[] } {
+  /** 点「添加」之后多出来的控件，自己没有标题时算在那个按钮的区块里 */
+  const homes = new WeakMap<Element, string>()
+  let plus = new Map<string, HTMLElement>()
+  /** 点一下「添加」，等新的输入框出来。只拦住顺带的表单提交 */
+  async function add(id: string): Promise<{ added: number; dialog: boolean }> {
+    const el = plus.get(id)
+    if (!el?.isConnected) return { added: 0, dialog: false }
+    const section = adders().find((x) => x.el === el)?.section ?? ''
+    const had = new Set(collect().map((c) => c.el))
+    const stop = (e: Event) => { e.preventDefault(); e.stopImmediatePropagation() }
+    addEventListener('submit', stop, true)
+    let fresh: Control[] = []
+    try {
+      el.scrollIntoView({ block: 'nearest' })
+      press(el)
+      for (let t = 0; t < 2400 && !fresh.length; t += 120) { await sleep(120); fresh = collect().filter((c) => !had.has(c.el)) }
+      // 一段里的框可能分几批出来
+      if (fresh.length) { await sleep(160); fresh = collect().filter((c) => !had.has(c.el)) }
+    } finally { removeEventListener('submit', stop, true) }
+    for (const c of fresh) homes.set(c.el, section)
+    const box = openDialog()
+    return { added: fresh.length, dialog: !!box && fresh.some((c) => box.contains(c.el)) }
+  }
+  function scan(): { info: PageInfo; fields: PageField[]; adders: Adder[] } {
     settle()
     controls = new Map(collect().map((c) => {
       if (c.kind === 'combo' && seen.has(c.el)) c.field.options = seen.get(c.el)!
+      const home = homes.get(c.el)
+      if (home && !sectionType(c.field.section)) c.field.section = home
       return [c.id, c]
     }))
+    const more = adders()
+    plus = new Map(more.map((x, i) => [`+${i}`, x.el]))
     byEl.clear()
+    const nth = new Map<string, number>()
+    for (const c of controls.values()) if (c.kind === 'file') { const n = nth.get(c.field.label) ?? 0; nth.set(c.field.label, n + 1); if (!spots.has(c.id)) spots.set(c.id, [c.field.label, n]) }
     for (const c of controls.values()) { byEl.set(c.el, c); if (!last.has(c.el)) last.set(c.el, valueOf(c)) }
     for (const m of [mine, given, framed]) for (const el of m.keys()) if (!el.isConnected) m.delete(el)
     repaint()
     return {
+      adders: more.map((x, i) => ({ id: `+${i}`, type: x.type, text: x.text, ...(x.off ? { off: true } : {}) })),
       info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100), rules: langRules() },
       fields: [...controls.values()].map((c) => {
         const auto = given.has(c.el) ? 'linked' as const : untouched(c) ? 'first' as const : undefined
@@ -53,6 +86,8 @@ function create() {
   }
 
   /** 找到要填的控件。填写窗口可能在扫描之前就来要，页面也可能把控件整个换掉过 */
+  /** 上传框是同名的第几个。选好文件后页面常把整块换掉，编号就对不上了 */
+  const spots = new Map<string, [string, number]>()
   function find(id: string, like?: string): Control | undefined {
     const c = controls.get(id)
     if (c?.el.isConnected) return c
@@ -61,7 +96,7 @@ function create() {
     if (again || like === undefined) return again
     const files = [...controls.values()].filter((x) => x.kind === 'file')
     const same = files.filter((x) => x.field.label === like)
-    return same.length === 1 ? same[0] : files.length === 1 ? files[0] : undefined
+    return same.length === 1 ? same[0] : same[spots.get(id)?.[1] ?? -1] ?? (files.length === 1 ? files[0] : undefined)
   }
 
   const fire = (el: Element, ...types: string[]) => types.forEach((t) => el.dispatchEvent(new Event(t, { bubbles: true, composed: true })))
@@ -220,8 +255,34 @@ function create() {
     return norm(shownValue(a, [])) === norm(va) && norm(shownValue(b, [])) === norm(vb)
   }
 
-  function attach(c: Control, f: { name: string; mime: string; data: string } | null): boolean {
-    const input = c.el as HTMLInputElement
+  const TOAST = '[role=alert],[role=status],[class*="message" i],[class*="toast" i],[class*="notif" i],[class*="alert" i],[class*="error" i],[class*="layer" i]'
+  const SAID = /失败|不支持|不符|不正确|超过|超出|过大|太大|只能|仅支持|仅限|错误|exceed|too (large|big)|invalid|fail|not (allowed|supported|accepted)|only .{0,20}(allowed|supported|accepted)/i
+  type Upload = { name: string; mime: string; data: string }
+  /** 放进上传框。页面当场说不行的，把它说的话带回来 */
+  async function upload(c: Control, f: Upload): Promise<true | string> {
+    let said = ''
+    const hear = new MutationObserver((ms) => {
+      for (const m of ms) for (const n of m.type === 'characterData' ? [m.target] : m.addedNodes) {
+        const box = n instanceof HTMLElement ? n : n.parentElement
+        const t = squash(box?.innerText ?? '')
+        if (!box || !t || t.length > 90 || !SAID.test(t)) continue
+        if (box.matches(TOAST) || box.closest(TOAST) || box.querySelector(TOAST)) said ||= t
+      }
+    })
+    hear.observe(document.documentElement, { childList: true, subtree: true, characterData: true })
+    try {
+      if (c.el instanceof HTMLInputElement && c.el.type === 'file') { if (!attach(c, f)) return '' } else {
+        const key = Math.random().toString(36).slice(2)
+        c.el.setAttribute('data-zhitian-up', key)
+        try { if (!(await chrome.runtime.sendMessage({ type: 'choose', key, file: f }))) return said } finally { c.el.removeAttribute('data-zhitian-up') }
+      }
+      for (let i = 0; i < 12 && !said; i++) await sleep(80)
+      return said || true
+    } finally { hear.disconnect() }
+  }
+  function attach(c: Control, f: Upload | null): boolean {
+    if (!(c.el instanceof HTMLInputElement) || c.el.type !== 'file') return false
+    const input = c.el
     const dt = new DataTransfer()
     if (f) dt.items.add(new File([Uint8Array.from(atob(f.data), (x) => x.charCodeAt(0))], f.name, { type: f.mime }))
     input.files = dt.files
@@ -230,30 +291,31 @@ function create() {
     return true
   }
 
-  // ---- 颜色框：绿色实线是填好的，橙色虚线是要看一眼的 ----
+  // ---- 颜色框：绿色实线是填好的，橙色虚线是要看一眼的，红色实线是没填上的 ----
   /** 画框的位置。layui 这类组件每次联动都会把画出来的下拉框整个换掉，所以每次现找 */
   function target(c: Control): HTMLElement {
     if (c.kind === 'file' && !visible(c.el)) return c.el.parentElement ?? c.el
     if (c.kind === 'select' && (c.skin ? !c.skin.isConnected : !onScreen(c.el))) { const s = skinOf(c.el as HTMLSelectElement); if (s) c.skin = c.box = s }
     return c.box
   }
-  const framed = new Map<Element, { node: HTMLElement; was: [string, string]; review: boolean }>()
+  const framed = new Map<Element, { node: HTMLElement; was: [string, string]; mark: Mark }>()
   function unframe(el: Element) {
     const f = framed.get(el)
     if (f) [f.node.style.outline, f.node.style.outlineOffset] = f.was
     framed.delete(el)
   }
-  function paint(c: Control, review: boolean) {
+  const LINE: Record<Mark, string> = { ok: '2px solid #14805e', ask: '2px dashed #c77700', none: '2px solid #d23b2f' }
+  function paint(c: Control, mark: Mark) {
     const node = target(c)
-    if (framed.get(c.el)?.node !== node) { unframe(c.el); framed.set(c.el, { node, was: [node.style.outline, node.style.outlineOffset], review }) }
-    framed.get(c.el)!.review = review
-    node.style.outline = `2px ${review ? 'dashed #c77700' : 'solid #14805e'}`
+    if (framed.get(c.el)?.node !== node) { unframe(c.el); framed.set(c.el, { node, was: [node.style.outline, node.style.outlineOffset], mark }) }
+    framed.get(c.el)!.mark = mark
+    node.style.outline = LINE[mark]
     node.style.outlineOffset = '1px'
   }
   function repaint() {
     for (const [el, f] of framed) {
       const c = byEl.get(el)
-      if (c && el.isConnected && (target(c) !== f.node || !f.node.style.outline)) paint(c, f.review)
+      if (c && el.isConnected && (target(c) !== f.node || !f.node.style.outline)) paint(c, f.mark)
     }
   }
   let later: ReturnType<typeof setTimeout> | undefined
@@ -267,7 +329,7 @@ function create() {
     const label = path.find((n): n is HTMLLabelElement => n instanceof HTMLLabelElement)?.control
     for (const c of controls.values()) if (path.includes(c.el) || path.includes(target(c)) || (label && (label === c.el || c.members.includes(label))) || c.members.some((m) => path.includes(m))) hands.set(c.el, performance.now())
   }
-  for (const type of ['keydown', 'pointerdown', 'paste']) document.addEventListener(type, hand, true)
+  for (const type of ['keydown', 'pointerdown', 'paste', 'compositionstart', 'drop']) document.addEventListener(type, hand, true)
 
   /** 上一次填写的时间：之后几秒内网页自己的变化，是被这次填写带出来的 */
   let filledAt = 0
@@ -277,7 +339,7 @@ function create() {
     const m = mine.get(c.el)
     if (m && now && norm(m.shown) === norm(now)) { m.shown = now; return }
     const picks = c.kind === 'select' || c.kind === 'combo' || c.kind === 'radio'
-    if (now && (picks ? filledAt > 0 : Date.now() - filledAt < 5000)) { given.set(c.el, now); paint(c, true) } else { given.delete(c.el); unframe(c.el) }
+    if (now && (picks ? filledAt > 0 : Date.now() - filledAt < 5000)) { given.set(c.el, now); paint(c, 'ask') } else { given.delete(c.el); unframe(c.el) }
   }
   function settle() {
     if (busy) return
@@ -295,12 +357,12 @@ function create() {
     const out: ApplyResult[] = []
     try {
       const focused = document.activeElement as HTMLElement | null
-      const done = (c: Control, review: boolean, before: string) => {
+      const done = (c: Control, review: boolean | undefined, before: string) => {
         const now = valueOf(c)
         mine.set(c.el, { shown: now, before: mine.get(c.el)?.before ?? before })
         given.delete(c.el)
         if (!hands.has(c.el)) last.set(c.el, now)
-        paint(c, review)
+        paint(c, review ? 'ask' : 'ok')
       }
       for (const t of tracks) {
         const c = find(t.fieldId)
@@ -312,12 +374,15 @@ function create() {
         const c = find(it.fieldId, it.like)
         if (!c) { out.push({ fieldId: it.fieldId, ok: false, shown: '' }); continue }
         const before = valueOf(c)
+        if (before && before === it.value) already.add(c.el)
+        else already.delete(c.el)
         let ok = false
-        try { ok = it.file ? attach(c, it.file) : await set(c, it.value ?? '') } catch { ok = false }
+        let why = ''
+        try { if (it.file) { const r = await upload(c, it.file); ok = r === true; if (r !== true) why = r } else ok = await set(c, it.value ?? '') } catch { ok = false }
         const shown = it.file ? it.file.name : valueOf(c)
         if (ok) done(c, it.review, before)
         if (ok && it.file) attached.set(c.el, it.file.name)
-        out.push({ fieldId: it.fieldId, ok, shown, ...(ok || !seen.has(c.el) ? {} : { options: seen.get(c.el) }) })
+        out.push({ fieldId: it.fieldId, ok, shown, ...(why ? { why } : {}), ...(ok || !seen.has(c.el) ? {} : { options: seen.get(c.el) }) })
       }
       for (let i = 0; i + 1 < items.length; i++) {
         const [a, b] = [controls.get(items[i].fieldId), controls.get(items[i + 1].fieldId)]
@@ -330,7 +395,8 @@ function create() {
         }
       }
       focused?.focus?.({ preventScroll: true })
-    } finally { busy = false; filledAt = Date.now() }
+    } finally { busy = false; if (items.length) filledAt = Date.now() }
+    if (!items.length) return out
     settle()
     // 有的页面稍后才带出下一级、或把内容改成自己的格式
     for (const ms of [400, 1200, 3000]) setTimeout(settle, ms)
@@ -371,8 +437,30 @@ function create() {
       if (!mine.has(c.el)) mine.set(c.el, { shown: now, before: now })
       given.delete(c.el)
       trusted.add(c.el)
-      paint(c, false)
+      paint(c, 'ok')
     }
+  }
+  /** 按结果画框。没提到的去掉框，正在输入的不动 */
+  function marks(all: Record<string, Mark>) {
+    if (busy) return
+    for (const [id, c] of controls) {
+      if (!c.el.isConnected) continue
+      const m = all[id]
+      if (!m) unframe(c.el)
+      else if (framed.get(c.el)?.mark !== m || framed.get(c.el)?.node !== target(c)) paint(c, m)
+    }
+  }
+
+  async function nudge(id: string) {
+    const c = controls.get(id)
+    if (c?.kind !== 'select' || !c.el.isConnected) return
+    const s = c.el as HTMLSelectElement
+    const all = already.has(c.el) ? [...(c.skin?.querySelectorAll<HTMLElement>('[lay-value]') ?? [])] : []
+    const own = all.find((d) => d.getAttribute('lay-value') === s.value)
+    // layui 点已经选中的那一项没有反应，换一项再换回来
+    const other = own && all.find((d) => d !== own && d.getAttribute('lay-value') && !/disabled/.test(d.className))
+    busy = true
+    try { if (own && other) { other.click(); await sleep(30); own.click() } else fire(s, 'input', 'change') } finally { busy = false }
   }
 
   function locate(id: string) {
@@ -435,11 +523,19 @@ function create() {
   // 停下来不打字了就算一次，不必等焦点离开；否则直接去点「存进资料」会没有反应
   document.addEventListener('input', (e) => {
     if (!e.isTrusted) return
+    // 开始补填了，红框就先撤掉
+    for (const [el, f] of framed) if (f.mark === 'none' && (el === e.target || f.node.contains(e.target as Node))) unframe(el)
     clearTimeout(timer)
     timer = setTimeout(() => void compare(true), 700)
   }, true)
 
-  return { scan, apply, flush: () => compare(true, 5), undo, confirm, locate, fingerprint, text: mainText, markdown: pageMarkdown }
+  /** 图片只有网页自己取得到时（要登录、防盗链），由网页来读 */
+  async function bytes(src: string): Promise<string> {
+    const b = await fetch(src).then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+    return new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(String(f.result)); f.onerror = no; f.readAsDataURL(b) })
+  }
+
+  return { scan, apply, flush: () => compare(true, 5), undo, confirm, locate, nudge, add, marks, fingerprint, text: mainText, markdown: pageMarkdown, images: pageImages, bytes }
 }
 
 declare global { var __zhitian: ReturnType<typeof create> | undefined }

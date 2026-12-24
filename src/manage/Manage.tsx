@@ -1,6 +1,7 @@
 // 资料页：左边选用户，右边是这个用户的一整页档案；模型、用量、导入导出收在左下角
 import { useEffect, useRef, useState } from 'react'
 import { createVault, deleteVault, isBlank, listVaults } from '../lib/db.ts'
+import { jobs } from '../lib/jobs.ts'
 import { getActiveVault, setActiveVault } from '../lib/store.ts'
 import { Avatar, Icon, SureHost, ToastHost, useLive } from '../ui/kit.tsx'
 import { Dossier } from './Dossier.tsx'
@@ -33,7 +34,7 @@ export function Manage() {
     location.hash = ''
     // 新建后什么都没放、一个字都没写的用户，离开时直接丢掉。等输入框把草稿存好再看
     await new Promise((ok) => setTimeout(ok, 150))
-    for (const v of vaults) if (v.id !== id && (await isBlank(v))) await deleteVault(v.id)
+    for (const v of vaults) if (v.id !== id && !jobs().some((j) => j.vaultId === v.id) && (await isBlank(v))) await deleteVault(v.id)
   }
   const create = async () => { if (!page && (await isBlank(vault))) return; await pick((await createVault()).id) }
   const Body = page ? PAGES[page][2] : null

@@ -36,6 +36,8 @@ function ground(f: PageField, a: Answered, { vault, known, note, lang }: Ground)
   const value = text && adapt(f, text)
   if (!value || vague(f, value)) return null
   if (!f.options.length && lang === 'en' && hasCjk(value)) return null
+  // 要求中文的框，不收没翻译的外文
+  if (!f.options.length && lang === 'zh' && ref && needsZh(ref, value)) return null
   const said = norm(text).length >= 2 && norm(note).includes(norm(text))
   // 电话、证件号、金额这类数字必须在资料或备注里出现过
   if (!f.options.length && f.kind !== 'long' && f.kind !== 'date') for (const n of value.match(/\d{4,}/g) ?? []) if (!`${known}${norm(note)}`.includes(n)) return null

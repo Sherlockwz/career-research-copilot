@@ -197,15 +197,27 @@ export function canonicalKey(type: GroupType, label: string, kind: Kind = 'perso
     return ORG_CONCEPTS.find((k) => k.key === raw || norm(k.zh) === norm(raw))?.key ?? (raw.length > 8 ? raw : ORG_CONCEPTS.find((k) => k.re.test(raw.toLowerCase()))?.key ?? raw)
   }
   if (/^(question|answer)$/.test(raw)) return raw
+  // 「籍贯（省）」只是其中一级，不能当成整个籍贯
+  if (/（(国家|省|市|区县|街道|年|月|日|第 \d+ 个)）$/.test(raw)) return raw
   const t = type === 'internship' ? 'work' : type
   const known = (k: Concept) => k.type === t || (k.type === 'other' && type !== 'basic')
   const direct = CONCEPTS.find((k) => known(k) && (k.key === raw || norm(k.zh) === norm(raw)))
   if (direct) return direct.key
   if (TEMPLATE[type].includes(raw)) return raw
   // 带限定词的（紧急联系人电话）不能并进本人字段
-  if (QUALIFIED.test(raw) || raw.length > 8) return raw
+  if (QUALIFIED.test(raw)) return raw
+  if (raw.length > 8) {
+    // 「Ethnic Group」「Mobile Phone Number」这样长一点但说的就是标准项的，也要认得
+    const s = raw.toLowerCase().replace(/[(（【[].*?([)）】\]]|$)/g, ' ').replace(/\b(your|the|of|please|enter|input|select|applicant'?s?|personal|number|no|group|status|full)\b|请(输入|填写|选择)|您的?|你的?/g, ' ').trim()
+    const size = s.replace(/[^a-z\u4e00-\u9fff]/g, '').length
+    if (!size || /[?？]|是否|吗/.test(raw)) return raw
+    return CONCEPTS.find((k) => k.type === t && (s.match(k.re)?.[0].replace(/[^a-z\u4e00-\u9fff]/g, '').length ?? 0) / size >= 0.6)?.key ?? raw
+  }
   return CONCEPTS.find((k) => k.type === t && k.re.test(raw.toLowerCase()))?.key ?? raw
 }
+
+/** 是不是标准项 */
+export const isKnown = (type: GroupType, key: string, kind: Kind = 'person') => keyLabel(type, key, kind) !== key
 
 /** 说的是别人，不是本人 */
 export const QUALIFIED =

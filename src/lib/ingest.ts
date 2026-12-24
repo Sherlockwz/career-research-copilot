@@ -1,6 +1,7 @@
 // 文件入库：先保存原件，再解析合并。解析失败不影响文件保存与后续作为附件上传。
 import type { Ask, Doc, DocMeta, Extraction, From, Vault } from './types.ts'
 import { edit, extract, pairLine, remarkLine } from './ai.ts'
+import { startJob, type Hand } from './jobs.ts'
 import { createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, updateVault } from './db.ts'
 import { readDoc, sha } from './docs.ts'
 import { docCategory } from './match.ts'
@@ -33,10 +34,15 @@ export async function confirmDocs(ids: string[], common = ''): Promise<void> {
   for (const id of ids) await updateDoc(id, (d) => { if (d.status === 'staged') { d.status = 'pending'; d.remark = [d.remark?.trim(), common.trim()].filter(Boolean).join('；') || undefined } })
 }
 
-/** 同一份文件不会被两个窗口同时解析 */
-export const parseDoc = (id: string): Promise<void> => navigator.locks.request(`parse-${id}`, { ifAvailable: true }, async (lock) => { if (lock) await parse(id) })
+/** 同一份文件不会被两个窗口同时解析；整个页面同时最多读两份。停止后回到待整理，备注还在 */
+export async function parseDoc(d: DocMeta): Promise<void> {
+  let on = false
+  const done = await startJob({ id: `doc:${d.id}`, vaultId: d.vaultId, name: d.name, icon: 'file', lane: 'read', size: 2 }, (h) =>
+    navigator.locks.request(`parse-${d.id}`, { ifAvailable: true }, async (lock) => { if (lock) { on = true; return parse(d.id, h) } }))
+  if (!done && (on || (await getDoc(d.id))?.status === 'pending')) await updateDoc(d.id, (x) => { x.status = 'staged'; x.error = undefined }).catch(() => {})
+}
 
-async function parse(id: string): Promise<void> {
+async function parse(id: string, { signal, step }: Hand): Promise<string | undefined> {
   const d = await getDoc(id)
   if (!d) return
   try {
@@ -45,34 +51,44 @@ async function parse(id: string): Promise<void> {
       return
     }
     await updateDoc(id, (x) => { x.status = 'parsing'; x.error = undefined; x.conflicts = undefined; x.held = undefined })
-    const c = await readDoc(d.name, d.mime, d.blob)
+    const c = await readDoc(d.name, d.mime, d.blob, { signal, on: step })
+    signal.throwIfAborted()
     if (!c && d.once) throw new Error('这种格式不能解析，原件先留着')
     if (!c) {
       await updateDoc(id, (x) => { x.status = 'stored'; x.error = '这种格式只保存原件，不解析内容' })
       return
     }
     const v = (await listVaults()).find((x) => x.id === d.vaultId)
-    const ex = await extract(d.name, c.text, c.images, remarkLine(d.remark ?? '') + (v ? pairLine(v, c.text) : ''))
-    await updateDoc(id, (x) => { x.category = ex.category === '其他' ? x.category : ex.category; x.title = ex.title; x.titleEn = ex.titleEn; x.error = c.note })
-    await absorb(d, ex)
+    const ex = await extract(d.name, c.text, c.images, remarkLine(d.remark ?? '') + (v ? pairLine(v, c.text) : ''), {
+      signal,
+      on: (r) => step([r.parts > 1 ? `第 ${r.part} / ${r.parts} 部分` : '', r.found ? `找到 ${r.found} 项` : '', r.last].filter(Boolean).join('，')),
+    })
+    signal.throwIfAborted()
+    await updateDoc(id, (x) => { x.category = ex.category === '其他' ? x.category : ex.category; x.title = ex.title; x.titleEn = ex.titleEn; x.error = [c.note, ex.note].filter(Boolean).join('；') || undefined })
+    const n = await absorb(d, ex)
+    return [n ? '' : '没有新的内容', c.note, ex.note].filter(Boolean).join('；')
   } catch (e) {
+    if (signal.aborted) throw e
     await updateDoc(id, (x) => { x.status = 'error'; x.error = (e as Error).message }).catch(() => {})
   }
 }
 
 const nameIn = (ex: Extraction) => ex.groups.find((g) => g.type === 'basic')?.fields.name
-async function absorb(d: DocMeta, ex: Extraction, force = false) {
+async function absorb(d: DocMeta, ex: Extraction, force = false): Promise<number> {
   let held = false
+  let made = 0
   const taken = (await listVaults()).filter((v) => v.id !== d.vaultId).map((v) => v.name)
   const from = { kind: 'doc' as const, id: d.id, name: d.name, at: d.createdAt }
   await updateVault(d.vaultId, (v) => {
     held = !force && !!nameMismatch(v, ex)
     if (held) return
     identify(v, nameIn(ex), ex.kind, taken)
-    absorbInto(v, ex, from)
+    const asks = v.asks?.length ?? 0
+    made = absorbInto(v, ex, from).length + (v.asks?.length ?? 0) - asks
   })
   await updateDoc(d.id, (x) => { x.status = 'done'; x.held = held ? ex : undefined })
   if (d.once) await dropOriginal(d.id)
+  return held ? 1 : made
 }
 
 /** 不留原件：内容已经整理完就删掉，还有没回答的问题时只留问题 */
@@ -105,24 +121,19 @@ export async function moveHeld(id: string): Promise<Vault | null> {
   return v
 }
 
-/** 同时解析最多 3 份 */
-export async function parseAll(ids: string[]) {
-  const rest = [...ids]
-  await Promise.all(Array.from({ length: 3 }, async () => { for (let id = rest.shift(); id; id = rest.shift()) await parseDoc(id) }))
-}
-
 /** 一段很长的文字（整份简历）当作文件保存和解析 */
 export const textFile = (text: string) => new File([text], `粘贴的文字 ${new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).replace(/[/:]/g, '-')}.txt`, { type: 'text/plain' })
 
 /** 用户用一句话改资料。返回改动数、提问数和模型的说明 */
-export async function say(vaultId: string, text: string, from: From, look: (queries: string[]) => Promise<string[] | null>, origin = text): Promise<{ made: number; asked: number; reply: string }> {
+export async function say(vaultId: string, text: string, from: From, look: (queries: string[]) => Promise<string[] | null>, origin = text, signal?: AbortSignal): Promise<{ made: number; asked: number; reply: string }> {
   const get = async () => { const v = (await listVaults()).find((x) => x.id === vaultId); if (!v) throw new Error('这个用户已被删除'); return v }
-  let ops = await edit(await get(), text)
+  let ops = await edit(await get(), text, [], signal)
   if (ops.search.length) {
     const found = await look(ops.search)
-    if (found?.length) ops = await edit(await get(), text, found)
+    if (found?.length) ops = await edit(await get(), text, found, signal)
     else if (found) return { made: 0, asked: 0, reply: '连接器里没有找到相关内容' }
   }
+  signal?.throwIfAborted()
   const taken = (await listVaults()).filter((v) => v.id !== vaultId).map((v) => v.name)
   let made = 0
   let asked = 0
@@ -136,7 +147,7 @@ export async function say(vaultId: string, text: string, from: From, look: (quer
 }
 
 /** 提交回答：冲突题直接改，其余的连同问题一起交给模型更新资料 */
-export async function answerAsks(vaultId: string, answers: Answer[], look: (queries: string[]) => Promise<string[] | null>): Promise<{ made: number; asked: number; reply: string }> {
+export async function answerAsks(vaultId: string, answers: Answer[], look: (queries: string[]) => Promise<string[] | null>, signal?: AbortSignal): Promise<{ made: number; asked: number; reply: string }> {
   let rest: { ask: Ask; answer: Answer }[] = []
   const held: { ex: Extraction; from: From }[] = []
   await updateVault(vaultId, (v) => {
@@ -150,7 +161,7 @@ export async function answerAsks(vaultId: string, answers: Answer[], look: (quer
     for (const h of held) absorbInto(v, h.ex, h.from)
   })
   if (!rest.length) return { made: 0, asked: 0, reply: '' }
-  const got = await say(vaultId, answerText(rest), rest[0].ask.from, look, '')
+  const got = await say(vaultId, answerText(rest), rest[0].ask.from, look, '', signal)
   const done = new Set(rest.map((r) => r.ask.id))
   await updateVault(vaultId, (v) => { v.asks = v.asks?.filter((x) => !done.has(x.id)) })
   return got

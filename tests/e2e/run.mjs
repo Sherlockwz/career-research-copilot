@@ -50,6 +50,9 @@ function answer(system, user) {
     return { set: { 'basic.phone': '13911112222' }, add: [{ type: 'certificate', title: '软考高级' }] }
   }
   if (system.includes('从笔记目录里挑')) return { pick: [...user.matchAll(/^(\d+)\|(.*)$/gm)].filter((m) => /证件/.test(m[2])).map((m) => +m[1]) }
+  if (system.includes('字段名。给每一个起')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|(.*)$/gm)].map((m) => [m[1], /residency/.test(m[2]) ? '是否中国居民' : ''])) }
+  if (system.includes('合并进去')) return { markdown: '# 旧内容\n合并好的内容，熟悉 Go' }
+  if (system.includes('数据库的一行')) return { values: { 岗位: '后端工程师', 状态: '感兴趣', 截止: '2026-11-15', 薪资: '两万', 编的列: 'x' }, markdown: '熟悉 Go' }
   if (system.includes('便于以后查阅的笔记')) return { title: '后端工程师岗位', markdown: '## 要求\n- 熟悉 Go' }
   if (system.includes('只有片段')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|护照/gm)].map((m) => [m[1], 'E12345678'])), keep: [...user.matchAll(/^(\d+)\|护照/gm)].map((m) => +m[1]) }
   if (system.includes('对照个人资料')) return { summary: '后端岗位', match: ['有后端实习'], gap: ['缺少 Go 经验'], advice: ['补充 Go 项目'], draft: { subject: '应聘后端', body: '您好……' } }
@@ -79,6 +82,17 @@ const server = createServer(async (req, res) => {
     const u = j.messages[1].content
     // 小模型头一次常常只说一句话，不给 JSON
     if (/简历最终版/.test(JSON.stringify(u)) && !calls.garbled) { calls.garbled = true; return send({ choices: [{ finish_reason: 'stop', message: { content: '好的，我先看一下这份简历的内容……' } }], usage: {} }) }
+    const reply = '```json\n' + JSON.stringify(answer(j.messages[0].content, typeof u === 'string' ? u : u.at(-1).text)) + '\n```'
+    if (j.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const push = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`)
+      // 写到一半不动了的模型：只能由用户停下来
+      if (/慢吞吞/.test(JSON.stringify(u))) { push({ choices: [{ delta: { content: '{"basic":{"name":"张晓雨"},"entries":[{"type":"award","title":"三好学生"' } }] }); res.on('close', () => calls.push({ p: 'CLOSED', user: '', system: '' })); return }
+      for (let i = 0; i < reply.length; i += 40) push({ choices: [{ delta: { content: reply.slice(i, i + 40) } }] })
+      push({ choices: [{ delta: {}, finish_reason: 'stop' }] })
+      push({ choices: [], usage: { prompt_tokens: 900, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 300 } } })
+      return res.end('data: [DONE]\n\n')
+    }
     return send({ choices: [{ finish_reason: 'stop', message: { content: '```json\n' + JSON.stringify(answer(j.messages[0].content, typeof u === 'string' ? u : u.at(-1).text)) + '\n```' } }], usage: { prompt_tokens: 900, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 300 } } })
   }
   if (path === '/v1/messages') {
@@ -108,9 +122,14 @@ const server = createServer(async (req, res) => {
         { name: 'list_spaces', annotations: { readOnlyHint: true }, inputSchema: { properties: {} } },
         { name: 'list_pages', annotations: { readOnlyHint: true }, inputSchema: { properties: { spaceId: { type: 'string' } }, required: ['spaceId'] } },
         { name: 'create_page', annotations: { readOnlyHint: false }, inputSchema: { properties: { spaceId: { type: 'string' }, title: { type: 'string' }, markdown: { type: 'string' }, parentId: { type: 'string' } }, required: ['spaceId', 'title'] } },
-        { name: 'update_page', annotations: { readOnlyHint: false }, inputSchema: { properties: { pageId: {} } } }] }
+        { name: 'update_page', annotations: { readOnlyHint: false }, inputSchema: { properties: { pageId: {} } } },
+        ...Object.entries({ append_to_page: ['pageId', 'markdown'], replace_page_content: ['pageId', 'markdown'], attach_file: ['pageId', 'filename', 'mimeType', 'data'], get_database: ['databaseId'], query_database: ['databaseId'], add_database_row: ['databaseId', 'values'], update_database_row: ['databaseId', 'rowId', 'values'], delete_database_row: ['databaseId', 'rowId'] }).map(([name, req]) => ({ name, annotations: { readOnlyHint: /^(get|query)/.test(name) }, inputSchema: { properties: Object.fromEntries([...req, ...(name === 'add_database_row' ? ['markdown'] : []), ...(name === 'attach_file' ? ['column'] : [])].map((x) => [x, { type: 'string' }])), required: req } }))] }
+      : j.params.name === 'get_database' ? text({ id: 'db1', title: '投递记录', columns: [{ name: '岗位', type: 'title' }, { name: '状态', type: 'select', options: ['感兴趣', '已投递'] }, { name: '截止', type: 'date' }, { name: '薪资', type: 'number' }] })
+      : j.params.name === 'query_database' ? text({ rows: [{ id: 'r9', title: '旧岗位' }], total: 1 })
+      : j.params.name === 'add_database_row' ? text({ id: 'row1', title: '后端工程师' })
+      : /^(append|replace|attach|update_database)/.test(j.params.name) ? text({ id: 'ok' })
       : j.params.name === 'list_spaces' ? text([{ id: 's1', name: '晓雨的空间' }])
-      : j.params.name === 'list_pages' ? text([{ id: 'p1', title: '证件信息', parentId: null }, { id: 'p2', title: '菜谱', parentId: null }, ...extra])
+      : j.params.name === 'list_pages' ? text([{ id: 'p1', title: '证件信息', parentId: null }, { id: 'p2', title: '菜谱', parentId: null }, { id: 'p21', title: '川菜', parentId: 'p2' }, { id: 'db1', title: '投递记录', kind: 'database', parentId: null }, ...extra])
       : j.params.name === 'create_page' ? text({ id: 'new1', url: `${base}/page/new1`, title: j.params.arguments.title })
       : j.params.name === 'search' ? text(/护照/.test(j.params.arguments.query) ? [{ id: 'p1', title: '证件信息', kind: 'page', snippet: '\u0001护照\u0002号' }] : [])
       : text('{"title":"证件信息"}\n\n张晓雨 护照号：E12345678，有效期至 2031-01\n\n[护照扫描件.txt](/api/attachments/att-1)')
@@ -118,6 +137,7 @@ const server = createServer(async (req, res) => {
     if (j.method === 'tools/call') { res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(`event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\nevent: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: j.id, result })}\n\n`) }
     return send({ jsonrpc: '2.0', id: j.id, result }, { 'mcp-session-id': 's1' })
   }
+  if (path.endsWith('.svg')) { res.writeHead(200, { 'content-type': 'image/svg+xml' }); return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220"><rect width="400" height="220" fill="#2f7d6b"/><circle cx="200" cy="110" r="70" fill="#f0c75e"/></svg>') }
   if (path === '/submitted') calls.push({ p: 'SUBMITTED' })
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
   if (path === '/home') return res.end(`<meta charset="utf-8"><title>晓雨的主页</title><main><h1>张晓雨</h1><p>${'个人主页内容，论文与项目。'.repeat(40)}</p></main>`)
@@ -126,7 +146,7 @@ const server = createServer(async (req, res) => {
   if (path === '/form.html') return res.end(readFileSync(new URL('form.html', here)))
   if (path === '/en.html') return res.end(`<!doctype html><meta charset="utf-8"><title>Travel reimbursement application</title><style>body{font:14px sans-serif;max-width:860px;margin:30px auto}.r{display:grid;grid-template-columns:200px 1fr;margin:14px 0}</style>${[['sn', 'Surname'], ['gn', 'Given Name'], ['cn', 'Name in Chinese (eg. 张三)'], ['ph', 'Mobile phone'], ['ad', 'Detailed Address'], ['mj', 'Major'], ['ct', 'Nearest airport'], ['pn', 'Passport No.']].map(([i, l]) => `<div class="r"><label for="${i}">${l}</label><input id="${i}"></div>`).join('')}<div class="r"><label for="wy">Why do you apply?</label><textarea id="wy"></textarea></div><div class="r"><span>Abstract</span><div id="up"><input readonly id="shown" style="width:260px"><button type="button" id="browse">Browse</button><input type="file" id="hid" style="display:none"><span id="tip" style="margin-left:8px">The file must be uploaded in PDF format, no more than 10 MB.</span></div></div><script>const h=document.getElementById('hid');document.getElementById('browse').onclick=()=>h.click();h.onchange=()=>{document.getElementById('shown').value=h.files[0]?.name??''}</script>`)
   if (path === '/frame.html') return res.end('<meta charset="utf-8"><label for="m">专业</label><input id="m">')
-  if (path === '/job.html') return res.end(`<meta charset="utf-8"><title>后端工程师</title><main><h1>后端工程师</h1><p>${'负责查询服务的设计与开发，要求熟悉 Go。'.repeat(8)}</p></main>`)
+  if (path === '/job.html') return res.end(`<meta charset="utf-8"><title>后端工程师</title><main><h1>后端工程师</h1><img src="/pic.svg" width="400" height="220"><img src="/logo.svg" class="logo" width="200" height="120"><p>${'负责查询服务的设计与开发，要求熟悉 Go。'.repeat(8)}</p></main>`)
   res.end('<h1>empty</h1>')
 })
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
@@ -164,7 +184,8 @@ try {
   }
   await connectModel('', base, 'sk-test')
   await connectModel('添加另一个接口', `${base}/v1/messages`, 'ak')
-  assert.equal(await m.getByRole('radio').count(), 4)
+  assert.equal(await m.getByRole('radio').count(), 0, '模型页只列出有哪些模型')
+  assert.equal(await m.locator('.models [role=listitem]').count(), 4)
   assert.equal(await m.getByText('常用模型').count(), 0)
   await shot(m, 'model')
   step('模型：填地址和 Key 就连上，列表自动取回')
@@ -175,7 +196,7 @@ try {
   await dock.getByLabel('添加资料').waitFor()
   await shot(m, 'empty')
   // 面板、输入框、标签栏的位置和大小在整个过程中都不能变
-  const still = () => m.evaluate(() => ['.dock', '.write', '.write textarea', '.dock-bar', '.feed', '.page .tabs', '.head'].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [q, r.x, r.y, r.width, r.height].map((x) => (typeof x === 'number' ? Math.round(x) : x)).join(' ') }))
+  const still = () => m.evaluate(() => ['.dock', '.write', '.write textarea', '.dock > header', '.feed', '.page .tabs', '.head'].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [q, r.x, r.y, r.width, r.height].map((x) => (typeof x === 'number' ? Math.round(x) : x)).join(' ') }))
   const frame = await still()
   const steady = async (when) => assert.deepEqual(await still(), frame, `布局动了：${when}`)
   const chooseModel = async (root, q) => { await root.getByRole('button', { name: '模型' }).click(); await root.getByRole('combobox', { name: '搜索模型' }).fill(q); await root.getByRole('option', { name: q }).first().click() }
@@ -205,7 +226,7 @@ try {
   const tall = () => m.locator('.facts').evaluate((e) => e.offsetHeight)
   const h = await tall()
   await dock.getByRole('button', { name: '全部接受' }).click()
-  await dock.locator('.tray').waitFor({ state: 'detached' })
+  await dock.locator('.turn').waitFor({ state: 'detached' })
   assert.equal(await tall(), h)
   assert.equal(await m.locator('.page .new').count(), 0)
   await steady('全部接受')
@@ -233,7 +254,7 @@ try {
   await dock.getByLabel('换成新的：139-9999-0000').check()
   await dock.getByLabel('是我的', { exact: true }).check()
   await steady('回答问题')
-  assert.equal(await dock.locator('.tray').count(), 2, '一份文件一张卡片')
+  assert.equal(await dock.locator('.turn').count(), 2, '一份文件一段')
   await dock.getByRole('button', { name: '提交回答' }).nth(1).click()
   await until('冲突按选择改', async () => (await m.getByRole('textbox', { name: '手机号', exact: true }).inputValue()) === '139-9999-0000')
   await until('模型按回答改', async () => (await m.getByRole('textbox', { name: '英文名', exact: true }).inputValue()) === 'Rain Zhang')
@@ -269,6 +290,35 @@ try {
   // 只为后面的断言把手机号改回来
   await m.getByRole('textbox', { name: '手机号', exact: true }).fill('138-0000-1234')
   await m.getByRole('textbox', { name: '手机号', exact: true }).blur()
+  // 读得很慢时：别的都照常能用，随时能停
+  await drop(file('慢.txt', '张晓雨 慢吞吞'))
+  await go()
+  await dock.getByText(/找到 \d 项，三好学生/).waitFor()
+  await shot(m, 'reading')
+  await steady('正在读')
+  await say('手机号换成 13911112222，刚拿了软考高级')
+  await dock.locator('.diff', { hasText: '13911112222' }).getByRole('button', { name: /^拒绝/ }).click()
+  await dock.getByRole('button', { name: '停止 慢.txt' }).click()
+  await dock.getByLabel('慢.txt 的备注').waitFor()
+  await until('请求真的断了', () => calls.some((c) => c.p === 'CLOSED'))
+  await dock.getByRole('button', { name: '移走 慢.txt' }).click()
+  step('读文件：看得到进度，读的时候别的都能做，随时能停')
+
+  // 标题：能改；从网页存来的自动认、自动起短名
+  await m.getByRole('textbox', { name: '政治面貌 的标题' }).fill('党团身份')
+  await m.getByRole('textbox', { name: '政治面貌 的标题' }).blur()
+  await m.getByRole('textbox', { name: '党团身份', exact: true }).waitFor()
+  const put = (f) => m.evaluate((x) => new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => { const s = r.result.transaction('vaults', 'readwrite').objectStore('vaults'); s.getAll().onsuccess = (e) => { const v = e.target.result[0]; Object.assign(v.groups.find((g) => g.type === 'basic').fields, x); v.updatedAt = Date.now(); s.put(v).onsuccess = () => ok() } } }), f)
+  await put({ 'Do you have Chinese residency?': 'Yes', 'Ethnic Group': '汉族' })
+  await m.reload()
+  await until('认出民族', async () => (await m.getByRole('textbox', { name: '民族', exact: true }).inputValue().catch(() => '')) === '汉族')
+  await until('起短名', async () => (await m.getByRole('textbox', { name: '是否中国居民', exact: true }).inputValue().catch(() => '')) === 'Yes')
+  assert.equal(await m.locator('[data-k="phone"] .cite').count(), 0, '自己改过的没有角标')
+  await m.getByRole('textbox', { name: '党团身份 的标题' }).fill('政治面貌')
+  await m.getByRole('textbox', { name: '党团身份 的标题' }).blur()
+  await m.getByRole('textbox', { name: '政治面貌', exact: true }).waitFor()
+  step('标题：都能改，从网页存进来的自动换成简短的中文名')
+
   step('一句话更新：逐条接受或拒绝；说不清时一次问几个问题，可选可写')
 
   // 点开一条能改，点别处收起；标题都能改；删除要确认
@@ -299,7 +349,7 @@ try {
   await dock.getByText('已连接「晓雨的主页」').waitFor()
   assert.ok(!calls.some((c) => c.user.includes('个人主页内容')), '接入后不应自动整理')
   await dock.getByRole('button', { name: '现在整理' }).click()
-  await m.getByRole('dialog').getByLabel('要整理哪些内容').fill('只要论文')
+  await m.getByRole('dialog').getByLabel('备注').fill('只要论文')
   await m.getByRole('dialog').getByRole('button', { name: '开始整理' }).click()
   await m.locator('.page').getByText('向量化执行的代价模型').waitFor()
   assert.ok(calls.at(-1).user.includes('只要论文'))
@@ -320,8 +370,8 @@ try {
   await pop.locator('#ok').waitFor()
   assert.equal(await pop.locator('#scope').textContent(), 'read write')
   await pop.locator('#ok').click()
-  await dock.getByText('记下了 2 个页面的目录').waitFor()
-  await m.getByText('可读，可新建页面').waitFor()
+  await dock.getByText('记下了 4 个页面的目录').waitFor()
+  await m.getByText('可读，可写入').waitFor()
   assert.match(await m.getByRole('button', { name: /127.* 的更新时机/ }).textContent(), /每天/)
   assert.ok(!mcpCalls.some((c) => c.params?.name === 'read_page'), '接入后不应读正文')
   await shot(m, 'sources')
@@ -329,7 +379,7 @@ try {
   await m.getByRole('button', { name: /^更新 127/ }).click()
   await m.getByText('有新内容还没整理').waitFor()
   await m.getByRole('button', { name: /的目录$/ }).click()
-  await m.getByRole('dialog').getByText('菜谱').waitFor()
+  await m.getByRole('dialog').getByText('菜谱', { exact: true }).waitFor()
   await m.getByRole('dialog').getByRole('button', { name: '关闭' }).click()
   await steady('连接器')
   step('连接器：自建服务跳转到它自己的页面授权；接入不自动整理；有目录、可设更新周期')
@@ -432,6 +482,8 @@ try {
   await w.getByRole('radio', { name: '用英文名' }).check()
   await w.getByRole('button', { name: '上传这个文件' }).click()
   await until('英文名附件', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === 'Zhang Xiaoyu_Resume.pdf'))
+  // 传好以后会等一下网页有没有意见，再自己关上
+  await form.waitForTimeout(1500)
   step('上传框旁先选文件，中英文文件名整个可改')
 
   await clickPill(form)
@@ -485,8 +537,13 @@ try {
   await ew.getByRole('radio', { name: '用英文名' }).waitFor()
   assert.equal(await ew.getByRole('radio', { name: '用英文名' }).isChecked(), true)
   if (shots) await en.screenshot({ path: `${shots}/en-pick.png` })
+  // 看不出要什么文件时不替用户选
+  assert.equal((await ew.getByRole('button', { name: '文件', exact: true }).textContent()).trim(), '选择文件')
+  await ew.getByRole('button', { name: '文件', exact: true }).click()
+  await ew.getByRole('option').first().click()
   await ew.getByRole('button', { name: '上传这个文件' }).click()
   await until('没有识别过的页面也能上传', async () => (await en.locator('#shown').inputValue()) === 'Zhang Xiaoyu_Resume.pdf')
+  await en.waitForTimeout(1500)
   await clickPill(en)
   await ew.getByRole('button', { name: '填写', exact: true }).click()
   await ew.getByRole('heading', { name: /^已填 \d+/ }).waitFor()
@@ -617,19 +674,51 @@ try {
   await w.getByRole('button', { name: '分析这个页面' }).click()
   await w.getByRole('button', { name: '把分析结果整理到连接器' }).click()
   const k1 = calls.length
-  await w.getByRole('button', { name: /^整理到 127/ }).click()
-  await w.getByText('新建「分析：后端工程师」').waitFor()
+  const tree = w.getByRole('tree')
+  await w.getByRole('button', { name: '新建到「晓雨的空间」' }).click()
+  await w.locator('.did').getByText('分析：后端工程师').waitFor()
   assert.equal(calls.length, k1)
-  assert.ok(mcpCalls.findLast((c) => c.params?.name === 'create_page').params.arguments.markdown.includes('缺少 Go 经验'))
+  const wrote = (name) => mcpCalls.findLast((c) => c.params?.name === name)?.params.arguments
+  assert.ok(wrote('create_page').markdown.includes('缺少 Go 经验'))
+  await w.getByRole('button', { name: '再存一次' }).click()
   await w.getByRole('button', { name: '页面内容' }).click()
-  await w.getByLabel('整理说明').fill('只要要求')
-  await w.getByRole('button', { name: '位置' }).click()
-  await w.getByRole('option', { name: '证件信息' }).click()
-  await w.getByRole('button', { name: /^整理到 127/ }).click()
-  await w.getByText('新建「后端工程师岗位」').waitFor()
+  await w.locator('.clipper').getByLabel('备注').fill('只要要求')
+  await w.locator('.pics [aria-pressed=true]').waitFor()
+  assert.equal(await w.locator('.pics [aria-pressed]').count(), 1, '图标不算')
+  assert.equal(await tree.getByText('川菜').count(), 0)
+  await w.getByRole('button', { name: '展开 菜谱' }).click()
+  await tree.getByText('川菜').click()
+  // 截一块图
+  await w.getByRole('button', { name: '截图' }).click()
+  await form.waitForTimeout(300)
+  await form.mouse.move(60, 60); await form.mouse.down(); await form.mouse.move(260, 160, { steps: 4 }); await form.mouse.up()
+  await until('截到图', async () => (await w.locator('.pics [aria-pressed]').count()) === 2)
+  await form.waitForTimeout(200)
   if (shots) await form.screenshot({ path: `${shots}/clip.png` })
-  const made = mcpCalls.findLast((c) => c.params?.name === 'create_page').params.arguments
-  assert.deepEqual([made.spaceId, made.parentId, made.title, made.markdown.includes('熟悉 Go'), made.markdown.includes('/job.html')], ['s1', 'p1', '后端工程师岗位', true, true])
+  await w.getByRole('button', { name: '新建到「川菜」' }).click()
+  await w.locator('.did').getByText('后端工程师岗位').waitFor()
+  if (shots) await form.screenshot({ path: `${shots}/clip-done.png` })
+  const made = wrote('create_page')
+  assert.deepEqual([made.spaceId, made.parentId, made.title, made.markdown.includes('熟悉 Go'), made.markdown.includes('/job.html')], ['s1', 'p21', '后端工程师岗位', true, true])
+  const files = mcpCalls.filter((c) => c.params?.name === 'attach_file').map((c) => c.params.arguments)
+  assert.deepEqual(files.map((f) => [f.pageId, f.mimeType]), [['new1', 'image/png'], ['new1', 'image/svg+xml']])
+  const png2 = Buffer.from(files[0].data, 'base64')
+  assert.deepEqual([png2.readUInt32BE(16), png2.readUInt32BE(20)].map((x) => Math.round(x / (shots ? 2 : 1))), [200, 100], '截图就是框的那一块')
+  // 写进已有的页面、数据库
+  const again2 = async (name, how, btn) => { await w.getByRole('button', { name: '再存一次' }).click(); await tree.getByText(name, { exact: true }).click(); if (how) await w.getByRole('button', { name: how, exact: true }).click(); await w.getByRole('button', { name: btn }).click(); await w.locator('.did').waitFor() }
+  await again2('川菜', '接在末尾', '写进「川菜」')
+  assert.deepEqual([wrote('append_to_page').pageId, wrote('append_to_page').markdown.includes('熟悉 Go')], ['p21', true])
+  await again2('川菜', '并入原文', '写进「川菜」')
+  assert.ok(wrote('replace_page_content').markdown.includes('/api/attachments/att-1'), '原来的附件不能丢')
+  await w.getByRole('button', { name: '还原' }).click()
+  await until('还原', () => wrote('replace_page_content').markdown.includes('护照号：E12345678'))
+  await again2('投递记录', '', '存进「投递记录」')
+  assert.deepEqual(wrote('add_database_row').values, { 岗位: '后端工程师', 状态: '感兴趣', 截止: { start: '2026-11-15' } }, '列里没有的、对不上类型的不写')
+  if (shots) await form.screenshot({ path: `${shots}/clip-row.png` })
+  await w.getByRole('button', { name: '再存一次' }).click()
+  await w.getByRole('button', { name: '展开 投递记录' }).click()
+  await tree.getByText('旧岗位').click()
+  await w.getByRole('button', { name: '更新这一行' }).waitFor()
   step('把网页整理成笔记，写进选定的连接器和位置')
   step('没有表单时不打扰；从工具栏打开可分析页面；网页自行嵌入窗口拿不到内容')
 

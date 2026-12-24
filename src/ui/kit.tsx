@@ -4,7 +4,7 @@ import { onChange } from '../lib/db.ts'
 import { onStore } from '../lib/store.ts'
 
 const PATHS: Record<string, string> = {
-  down: 'm6 9 6 6 6-6', plus: 'M12 5v14M5 12h14', check: 'm5 12 5 5L20 7', x: 'M6 6l12 12M18 6 6 18',
+  down: 'm6 9 6 6 6-6', next: 'm9 6 6 6-6 6', up: 'M12 19V5M5 12l7-7 7 7', dir: 'M3 6h6l2 3h10v10H3z', table: 'M4 5h16v14H4zM4 10h16M10 5v14', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01', crop: 'M7 3v14h14M3 7h14v14', out: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', plus: 'M12 5v14M5 12h14', check: 'm5 12 5 5L20 7', x: 'M6 6l12 12M18 6 6 18',
   user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 21a8 8 0 0 1 16 0', plug: 'M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0V8ZM12 18v3',
   chip: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4', box: 'M4 8h16v12H4zM3 4h18v4H3zM10 12h4',
   bars: 'M5 20V11M12 20V4M19 20v-6', globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3.5 9h17M3.5 15h17M12 3c-5 5.5-5 12.5 0 18 5-5.5 5-12.5 0-18',
@@ -53,14 +53,14 @@ export function Cite({ list }: { list: Origin[] }) {
     setAt({ o, style: { left: Math.max(8, Math.min(r.left - 20, innerWidth - 276)), ...(up ? { bottom: innerHeight - r.top + 4 } : { top: r.bottom + 4 }) } })
   }
   const hide = () => { clearTimeout(t.current); t.current = setTimeout(() => setAt(undefined), 160) }
-  const how = (f: From) => { const when = f.at ? `${day(f.at)}` : ''; return f.kind === 'doc' ? `${when && `${when}上传的`}文件` : f.kind === 'conn' ? `${when && `${when}从`}连接器整理` : f.kind === 'page' ? `${when && `${when}`}填写网页时存入` : `${when && `${when}`}你自己写的` }
+  const how = (f: From) => { const when = f.at ? `${day(f.at)}` : ''; return f.kind === 'doc' ? `${when && `${when}上传的`}文件` : f.kind === 'conn' ? `${when && `${when}从`}连接器整理` : f.kind === 'page' ? `${when && `${when}`}填写网页时存入` : '' }
   if (!list.length) return null
   return (
     <sup className="cites" onClick={(e) => e.stopPropagation()}>
       {list.map((o) => <button key={o.n} type="button" className="cite" aria-label={`来源 ${o.n}：${o.from.name}`} onPointerEnter={show(o)} onPointerLeave={hide} onFocus={show(o)} onBlur={hide} onClick={() => o.open?.()}>{o.n}</button>)}
       {at && <span className="cite-pop" style={at.style} role="tooltip" onPointerEnter={() => clearTimeout(t.current)} onPointerLeave={hide}>
-        <b>{at.o.from.kind === 'say' ? '你自己写的' : at.o.from.name}</b>
-        <small>{at.o.from.kind === 'say' ? (at.o.from.at ? day(at.o.from.at) : '') : how(at.o.from)}{at.o.from.kind === 'doc' && !at.o.open ? '，原件没有保留' : ''}</small>
+        <b>{at.o.from.name}</b>
+        <small>{how(at.o.from)}{at.o.from.kind === 'doc' && !at.o.open ? '，原件没有保留' : ''}</small>
         {at.o.open && <button type="button" className="link" onClick={at.o.open}>打开原件</button>}
       </span>}
     </sup>
@@ -141,7 +141,7 @@ export function Combobox({ label, value, options, onChange, placeholder = '请�
   useEffect(() => {
     if (!open) return
     const off = (e: PointerEvent) => { if (!e.composedPath().includes(box.current!)) setOpen(false) }
-    const moved = (e: Event) => { if (!(e.target instanceof Node && box.current?.contains(e.target))) setOpen(false) }
+    const moved = (e: Event) => { if (e.target instanceof Node && e.target !== box.current && e.target.contains(box.current)) setOpen(false) }
     const shut = () => setOpen(false)
     addEventListener('pointerdown', off, true)
     addEventListener('scroll', moved, true)

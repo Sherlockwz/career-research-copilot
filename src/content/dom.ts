@@ -1,5 +1,5 @@
 // 在任意网页上找出可填写的控件，并推断它们的标签与所属区块
-import type { FieldKind, PageField } from '../lib/types.ts'
+import type { FieldKind, GroupType, PageField } from '../lib/types.ts'
 import { QUALIFIED, sectionType } from '../lib/concepts.ts'
 import { LANG_RULE } from '../lib/lang.ts'
 import { squash } from '../lib/text.ts'
@@ -69,6 +69,8 @@ function byIds(el: Element, attr: string): string {
 
 // 上传按钮自己的文字，不是字段名
 const UPLOAD_TEXT = /^[+＋\s]*(点击|点此|立即|本地|重新)?(上传|选择|浏览|添加)?(文件|附件|本地文件)?(\.{3}|…)?$|^(click to |please )?(upload|browse|choose|select|attach|add)( an?| your| the)?( files?| attachments?| documents?)?(\.{3}|…)?$/i
+const DROP_TEXT = /点击.{0,8}拖|拖(拽|到|放|入|动).{0,12}(文件|附件|上传|这里|此处|此区域)|文件.{0,6}拖|(drag|drop).{0,24}(file|here)|(file|here).{0,20}drop/i
+const isUpload = (t: string) => UPLOAD_TEXT.test(t) || (t.length < 90 && DROP_TEXT.test(t))
 
 function headerCell(cell: HTMLTableCellElement): string {
   const table = cell.closest('table')
@@ -95,7 +97,7 @@ function nearbyLabel(start: HTMLElement, depth = 0): string {
         return ''
       }
       const t = readable(s)
-      if (!t || SEPARATOR.test(t) || UPLOAD_TEXT.test(t) || !/[a-z\u4e00-\u9fff]/i.test(t)) continue
+      if (!t || SEPARATOR.test(t) || isUpload(t) || !/[a-z\u4e00-\u9fff]/i.test(t)) continue
       return t.length <= 100 ? t : t.slice(-100)
     }
     const parent = parentOf(node)
@@ -125,15 +127,15 @@ function labelOf(el: HTMLElement, box: HTMLElement, group: boolean): string {
     return t ? squash(t) : nearbyLabel(el.closest('label') ?? el)
   }
   const refer = byIds(el, 'aria-labelledby')
-  if (refer && !PLACEHOLDER.test(refer)) return refer
+  if (refer && !PLACEHOLDER.test(refer) && !(el.matches('[type=file]') && isUpload(refer))) return refer
   if (el.id) {
     const l = readable(root.querySelector(`label[for="${CSS.escape(el.id)}"]`))
-    if (l) return l
+    if (l && !(el.matches('[type=file]') && isUpload(l))) return l
   }
   const wrap = el.closest('label')
   if (wrap && wrap.querySelectorAll(FILLABLE).length === 1) {
     const t = readable(wrap)
-    if (t && !UPLOAD_TEXT.test(t)) return t
+    if (t && !isUpload(t)) return t
   }
   // 画出来的下拉框紧跟在原生的后面时，从原生的那个往前找，免得把它当成别的控件
   if (el instanceof HTMLSelectElement && box !== el && el.parentElement === box.parentElement && el.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING) box = el
@@ -185,6 +187,17 @@ function fileLabel(el: HTMLElement, near: string, section: string, accept: strin
     if (t && t.length <= 120) text = t
   }
   return text || (/image|jpe?g|png/i.test(accept) ? '图片' : '附件')
+}
+
+/** 上传框旁边的说明，例如「请上传加盖公章的成绩单」 */
+function fileHint(el: HTMLElement, label: string): string {
+  let text = ''
+  for (let p = parentOf(el), i = 0; p && p !== document.body && i < 6 && p.querySelectorAll(FILLABLE).length === 1; i++, p = parentOf(p)) {
+    const t = readable(p)
+    if (t.length >= 160) return text || t
+    text = t
+  }
+  return text === label ? '' : text
 }
 
 /** 没写 accept 时，从旁边的说明里看要什么格式，例如「uploaded in PDF format」 */
@@ -331,7 +344,8 @@ export function collect(): Control[] {
         kind = 'file'
         let p: Element | null = el
         let seen = false
-        for (let i = 0; p && i < 5 && !seen; i++, p = parentOf(p)) seen = onScreen(p)
+        // 藏在页面最外层的，是某个按钮背后用的，由那个按钮来认
+        for (let i = 0; p && p !== document.body && i < 5 && !seen; i++, p = parentOf(p)) seen = onScreen(p)
         if (!seen) continue
       } else if (el instanceof HTMLSelectElement) {
         kind = 'select'
@@ -389,9 +403,96 @@ export function collect(): Control[] {
         },
       }
       c.field.id = c.id
+      if (kind === 'file') { const hint = fileHint(el, label); if (hint) c.field.hint = hint }
       c.field.value = shownValue(c, options)
       out.push(c)
     }
+  }
+  return [...out, ...uploaders(out)]
+}
+
+// 平时没有上传框、点了按钮才临时建一个，或者只接受拖入的
+const UP_BOX = 'button,a,[role=button],input[type=button],[class*="upload" i],[class*="drop" i],[class*="drag" i],[id*="upload" i],[id*="drop" i],[id*="drag" i],div'
+const UP_TEXT = /上传|(选择|添加|浏览)(本地)?(文件|附件)|拖(拽|到|放|入|动)|\bupload\b|(choose|select|browse|add|attach)( an?| your)?( files?| attachments?| resume| cv)|(drag|drop).{0,24}(file|here)/i
+const NOT_UP = /上传(记录|历史|说明|须知|日志|列表|中|失败|成功|人|者|时间|日期|进度|视频|作品集锦)|已上传|批量|下载|预览|模板|uploaded|uploading|upload (history|date|time)|download/i
+const ABOUT_DOC = /简历|附件|证明|证书|证件|材料|成绩单|文件|照片|执照|作品|论文|获奖|resume|\bcv\b|document|transcript|attachment|certificate|cover letter|portfolio/i
+const words = (el: Element) => squash((el.textContent ?? '').replace(/[\ue000-\uf8ff]/g, ''))
+function uploaders(out: Control[]): Control[] {
+  const files = out.filter((c) => c.kind === 'file')
+  const got: Control[] = []
+  for (const root of allRoots()) for (const el of root.querySelectorAll<HTMLElement>(UP_BOX)) {
+    if (got.some((c) => c.box.contains(el)) || el.closest('nav,header,footer,[role=navigation],[role=menu],[data-zhitian]') || (el.localName === 'div' && el.childElementCount > 6) || el.querySelector(FILLABLE)) continue
+    if (el instanceof HTMLAnchorElement && /^https?:/.test(el.href) && el.href.split('#')[0] !== location.href.split('#')[0]) continue
+    const own = squash(words(el) || (el as HTMLInputElement).value || el.getAttribute('aria-label') || '')
+    if (!own || own.length > 120 || !UP_TEXT.test(own) || (el.localName === 'div' && !DROP_TEXT.test(own) && !/btn|button|upload/i.test(`${el.className} ${el.id}`)) || NOT_UP.test(own) || !onScreen(el) || (el as HTMLButtonElement).disabled) continue
+    if ([...el.querySelectorAll<HTMLElement>(UP_BOX)].some((x) => onScreen(x) && UP_TEXT.test(words(x)))) continue
+    // 旁边已经有真正的上传框
+    let p: Element | null = el
+    let near = false
+    for (let i = 0; p && i < 4 && !near; i++, p = parentOf(p)) {
+      if (p.querySelectorAll(FILLABLE).length > 1) break
+      near = files.some((c) => p!.contains(c.el))
+    }
+    if (near) continue
+    // 真正能点的是最里面那一层
+    let inner = el
+    for (let deep = true; deep;) { const k = [...inner.children].find((x): x is HTMLElement => x instanceof HTMLElement && onScreen(x) && UP_TEXT.test(words(x))); deep = !!k; if (k) inner = k }
+    const label = (nearbyLabel(el) || own).replace(/\s*[*＊]\s*/g, ' ').replace(/[:：]\s*$/, '').trim()
+    const section = sectionOf(el, '')
+    if (!out.length && !el.closest('form') && !ABOUT_DOC.test(`${label} ${own} ${section}`)) continue
+    const c: Control = { id: idOf(el), kind: 'file', el: inner, members: [inner], box: el, field: { id: '', kind: 'file', label: label.slice(0, 120), section, name: el.id.slice(0, 60), placeholder: '', autocomplete: '', inputType: 'file', options: [], required: false, maxLength: 0, accept: hintedFormats(el), value: '', ours: false } }
+    c.field.id = c.id
+    if (own !== label) c.field.hint = own
+    got.push(c)
+  }
+  return got
+}
+
+const ADD_TEXT = /^[+＋\s]*(点击|继续|再)?(添加|新增|增加|加一|添一|add)(\s*(another|more|new|an?|一|新的?|更多))?\s*[条段项个份行]?/i
+const NOT_ADD = /附件|文件|图片|照片|上传|购物车|收藏|好友|关注|日历|提交|保存|下一步|字段|标签|备注|file|upload|attach|image|photo|cart|friend|calendar|favou?rite|submit|save|next|comment|note/i
+const ADD_CLASS = /(^|[-_\s])(add|plus|xinzeng|tianjia|addition)([-_\s]|$)|add(btn|button|item|row)|(btn|button|icon)add/i
+const MANY = new Set<GroupType>(['education', 'work', 'internship', 'project', 'research', 'award', 'certificate', 'publication', 'language', 'family'])
+export const DIALOG = '[role=dialog],[aria-modal=true],dialog[open],.layui-layer-page,.layui-layer-iframe,.el-dialog,.el-drawer,.ant-modal,.ant-drawer,[class*="modal" i],[class*="dialog" i],[class*="drawer" i],[class*="popup" i]'
+
+/** 开着的弹窗里有输入框时，只看弹窗里的 */
+export const openDialog = (): HTMLElement | null => [...document.querySelectorAll<HTMLElement>(DIALOG)].filter((x) => !x.closest('[data-zhitian]') && onScreen(x) && x.querySelector(FILLABLE) && /fixed|absolute/.test([x, x.parentElement, x.parentElement?.parentElement].map((y) => (y ? getComputedStyle(y).position : '')).join())).at(-1) ?? null
+
+/** 「项目经历 ＋」「添加一段实习」这样的按钮，和它属于哪一类经历 */
+export function adders(): { el: HTMLElement; type: GroupType; section: string; text: string; off: boolean }[] {
+  const out: ReturnType<typeof adders> = []
+  const dialog = openDialog()
+  for (const el of document.querySelectorAll<HTMLElement>('button,a,[role=button],input[type=button],[onclick],[class*="add" i],[class*="plus" i],[class*="btn" i]')) {
+    if (el.closest('nav,[role=navigation],[data-zhitian],[class*="number" i],[class*="upload" i],label') || el.querySelector(FILLABLE) || !onScreen(el)) continue
+    if ((el as HTMLButtonElement).disabled || el.getAttribute('type') === 'submit') continue
+    if (el instanceof HTMLAnchorElement && !/^(#.*|javascript:.*|)$/i.test((el.getAttribute('href') ?? '').trim())) continue
+    const words = squash((el.textContent || (el as HTMLInputElement).value || '').replace(/[\ue000-\uf8ff]/g, '')) || el.title || el.getAttribute('aria-label') || ''
+    if (words.length > 24 || NOT_ADD.test(words)) continue
+    const bare = !words || /^[+＋]$/.test(words)
+    if (!(bare ? /^[+＋]$/.test(words) || ADD_CLASS.test(`${el.className} ${el.id}`) || !!el.querySelector('[class*="plus" i],[class*="add" i]') : ADD_TEXT.test(words))) continue
+    let section = sectionType(words.replace(ADD_TEXT, '')) ? words.replace(ADD_TEXT, '') : ''
+    let box: Element | null = null
+    for (let p: Element | null = el, i = 0; p && i < 5 && p !== document.body; p = parentOf(p), i++) {
+      const t = readable(p)
+      if (p.querySelectorAll(FILLABLE).length || t.length > 40) break
+      if (!section && sectionType(t)) section = t
+      box = p
+    }
+    if (!section) section = sectionOf(el, '')
+    const type = sectionType(section)
+    if (!type || !MANY.has(type)) continue
+    // 同一个按钮套了几层，留最里面能点的；同一类只留一个
+    const had = out.findIndex((x) => x.type === type)
+    // 开着弹窗时，后面的按钮不能点，但仍要从那里看哪几段已经存过
+    const off = !!dialog && !dialog.contains(el)
+    if (had >= 0) { if (out[had].el.contains(el) && el.matches('button,a,[role=button],input')) out[had].el = el; else if (/^(basic)$/.test(type)) continue; continue }
+    // 这一块里已经保存成文字的内容
+    let area: Element | null = box ?? el
+    while (area && parentOf(area) && parentOf(area) !== document.body && readable(area).length < 60) {
+      const up: Element = parentOf(area)!
+      if ([...up.querySelectorAll(HEADING)].some((h) => { const t = sectionType(readable(h)); return t && t !== type && MANY.has(t) })) break
+      area = up
+    }
+    out.push({ el, type, section, text: squash((area as HTMLElement | null)?.innerText ?? '').slice(0, 3000), off })
   }
   return out
 }
@@ -426,8 +527,24 @@ export function mainText(limit: number): string {
 }
 
 /** 整理页面用：保留标题、列表、表格、代码和链接的层次，去掉导航与控件 */
+const mainRoot = () => ([document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]).find((r) => r.innerText.trim().length > 200) ?? document.body
+/** 正文里值得留下的图片：够大，不是图标、头像、广告条 */
+export function pageImages(): { src: string; alt: string; w: number; h: number; big: boolean }[] {
+  const seen = new Set<string>()
+  const root = mainRoot()
+  const out = [...root.querySelectorAll('img')].flatMap((el) => {
+    const src = el.currentSrc || el.src
+    const r = el.getBoundingClientRect()
+    const [w, h] = [el.naturalWidth || r.width, el.naturalHeight || r.height]
+    if (!/^(https?:|data:image|blob:)/.test(src) || seen.has(src) || w < 160 || h < 100 || r.width < 90 || r.height < 60 || w / h > 6 || h / w > 6) return []
+    if (el.closest('nav,header,footer,aside,[role=banner],[role=navigation],button') || /avatar|logo|icon|sprite|emoji|banner|qrcode|\bad[s_-]?\b|头像/i.test(`${el.className} ${el.id} ${el.alt} ${src.startsWith('data:') ? '' : new URL(src).pathname}`)) return []
+    seen.add(src)
+    return [{ src, alt: squash(el.alt || el.closest('figure')?.querySelector('figcaption')?.textContent || '').slice(0, 60), w, h, big: r.width >= 280 && r.height >= 150 }]
+  })
+  return out.slice(0, 24)
+}
 export function pageMarkdown(limit: number): string {
-  const root = ([document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]).find((r) => r.innerText.trim().length > 200) ?? document.body
+  const root = mainRoot()
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'svg', 'NAV', 'FOOTER', 'ASIDE', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME', 'DIALOG'])
   const walk = (n: Node, depth = 0): string => {
     if (n.nodeType === Node.TEXT_NODE) return (n.textContent ?? '').replace(/\s+/g, ' ')

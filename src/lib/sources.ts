@@ -1,10 +1,12 @@
 // 连接器：MCP 服务（Nootion、Notion……）与普通网页（个人主页、GitHub……）。每个用户各自接入。
-import type { From, Source, SourceIndex, Vault } from './types.ts'
-import { choosePages, clip, extract, pairLine, remarkLine } from './ai.ts'
-import { listVaults, updateVault } from './db.ts'
+import type { From, IndexItem, Source, SourceIndex, Vault } from './types.ts'
+import { choosePages, clip, extract, pairLine, remarkLine, revise, rowFrom } from './ai.ts'
+import { listVaults, toBase64, updateVault } from './db.ts'
 import { addFiles } from './ingest.ts'
+import type { Hand } from './jobs.ts'
 import { docCategory } from './match.ts'
-import { attachmentLinks, buildIndex, connect, download, login, NeedsLogin, pathOf, read, refreshTools, search, writePage, type McpHit } from './mcp.ts'
+import { attachmentLinks, buildIndex, columnsOf, connect, idIn, readBody, urlOf, use, download, login, NeedsLogin, pathOf, read, refreshTools, search, writePage, type McpHit } from './mcp.ts'
+import { fitRow, keepMedia } from './note.ts'
 import { pageMarkdown } from './page.ts'
 import { BROAD } from './refresh.ts'
 import { absorbInto } from './review.ts'
@@ -145,7 +147,7 @@ export async function gather(sources: Source[], queries: string[], room = 500): 
 const TOPICS = { person: ['简历', '个人信息', '教育经历', '实习 工作', '项目', '获奖 证书', 'resume'], org: ['公司简介', '营业执照', '产品', '资质', '开户 税号'] }
 
 /** 按用户说明，把连接器里的相关内容整理进资料。先看目录挑页面，只读挑中的 */
-export async function absorbSource(vault: Vault, s: Source, note: string, step: (s: string) => void): Promise<string> {
+export async function absorbSource(vault: Vault, s: Source, note: string, { step, signal }: Hand): Promise<string> {
   let text = s.text ?? ''
   const files: File[] = []
   const notes: Record<string, string> = {}
@@ -159,7 +161,7 @@ export async function absorbSource(vault: Vault, s: Source, note: string, step: 
     const near = new Set(rank(idx, note ? note.split(/[\s,，、。；;的和]+/) : TOPICS[vault.kind]).map((x) => x.id))
     const list = idx.items.length <= 400 ? idx.items : [...idx.items.filter((x) => near.has(x.id)), ...idx.items.filter((x) => !near.has(x.id))].slice(0, 400)
     const at = idx
-    const chosen = list.length <= 6 ? list : (await choosePages(s.name, list.map((x, i) => `${i + 1}|${pathOf(at, x).slice(0, 90)}${x.sum ? `|${x.sum.slice(0, 40)}` : ''}`), owner(vault).name, note)).map((n) => list[n - 1])
+    const chosen = list.length <= 6 ? list : (await choosePages(s.name, list.map((x, i) => `${i + 1}|${pathOf(at, x).slice(0, 90)}${x.sum ? `|${x.sum.slice(0, 40)}` : ''}`), owner(vault).name, note, signal)).map((n) => list[n - 1])
     read_ = chosen.map((x) => ({ server: s, id: x.id, title: x.title, snippet: '' }))
     if (!read_.length) return note ? `${s.name} 的目录里没有找到和说明相关的页面` : `${s.name} 里没有看到适合填表的内容，可以在备注里说说要整理什么`
     step(`正在阅读 ${read_.length} 个页面`)
@@ -171,7 +173,8 @@ export async function absorbSource(vault: Vault, s: Source, note: string, step: 
   if (!text) return '没有读到内容'
   step('正在整理')
   const hint = `${!owner(vault).name ? '' : `资料的主人是「${owner(vault).name}」，只整理属于这个主人的内容\n`}${remarkLine(note)}${s.kind === 'mcp' ? '另外给每个“## 标题”写一句 30 字内的内容概括，放在 "notes":{"标题":"概括"}\n' : ''}`
-  const ex = await extract(s.name, text, [], hint + pairLine(vault, text), notes)
+  const ex = await extract(s.name, text, [], hint + pairLine(vault, text), { notes, signal, on: (r) => step([r.parts > 1 ? `第 ${r.part} / ${r.parts} 部分` : '正在整理', r.found ? `找到 ${r.found} 项` : '', r.last].filter(Boolean).join('，')) })
+  signal.throwIfAborted()
   if (idx) {
     const sums = new Map(read_.map((h) => [h.id, notes[h.title]]))
     await saveIndex(s.id, { ...idx, items: idx.items.map((x) => (sums.get(x.id) ? { ...x, sum: sums.get(x.id) } : x)) })
@@ -191,33 +194,113 @@ export async function absorbSource(vault: Vault, s: Source, note: string, step: 
   await patchSource(s.id, { at: Date.now(), news: undefined })
   // 附件不自动解析，放到待处理里由用户决定
   const got = files.length ? (await addFiles(vault.id, files)).ids.length : 0
-  return `${s.name}：${read_.length ? `读了 ${read_.length} 个页面，` : ''}${made ? `改了 ${made} 处资料` : asked ? '' : '没有新的内容'}${asked ? `${made ? '，' : ''}有 ${asked} 个问题要问你` : ''}${got ? `；带回 ${got} 份附件，确认后再解析` : ''}`
+  // 改动和提问自己会显示出来，这里只说看不到的
+  return [made || asked ? '' : `${read_.length ? `读了 ${read_.length} 个页面，` : ''}没有新的内容`, ex.note, got ? `带回 ${got} 份附件` : ''].filter(Boolean).join('；')
 }
 
 // ---- 把网页整理到连接器 ----
 export const writable = (s: Source) => !!s.writes?.length && !s.offline
-/** 可以放到哪里：各个空间的根，或某个页面下面 */
-export const places = (idx: SourceIndex | null) => (!idx ? [] : [
-  ...idx.spaces.map((x) => ({ id: `s:${x.id}`, label: x.name, hint: '空间' })),
-  ...idx.items.map((x) => ({ id: `p:${x.id}`, label: x.title, hint: pathOf(idx, x).split(' / ').slice(0, -1).join(' / ') })),
-])
-export async function clipPage(tabId: number, s: Source, dest: string, note: string, info: { host: string; title: string; url: string }, step: (s: string) => void, ready?: { title: string; markdown: string }): Promise<{ title: string; url: string }> {
-  let page = ready
-  if (!page) {
+
+/** 写法：新建子页面、接在末尾、并进原文；数据库里新增一行、更新一行 */
+export type How = 'child' | 'append' | 'merge' | 'row' | 'rowEdit'
+export const HOW: Record<How, string> = { child: '新建页面', append: '接在末尾', merge: '并入原文', row: '新增一行', rowEdit: '更新这一行' }
+/** 选中的位置能怎么写。item 为空时是空间的根 */
+export function ways(s: Source, item?: IndexItem): How[] {
+  const u = s.uses ?? {}
+  if (item?.kind === 'database') return u.row && u.db ? ['row'] : []
+  if (item?.kind === 'row') return [...(u.rowEdit && u.db ? ['rowEdit' as const] : []), ...(u.append ? ['append' as const] : [])]
+  return [...(s.writes?.length ? ['child' as const] : []), ...(item && item.kind !== 'folder' ? [...(u.append ? ['append' as const] : []), ...(u.replace && s.readTool ? ['merge' as const] : [])] : [])]
+}
+
+export interface Shot { name: string; blob: Blob }
+export interface Clipping {
+  tabId: number
+  source: Source
+  /** s:空间 或 p:页面 */
+  dest: string
+  item?: IndexItem
+  how: How
+  note: string
+  info: { host: string; title: string; url: string }
+  images: Shot[]
+  /** 已经准备好的内容，例如分析结果 */
+  ready?: { title: string; markdown: string }
+}
+export interface Clipped { title: string; url: string; path: string; how: How; note?: string; /** 把原文写回去 */ undo?: () => Promise<void> }
+
+export async function clipPage(c: Clipping, step: (s: string) => void, signal: AbortSignal): Promise<Clipped> {
+  const { source: s, info, how, note, item } = c
+  const smart = modelReady(await getModels())
+  if (!smart && !c.ready && (how === 'merge' || how === 'row' || how === 'rowEdit')) throw new Error('先选一个模型')
+  let text = c.ready?.markdown ?? ''
+  if (!c.ready) {
     step('正在读取页面')
-    const text = await pageMarkdown(tabId, 40_000)
-    if (text.length < 20) throw new Error('页面上没有足够的文字')
-    page = { title: info.title || info.host, markdown: text }
-    if (modelReady(await getModels())) { step('正在整理内容'); page = await clip(info, text, note) }
+    text = await pageMarkdown(c.tabId, 40_000)
+    if (text.length < 20 && !c.images.length) throw new Error('页面上没有足够的文字')
   }
-  step(`正在写入 ${s.name}`)
+  signal.throwIfAborted()
+  const from = `来源：[${(info.title || info.host).replace(/[[\]]/g, '')}](${info.url})，${new Date().toLocaleDateString('zh-CN')}`
   const idx = await getIndex(s.id)
-  const item = dest.startsWith('p:') ? idx?.items.find((x) => x.id === dest.slice(2)) : undefined
-  const url = await writePage(s, {
-    title: page.title, markdown: `${page.markdown}\n\n来源：[${(info.title || info.host).replace(/[[\]]/g, '')}](${info.url})，${new Date().toLocaleDateString('zh-CN')}`, url: info.url,
-    space: item?.space ?? (dest.startsWith('s:') ? dest.slice(2) : idx?.spaces[0]?.id), parent: item?.id,
-  })
-  await patchSource(s.id, { dest })
-  return { title: page.title, url }
+  const path = item ? (idx ? pathOf(idx, item) : item.title) : idx?.spaces.find((x) => `s:${x.id}` === c.dest)?.name ?? ''
+  const base = async () => {
+    if (c.ready || !smart || text.length < 20) return c.ready ?? { title: info.title || info.host, markdown: text }
+    step('正在整理内容')
+    return clip(info, text, note, signal)
+  }
+  let out: Clipped
+  let page = item?.id ?? ''
+  if (how === 'child') {
+    const p = await base()
+    signal.throwIfAborted()
+    step(`正在写入 ${s.name}`)
+    const got = await writePage(s, { title: p.title, markdown: `${p.markdown}\n\n${from}`, url: info.url, space: item?.space ?? (c.dest.startsWith('s:') ? c.dest.slice(2) : idx?.spaces[0]?.id), parent: item?.id })
+    page = got.id
+    out = { title: p.title, url: got.url, path, how }
+  } else if (how === 'append') {
+    const p = await base()
+    signal.throwIfAborted()
+    step(`正在写入 ${s.name}`)
+    const said = await use(s, 'append', { page, body: `## ${p.title}\n\n${p.markdown}\n\n${from}` })
+    out = { title: item!.title, url: urlOf(s, page, said), path, how }
+  } else if (how === 'merge') {
+    step(`正在读「${item!.title}」`)
+    const { body } = await readBody(s, page, item!.title)
+    if (body.length > 40_000) throw new Error('这一页太长，不能整页改写，请改用「接在末尾」')
+    step('正在合并内容')
+    const next = keepMedia(body, await revise(info.host, item!.title, body, text, note, signal), new URL(s.url).origin)
+    // 没说要删减，结果却短了一大截，多半是模型漏了内容
+    if (body.length > 400 && next.length < body.length * 0.7 && !/删|精简|缩短|只留|只要|去掉|重写/.test(note)) throw new Error('模型合并时丢了原来的内容，没有写入。换一个模型，或改用「接在末尾」')
+    signal.throwIfAborted()
+    step(`正在写入 ${s.name}`)
+    const said = await use(s, 'replace', { page, body: next.includes(info.url) ? next : `${next}\n\n${from}` })
+    out = { title: item!.title, url: urlOf(s, page, said), path, how, undo: async () => { await use(s, 'replace', { page, body: body || ' ' }) } }
+  } else {
+    const db = how === 'row' ? page : item!.parent!
+    step('正在看数据库有哪些列')
+    const cols = await columnsOf(s, db)
+    const now = how === 'rowEdit' && s.readTool ? (await readBody(s, page, item!.title)).head.values as Record<string, unknown> | undefined ?? {} : undefined
+    step('正在整理内容')
+    const got = await rowFrom(info, cols, now, text, note, signal)
+    const values = fitRow(cols, got.values)
+    signal.throwIfAborted()
+    if (!Object.keys(values).length) throw new Error('页面里没有能填进这些列的内容')
+    step(`正在写入 ${s.name}`)
+    const body = `${got.markdown ? `${got.markdown}\n\n` : ''}${from}`
+    const said = await use(s, how, how === 'row' ? { db, values, body } : { db, row: page, values })
+    if (how === 'row') page = idIn(said) || page
+    else if (got.markdown && s.uses?.append) await use(s, 'append', { page, body })
+    const title = cols.find((x) => x.type === 'title')?.name
+    out = { title: how === 'row' ? String((title && values[title]) || info.title || info.host) : item!.title, url: urlOf(s, page, said), path, how, note: `填了 ${Object.keys(values).join('、')}`, ...(now && Object.keys(now).length ? { undo: async () => { await use(s, 'rowEdit', { db, row: page, values: Object.fromEntries(Object.keys(values).map((k) => [k, now[k] ?? null])) }) } } : {}) }
+  }
+  // 正文已经写好了，图片传不上去也不算白做
+  let lost = 0
+  let why = ''
+  for (const [i, img] of c.images.entries()) {
+    step(`正在传图片 ${i + 1} / ${c.images.length}`)
+    try { await use(s, 'attach', { page, file: img.name, mime: img.blob.type || 'image/png', data: await toBase64(img.blob) }) } catch (e) { lost++; why = (e as Error).message }
+  }
+  if (lost) out.note = [out.note, `${lost} 张图片没有传上去：${why}`].filter(Boolean).join('；')
+  await patchSource(s.id, { dest: c.dest })
+  return out
 }
 export { refreshTools }

@@ -21,6 +21,10 @@ export interface Group {
   alt?: Record<string, string>
   /** 技能、课程这类一项一项的内容，每一项分别来自哪里：键 → 项 → 来源 */
   parts?: Record<string, Record<string, From[]>>
+  /** 用户改过、或者自动拟的标题：键 → 显示的名字 */
+  names?: Record<string, string>
+  /** 改名后并进标准项的旧键 → 现在的键，网页上记住的对应关系还能用 */
+  aka?: Record<string, string>
   /** 1.1 及以前的来源，只有名字 */
   source?: string
 }
@@ -126,6 +130,8 @@ export interface PageField {
   required: boolean
   maxLength: number
   accept: string
+  /** 上传框旁边的说明文字，用来判断要哪份文件 */
+  hint?: string
   /** 当前值；为空或由本扩展填入时才会被覆盖 */
   value: string
   ours: boolean
@@ -143,6 +149,11 @@ export interface PageInfo {
   /** 页面上关于用什么语言填写的说明 */
   rules?: string[]
 }
+
+/** 「添加一段」的按钮：点一下多出一段经历 */
+export interface Adder { id: string; type: GroupType; /** 这一块里已经写成文字的内容，用来看哪几段已经保存过 */ text: string; /** 被弹窗挡住，现在不能点 */ off?: boolean }
+/** 页面上框的颜色：绿的填好了，橙的等确认，红的没填上 */
+export type Mark = 'ok' | 'ask' | 'none'
 
 /** 随填写一并交给页面脚本，用户改动字段时原样带回 */
 export interface Track { fieldId: string; sig: string; label: string; ref?: string; /** 要求英文的字段 */ en?: boolean }
@@ -166,7 +177,7 @@ export interface Choice { value: string; ref?: string; /** 上传框推荐的文
 
 export interface ApplyItem { fieldId: string; value?: string; file?: { name: string; mime: string; data: string }; review: boolean; /** 上传框被页面换掉时，按标签找回来 */ like?: string }
 /** options：点开自定义下拉框后看到的选项，没选中时用来再匹配一次 */
-export interface ApplyResult { fieldId: string; ok: boolean; shown: string; options?: string[] }
+export interface ApplyResult { fieldId: string; ok: boolean; shown: string; options?: string[]; why?: string }
 
 /** ask 为拿不准：有 value 的已经填上、等用户看一眼，没有的等用户从 choices 里选 */
 export type Outcome = 'filled' | 'ask' | 'empty'
@@ -201,6 +212,9 @@ export interface UsageEntry {
 }
 
 /** 连接器里会写入的工具，写入前由程序按参数表拼好 */
+/** 能往已有内容里写的工具。args 是这个工具里各个参数叫什么 */
+export type UseKind = 'append' | 'replace' | 'attach' | 'db' | 'rows' | 'row' | 'rowEdit'
+export interface Use { name: string; args: Partial<Record<'page' | 'body' | 'file' | 'mime' | 'data' | 'db' | 'row' | 'values' | 'limit', string>> }
 export interface WriteTool { name: string; props: Record<string, { type?: unknown; items?: unknown }>; required: string[] }
 
 /** 连接器，属于某个用户。web 为普通网页，正文缓存在 text */
@@ -226,6 +240,7 @@ export interface Source {
   listTool?: string
   listArg?: string
   writes?: WriteTool[]
+  uses?: Partial<Record<UseKind, Use>>
   /** 网页要登录后才能看，用浏览器里的登录状态读取 */
   signedIn?: boolean
   /** 导入来的连接器不带授权，要重新连接 */
@@ -243,7 +258,7 @@ export interface Source {
 }
 
 /** 连接器的目录：大概有哪些内容，找东西时直接去读 */
-export interface IndexItem { id: string; title: string; parent?: string; space?: string; /** 读过之后记下的一句话 */ sum?: string }
+export interface IndexItem { id: string; title: string; parent?: string; space?: string; /** 不写就是普通页面 */ kind?: 'folder' | 'database' | 'row'; icon?: string; /** 读过之后记下的一句话 */ sum?: string }
 export interface SourceIndex { at: number; spaces: { id: string; name: string }[]; items: IndexItem[] }
 
 /** 页面上被用户改过的值，等待存入用户资料 */

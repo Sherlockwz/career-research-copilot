@@ -66,15 +66,59 @@ export function matchOption(options: string[], value: string): number {
   return -1
 }
 
+const PROVINCES: Record<string, string> = Object.fromEntries('北京beijing 上海shanghai 天津tianjin 重庆chongqing 河北hebei 山西shanxi 辽宁liaoning 吉林jilin 黑龙江heilongjiang 江苏jiangsu 浙江zhejiang 安徽anhui 福建fujian 江西jiangxi 山东shandong 河南henan 湖北hubei 湖南hunan 广东guangdong 海南hainan 四川sichuan 贵州guizhou 云南yunnan 陕西shaanxi 甘肃gansu 青海qinghai 台湾taiwan 内蒙古innermongolia 广西guangxi 西藏tibet 宁夏ningxia 新疆xinjiang 香港hongkong 澳门macau 西藏xizang 内蒙古neimenggu 澳门macao'.split(' ').map((x) => { const m = x.match(/^([\u4e00-\u9fff]+)(.+)$/)!; return [m[2], m[1]] }))
+/** 英文、拼音写的省名对应的中文；中文省名去掉「省」「自治区」。认不出返回空 */
+export function provinceOf(s: string): string {
+  if (/[\u4e00-\u9fff]/.test(s)) { const t = s.trim(); return Object.values(PROVINCES).find((p) => t.startsWith(p) && /^(省|市|壮族|回族|维吾尔)?(自治区|特别行政区)?$/.test(t.slice(p.length))) ?? '' }
+  return PROVINCES[s.toLowerCase().replace(/\b(province|sheng|municipality|city|shi|autonomous region|zhuang|hui|uygh?ur|sar)\b/g, '').replace(/[^a-z]/g, '')] ?? ''
+}
+/** 省名的几种写法，中文在前 */
+export const provinceNames = (s: string): string[] => { const zh = provinceOf(s); return zh ? [zh, ...Object.keys(PROVINCES).filter((k) => PROVINCES[k] === zh)] : [] }
+
+export interface Place { country?: string; province?: string; city?: string; district?: string; /** 剩下的门牌街道 */ rest?: string }
+const DIRECT = /^(北京|上海|天津|重庆)/
+/** 从地址里拆出国家、省、市、区县。中文由大到小，英文由小到大 */
+export function placeOf(address: string): Place {
+  const raw = address.trim()
+  if (!raw) return {}
+  if (!/[\u4e00-\u9fff]/.test(raw)) {
+    const parts = raw.split(/[,，;/]/).map((x) => x.replace(/\b\d{5,6}\b/g, '').trim()).filter(Boolean)
+    const out: Place = {}
+    if (/^((the )?people'?s republic of |mainland )?china$|^p\.?\s?r\.?\s?china$|^prc$/i.test(parts.at(-1) ?? '')) { out.country = 'China'; parts.pop() }
+    const p = parts.findLastIndex((x) => provinceOf(x))
+    if (p < 0) return out.country && parts.length === 1 ? { ...out, city: parts[0] } : parts.length ? { ...out, rest: parts.join(', ') } : out
+    out.country = 'China'
+    out.province = parts[p]
+    const before = parts.slice(0, p)
+    const name = (x: string) => x.replace(/\b(city|shi|district|qu|county|xian)\b/gi, '').trim()
+    if (DIRECT.test(provinceOf(out.province))) out.city = out.province
+    else if (before.length && !/district|county|\d/i.test(before.at(-1)!)) out.city = name(before.pop()!)
+    if (before.length && /district|county|\bqu\b/i.test(before.at(-1)!)) out.district = name(before.pop()!)
+    if (before.length) out.rest = before.join(', ')
+    return out
+  }
+  const s = raw.replace(/^(中国|中华人民共和国)/, '').replace(/[\s,，/]/g, '')
+  const p = s.match(/^(北京|上海|天津|重庆)市?|^(香港|澳门)(特别行政区)?|^[\u4e00-\u9fff]{2,3}省|^(内蒙古|广西|西藏|宁夏|新疆)([\u4e00-\u9fff]{0,3}自治区)?/)?.[0] ?? ''
+  const direct = DIRECT.test(p)
+  const rest = s.slice(p.length).replace(/^市(?!辖)/, '')
+  // 直辖市常写两遍：北京市北京市海淀区
+  const twice = direct ? rest.match(new RegExp(`^(${p.slice(0, 2)}市?|市辖区)`))?.[0] ?? '' : ''
+  const c = direct ? '' : rest.match(/^[\u4e00-\u9fff]{2,8}?(市|自治州|地区|盟)/)?.[0] ?? ''
+  const left = rest.slice(c.length + twice.length)
+  const d = left.match(/^[\u4e00-\u9fff]{1,7}?(新区|区|县|旗|市)/)?.[0] ?? ''
+  const out: Place = {}
+  if (p || c) out.country = '中国'
+  if (p) out.province = p
+  if (c || direct) out.city = c || p
+  if (d) out.district = d
+  if (left.slice(d.length)) out.rest = left.slice(d.length)
+  return out
+}
 /** 从地址里拆出省、市、区县，由大到小 */
 export function regions(address: string): string[] {
-  const s = address.replace(/^(中国|中华人民共和国)/, '').replace(/[\s,，/]/g, '')
-  const p = s.match(/^(北京|上海|天津|重庆)市?|^(香港|澳门)(特别行政区)?|^[\u4e00-\u9fff]{2,3}省|^(内蒙古|广西|西藏|宁夏|新疆)([\u4e00-\u9fff]{0,3}自治区)?/)?.[0] ?? ''
-  const rest = s.slice(p.length).replace(/^市/, '')
-  const direct = /^(北京|上海|天津|重庆)/.test(p)
-  const c = direct ? '' : rest.match(/^[\u4e00-\u9fff]{2,8}?(市|自治州|地区|盟)/)?.[0] ?? ''
-  const d = rest.slice(c.length).match(/^[\u4e00-\u9fff]{1,7}?(新区|区|县|旗|市)/)?.[0] ?? ''
-  return [p, c, d].filter(Boolean)
+  if (!/[\u4e00-\u9fff]/.test(address)) return []
+  const { province = '', city = '', district = '' } = placeOf(address)
+  return [province, city === province ? '' : city, district].filter(Boolean)
 }
 
 export interface YMD { y: number; m?: number; d?: number }

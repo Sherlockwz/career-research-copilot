@@ -1,5 +1,5 @@
-// 极简 MCP 客户端（Streamable HTTP）。调用哪个工具由程序决定而不是模型，省 token；只有用户点了「整理到……」才会写入，而且只新建。
-import type { IndexItem, Source, SourceIndex, WriteTool } from './types.ts'
+// 极简 MCP 客户端（Streamable HTTP）。调用哪个工具由程序决定而不是模型，省 token；只有用户点了「整理到……」才会写入，写到哪、怎么写都是用户选的。
+import type { IndexItem, Source, SourceIndex, Use, UseKind, WriteTool } from './types.ts'
 import { getIndex, getSources, saveIndex, saveSource } from './store.ts'
 import { uid } from './vault.ts'
 import { exclusive } from './wait.ts'
@@ -61,7 +61,7 @@ async function call(s: Source, name: string, args: unknown): Promise<string> {
   return text || (res.structuredContent ? JSON.stringify(res.structuredContent) : '')
 }
 
-type Picked = Pick<Source, 'searchTool' | 'searchArg' | 'readTool' | 'readArg' | 'tools' | 'spacesTool' | 'listTool' | 'listArg' | 'writes'>
+type Picked = Pick<Source, 'searchTool' | 'searchArg' | 'readTool' | 'readArg' | 'tools' | 'spacesTool' | 'listTool' | 'listArg' | 'writes' | 'uses'>
 /** 从工具列表里认出搜索、读取、列目录和新建页面。前三类只考虑没有声明会写入的工具 */
 export function pickTools(tools: Tool[]): Picked {
   const safe = tools.filter((t) => t.annotations?.readOnlyHint !== false && !/create|update|delete|write|append|replace|add|move|trash|send/i.test(t.name))
@@ -80,8 +80,61 @@ export function pickTools(tools: Tool[]): Picked {
     .map((t): WriteTool => ({ name: t.name, props: t.inputSchema?.properties ?? {}, required: t.inputSchema?.required ?? [] }))
     .filter((w) => writeArgs(w, { title: 't', markdown: 'm', url: 'u', space: 's' }))
     .sort((a, b) => +/capture/i.test(a.name) - +/capture/i.test(b.name))
-  return { spacesTool: spaces?.name, listTool: list?.name, listArg: list && Object.keys(list.inputSchema?.properties ?? {}).find((x) => /space|team|collection/i.test(x)), writes, searchTool: s?.t.name ?? '', searchArg: s?.arg ?? '', readTool: r?.t.name ?? '', readArg: r?.arg ?? '', tools: safe.map((t) => t.name) }
+  const uses = Object.fromEntries((Object.keys(USES) as UseKind[]).flatMap((k) => { const u = pickUse(tools, k); return u ? [[k, u]] : [] })) as Picked['uses']
+  return { uses, spacesTool: spaces?.name, listTool: list?.name, listArg: list && Object.keys(list.inputSchema?.properties ?? {}).find((x) => /space|team|collection/i.test(x)), writes, searchTool: s?.t.name ?? '', searchArg: s?.arg ?? '', readTool: r?.t.name ?? '', readArg: r?.arg ?? '', tools: safe.map((t) => t.name) }
 }
+
+const PAGE = /^(page_?id|note_?id|doc(ument)?_?id|block_?id|id)$/i
+const DB = /^(database_?id|db_?id|data_?source_?id|collection_?id|table_?id)$/i
+const VALUES = /^(values|properties|cells|fields)$/i
+const BODY = /^(markdown|content|body|text)$/i
+/** 每种用法：工具名像什么，必须有哪些参数，另外认得哪些 */
+const USES: Record<UseKind, { name: RegExp; not?: RegExp; need: Use['args'] extends infer A ? Partial<Record<keyof A, RegExp>> : never; may?: Partial<Record<keyof Use['args'], RegExp>> }> = {
+  append: { name: /append|(add|insert).*(content|block|markdown)/i, not: /row|comment|task/i, need: { page: PAGE, body: BODY } },
+  replace: { name: /(replace|rewrite|overwrite|set).*(content|page|body|markdown)/i, not: /row|github|file/i, need: { page: PAGE, body: BODY } },
+  attach: { name: /attach|upload/i, need: { page: PAGE, file: /^(file_?)?name$/i, data: /^(data|base64|bytes|content)$/i }, may: { mime: /mime|content_?type/i } },
+  db: { name: /(get|describe|read|retrieve).*(database|schema|table)/i, not: /row|query/i, need: { db: DB } },
+  rows: { name: /(query|list).*(database|rows?|table)/i, need: { db: DB }, may: { limit: /^(limit|page_?size)$/i } },
+  row: { name: /(add|create|insert|new).*(row|record)/i, not: /column/i, need: { db: DB, values: VALUES }, may: { body: BODY } },
+  rowEdit: { name: /(update|edit|set).*(row|record)/i, not: /column/i, need: { db: DB, row: /^(row|record|page)_?id$/i, values: VALUES } },
+}
+function pickUse(tools: Tool[], k: UseKind): Use | undefined {
+  const { name, not, need, may } = USES[k]
+  for (const t of tools) {
+    if (!name.test(t.name) || not?.test(t.name) || /delete|trash|remove/i.test(t.name)) continue
+    const props = Object.keys(t.inputSchema?.properties ?? {})
+    const args: Record<string, string> = {}
+    for (const [role, re] of Object.entries({ ...need, ...may }) as [string, RegExp][]) { const p = props.find((x) => re.test(x) && !Object.values(args).includes(x)); if (p) args[role] = p }
+    // 还要别的必填参数的，用不了
+    if (Object.keys(need).every((r) => args[r]) && (t.inputSchema?.required ?? []).every((r) => Object.values(args).includes(r))) return { name: t.name, args }
+  }
+}
+/** 用认出来的工具做一件事 */
+export async function use(s: Source, k: UseKind, v: Partial<Record<keyof Use['args'], unknown>>): Promise<string> {
+  const u = s.uses?.[k]
+  if (!u) throw new Error(`「${s.name}」不支持这样写，或授权时只给了只读权限`)
+  return call(s, u.name, Object.fromEntries((Object.entries(u.args) as [keyof Use['args'], string][]).flatMap(([role, p]) => (v[role] === undefined ? [] : [[p, v[role]]]))))
+}
+export interface Column { name: string; type: string; options?: string[] }
+/** 数据库有哪些列 */
+export async function columnsOf(s: Source, db: string): Promise<Column[]> {
+  const j = JSON.parse(await use(s, 'db', { db }))
+  return ((j.columns ?? j.properties ?? j.fields ?? []) as any[]).flatMap((c) => (c?.name ? [{ name: String(c.name), type: String(c.type ?? 'text'), ...(Array.isArray(c.options) ? { options: c.options.map((o: any) => String(o?.name ?? o)) } : {}) }] : []))
+}
+/** 数据库里的行，展开时才读 */
+export async function rowsOf(s: Source, db: IndexItem): Promise<IndexItem[]> {
+  return rows(await use(s, 'rows', { db: db.id, limit: 100 })).map((x) => ({ id: idOf(x), title: titleOf(x) || clean(Object.values(x.values ?? {}).find((y) => typeof y === 'string')) || '未命名', parent: db.id, space: db.space, kind: 'row' as const })).filter((x) => x.id)
+}
+/** 读一页的正文；服务在前面附了一段 JSON 说明的，分开来 */
+export async function readBody(s: Source, id: string, title: string): Promise<{ head: Record<string, any>; body: string }> {
+  const t = await read({ server: s, id, title, snippet: '' })
+  const end = t.startsWith('{') ? t.search(/\n}\s*(\n|$)/) : -1
+  if (end > 0) try { return { head: JSON.parse(t.slice(0, end + 2)), body: t.slice(end + 2).trim() } } catch { /* 就是正文 */ }
+  return { head: {}, body: t.trim() }
+}
+/** 页面在对方网站上的地址。服务没有给出时，只有认得的才拼得出来 */
+export const urlOf = (s: Source, id: string, said = '') => said.match(/https?:\/\/[^\s"')<>]+/)?.[0] ?? (id && s.spacesTool === 'list_spaces' && s.listTool === 'list_pages' ? `${new URL(s.url).origin}/page/${id}` : '')
+export const idIn = (said: string) => said.match(/"(?:id|pageId|page_id|rowId)"\s*:\s*"([^"]+)"/)?.[1] ?? ''
 
 export interface NewPage { title: string; markdown: string; url: string; space?: string; parent?: string }
 /** 按参数名对号入座；必填参数凑不齐返回 null，说明这个工具用不了 */
@@ -103,15 +156,14 @@ export function writeArgs(w: WriteTool, p: NewPage): Record<string, unknown> | n
 }
 
 /** 新建一个页面，返回它的地址（服务没有给出时为空） */
-export async function writePage(s: Source, p: NewPage): Promise<string> {
+export async function writePage(s: Source, p: NewPage): Promise<{ id: string; url: string }> {
   const tool = (s.writes ?? []).map((w) => ({ w, args: writeArgs(w, p) })).find((x) => x.args)
   if (!tool) throw new Error(`「${s.name}」没有可用的新建工具，或授权时只给了只读权限`)
   const text = await call(s, tool.w.name, tool.args)
-  const id = text.match(/"(?:id|pageId|page_id)"\s*:\s*"([^"]+)"/)?.[1]
-  const url = text.match(/https?:\/\/[^\s"')<>]+/)?.[0]
+  const id = idIn(text)
   const idx = await getIndex(s.id)
   if (id && idx) await saveIndex(s.id, { ...idx, items: [{ id, title: p.title, parent: p.parent, space: p.space }, ...idx.items] })
-  return url ?? (id && s.spacesTool === 'list_spaces' && s.listTool === 'list_pages' ? `${new URL(s.url).origin}/page/${id}` : '')
+  return { id, url: urlOf(s, id, text) }
 }
 
 /** 重新读一遍工具列表：权限变了、或是旧版本接入的 */
@@ -133,7 +185,7 @@ export async function buildIndex(s: Source, broad: string[]): Promise<SourceInde
   const add = (x: any, space?: string) => {
     const id = idOf(x)
     if (!id || items.has(id) || items.size >= MAX_ITEMS) return
-    items.set(id, { id, title: titleOf(x) || '未命名', parent: x.parentId ?? x.parent_id ?? undefined, space, sum: old.get(id)?.sum })
+    items.set(id, { id, title: titleOf(x) || '未命名', parent: x.parentId ?? x.parent_id ?? undefined, space, ...(/^(folder|database)$/.test(x.kind ?? x.type ?? '') ? { kind: x.kind ?? x.type } : {}), ...(typeof x.icon === 'string' && x.icon.length <= 8 ? { icon: x.icon } : {}), sum: old.get(id)?.sum })
   }
   if (s.listTool) {
     for (const sp of s.listArg ? spaces.slice(0, 20) : [undefined]) for (const x of rows(await call(s, s.listTool, sp ? { [s.listArg!]: sp.id } : {}).catch(() => ''))) add(x, sp?.id)

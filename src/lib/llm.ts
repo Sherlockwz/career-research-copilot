@@ -11,6 +11,8 @@ export interface Ask {
   images?: ImagePart[]
   maxTokens?: number
   signal?: AbortSignal
+  /** 模型写到哪了：已经写出的全部文字；还在思考时 text 为空 */
+  on?: (text: string) => void
   /** 测试连接时指定，平时用当前选中的模型 */
   using?: Endpoint
 }
@@ -52,7 +54,7 @@ async function post(url: string, init: RequestInit): Promise<Response> {
 const unsupported = new Map<string, Set<string>>()
 
 type Body = Record<string, unknown>
-const OPTIONAL = ['response_format', 'reasoning_effort', 'output_config', 'chat_template_kwargs', 'max_tokens'] as const
+const OPTIONAL = ['response_format', 'reasoning_effort', 'output_config', 'chat_template_kwargs', 'max_tokens', 'stream_options'] as const
 /** 抽取和匹配不需要长篇思考；自己部署的这几类模型默认会先想一大段，又慢又容易把输出挤断 */
 const THINKS = /qwen|qwq|glm|deepseek|hunyuan|minimax/i
 
@@ -63,9 +65,11 @@ function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
     const content = a.images?.length
       ? [...a.images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.data}` } })), { type: 'text', text: a.user }]
       : a.user
-    const b: Body = { model: e.model, messages: [{ role: 'system', content: a.system }, { role: 'user', content }], stream: false }
+    const b: Body = { model: e.model, messages: [{ role: 'system', content: a.system }, { role: 'user', content }], stream: !off.has('stream') }
+    if (b.stream && !off.has('stream_options')) b.stream_options = { include_usage: true }
     b[official || off.has('max_tokens') ? 'max_completion_tokens' : 'max_tokens'] = max
-    if (!off.has('response_format')) b.response_format = { type: 'json_object' }
+    // 自己部署的服务按 JSON 约束输出时常常很慢甚至卡住，格式由 parseJson 兜底
+    if (official && !off.has('response_format')) b.response_format = { type: 'json_object' }
     if (official && !off.has('reasoning_effort')) b.reasoning_effort = 'low'
     if (!official && THINKS.test(e.model) && !off.has('chat_template_kwargs')) b.chat_template_kwargs = { enable_thinking: false }
     return b
@@ -74,7 +78,7 @@ function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
     ? [...a.images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mime, data: i.data } })), { type: 'text', text: a.user }]
     : a.user
   // 系统提示词固定不变，标记缓存；抽取与匹配用低推理强度即可
-  const b: Body = { model: e.model, max_tokens: max, system: [{ type: 'text', text: a.system, cache_control: { type: 'ephemeral' } }], messages: [{ role: 'user', content }] }
+  const b: Body = { model: e.model, max_tokens: max, system: [{ type: 'text', text: a.system, cache_control: { type: 'ephemeral' } }], messages: [{ role: 'user', content }], stream: !off.has('stream') }
   if (e.model.startsWith('claude-') && !off.has('output_config')) b.output_config = { effort: 'low' }
   return b
 }
@@ -85,12 +89,59 @@ function unstream(raw: string): any {
   if (!parts.length) return null
   const pick = (k: 'content' | 'reasoning_content') => parts.map((p) => p.choices?.[0]?.delta?.[k] ?? p.choices?.[0]?.message?.[k] ?? '').join('')
   const text = pick('content') || parts.map((p) => p.delta?.text ?? '').join('')
-  const usage = parts.findLast((p) => p.usage)?.usage
+  const usage = Object.assign({}, ...parts.map((p) => p.message?.usage ?? {}), ...parts.map((p) => p.usage ?? {}))
+  const error = parts.find((p) => p.error)?.error
+  if (error && !text) return { error }
   return { usage, stop_reason: parts.findLast((p) => p.delta?.stop_reason)?.delta.stop_reason, content: [{ type: 'text', text }], choices: [{ finish_reason: parts.findLast((p) => p.choices?.[0]?.finish_reason)?.choices[0].finish_reason, message: { content: text, reasoning_content: pick('reasoning_content') } }] }
 }
 
+const FIRST = 240_000
+const IDLE = 75_000
+/** 小模型有时会陷在一句话里反复写，等不到结束 */
+function looping(t: string): boolean {
+  const tail = t.slice(-90)
+  return t.length > 1500 && tail.trim().length > 20 && t.slice(-1400).split(tail).length > 6
+}
+/** 一边收一边看：太久没有动静、或者一直在重复，就不再等 */
+async function receive(r: Response, a: Ask, stop: AbortController): Promise<string> {
+  if (!r.body) return r.text()
+  const reader = r.body.getReader()
+  const dec = new TextDecoder()
+  let raw = '', rest = '', text = ''
+  let begun = false
+  let checked = 0
+  let why: Error | undefined
+  for (;;) {
+    const t = setTimeout(() => { why = new Garbled(begun ? '模型写到一半没有动静了' : '等了四分钟，模型还没有开始回答'); stop.abort() }, begun ? IDLE : FIRST)
+    let got: ReadableStreamReadResult<Uint8Array>
+    try { got = await reader.read() } catch (e) {
+      if (why) throw why
+      if (a.signal?.aborted) throw e
+      throw new Garbled('和模型服务的连接断了')
+    } finally { clearTimeout(t) }
+    if (got.done) return raw + dec.decode()
+    const s = dec.decode(got.value, { stream: true })
+    raw += s
+    const lines = (rest + s).split('\n')
+    rest = lines.pop()!
+    for (const l of lines) if (l.startsWith('data:')) try {
+      const d = JSON.parse(l.slice(5))
+      const x = d.choices?.[0]?.delta?.content ?? d.delta?.text
+      if (x || d.choices?.[0]?.delta?.reasoning_content || d.choices?.[0]?.delta?.reasoning || d.delta?.thinking) begun = true
+      if (typeof x === 'string') text += x
+    } catch { /* [DONE] 等 */ }
+    if (begun) a.on?.(text)
+    if (text.length - checked > 400) { checked = text.length; if (looping(text)) { stop.abort(); throw new Garbled('模型一直在重复同一句话') } }
+  }
+}
+/** 服务没有报用量时估一个大概 */
+const guess = (s: string) => { const cjk = s.match(/[\u3400-\u9fff]/g)?.length ?? 0; return Math.round(cjk * 0.8 + (s.length - cjk) / 4) }
+
 /** 输出写到一半被截断 */
 export class Cut extends Error {}
+/** 模型看不了图片 */
+export class Blind extends Error {}
+const BLIND = '这个模型看不了图片，换一个能看图的模型再试'
 /** 返回的内容不成形，重试多半能好 */
 export class Garbled extends Error {}
 
@@ -105,9 +156,14 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
 
   let j: any
   for (let tries = 0; ; tries++) {
-    const r = await post(url, { method: 'POST', headers: headers(p, e.apiKey), body: JSON.stringify(buildBody(p, e, a, off)), signal: a.signal })
+    const stop = new AbortController()
+    const signal = a.signal ? AbortSignal.any([a.signal, stop.signal]) : stop.signal
+    // 有的服务要等模型读完全部内容才回应
+    let late = false
+    const t = setTimeout(() => { late = true; stop.abort() }, FIRST)
+    const r = await post(url, { method: 'POST', headers: headers(p, e.apiKey), body: JSON.stringify(buildBody(p, e, a, off)), signal }).catch((x) => { throw late ? new Error('等了四分钟，模型还没有开始回答') : x }).finally(() => clearTimeout(t))
     if (r.ok) {
-      const raw = await r.text()
+      const raw = await receive(r, a, stop)
       try { j = JSON.parse(raw) } catch { j = unstream(raw) }
       if (!j) throw /^\s*</.test(raw) ? new Error(`这个地址返回的是网页，不是模型接口（${url}）`) : new Garbled('模型服务返回的内容不完整')
       // 有的服务出错也回 200
@@ -115,15 +171,20 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
       break
     }
     const err = await explain(r, url) as Error & { status: number; detail: string }
+    const said = (k: string) => new RegExp(`\\b${k}\\b`).test(err.detail)
+    if ((err.status === 400 || err.status === 422) && !off.has('stream') && said('stream') && !said('stream_options')) { off.add('stream'); continue }
     const bad = OPTIONAL.find((k) => !off.has(k) && (err.detail.includes(k) || (k === 'output_config' && /effort/.test(err.detail))))
-    if ((err.status !== 400 && err.status !== 422) || !bad || tries >= 3) throw err
+    if (a.images?.length && err.status < 500 && /image|vision|multi-?modal|图片|视觉/i.test(err.detail)) throw new Blind(BLIND)
+    if ((err.status !== 400 && err.status !== 422) || !bad || tries >= 4) throw err
     off.add(bad)
   }
 
   const u = j.usage ?? {}
+  const wrote = p === 'openai' ? flat(j.choices?.[0]?.message?.content) : (j.content ?? []).map((b: { text?: string }) => b.text ?? '').join('')
   const cached = p === 'openai' ? u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0 : u.cache_read_input_tokens ?? 0
-  const input = p === 'openai' ? u.prompt_tokens ?? 0 : (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + cached
-  const output = (p === 'openai' ? u.completion_tokens : u.output_tokens) ?? 0
+  const input = p === 'openai' ? u.prompt_tokens ?? guess(a.system + a.user) + (a.images?.length ?? 0) * 1000 : (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + cached
+  const output = (p === 'openai' ? u.completion_tokens : u.output_tokens) ?? guess(wrote)
+  if (a.images?.length && !wrote && /image|vision/i.test(JSON.stringify(j.error ?? ''))) throw new Blind(BLIND)
   await addUsage({ at: Date.now(), task: a.task, model: e.model, target: a.target, input, cached, output })
 
   const stop = p === 'openai' ? j.choices?.[0]?.finish_reason : j.stop_reason
@@ -186,7 +247,7 @@ export async function askJson(a: Ask): Promise<any> {
     if (a.signal?.aborted || !(e instanceof Garbled || status >= 500)) throw e
     if (status) await wait(2000)
     try { return parseJson((await ask({ ...a, user: `${a.user}\n\n（只输出一个完整的 JSON 对象，不要解释，不要代码块）` })).text) } catch (e2) {
-      throw e2 instanceof Garbled ? new Error('模型连续两次没有按格式返回，换一个模型再试') : e2
+      throw e2 instanceof Garbled ? new Error(`${e2.message}，换一个模型再试`) : e2
     }
   }
 }

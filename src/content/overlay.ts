@@ -28,6 +28,12 @@ iframe { display: block; width: 100%; height: 100%; border: 0; border-radius: 16
 .grip.nw, .grip.se { width: 20px; height: 20px; cursor: nwse-resize; }
 .grip.ne, .grip.sw { width: 20px; height: 20px; cursor: nesw-resize; }
 .grip.nw { left: -6px; top: -6px; } .grip.ne { right: -6px; top: -6px; } .grip.sw { left: -6px; bottom: -6px; } .grip.se { right: -6px; bottom: -6px; }
+.shade { position: fixed; inset: 0; cursor: crosshair; background: rgba(16,20,40,.32); touch-action: none; }
+.shade i { position: absolute; border-radius: 2px; box-shadow: 0 0 0 1.5px #fff, 0 0 0 100vmax rgba(16,20,40,.32); }
+.shade.on { background: none; }
+.shade span { position: absolute; left: 50%; top: 22px; transform: translateX(-50%); padding: 9px 16px; border-radius: 10px; background: #14182b; color: #fff; font: 500 13.5px/1.4 -apple-system, "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+.shade.on span { display: none; }
+.off { visibility: hidden; }
 .move { position: absolute; left: 6px; right: 92px; top: 4px; height: 46px; cursor: grab; touch-action: none; }
 .move.back { left: 48px; }
 .drag .move { cursor: grabbing; }
@@ -282,6 +288,39 @@ export function startOverlay(): void {
   addEventListener('resize', dock)
   addEventListener('pointerdown', (e) => { if (near && !box.hidden && e.target !== host) close() }, true)
 
+  /** 截图：自己的按钮和窗口先藏起来，用户框一块。返回框的位置，没框就是整个可见区域 */
+  function snip(): Promise<{ x: number; y: number; w: number; h: number; vw: number } | null> {
+    return new Promise((done) => {
+      const shade = document.createElement('div')
+      shade.className = 'shade'
+      const tip = document.createElement('span')
+      tip.textContent = '框选一块，单击截整屏，Esc 取消'
+      const cut = document.createElement('i')
+      const veil = (on: boolean) => { for (const el of root.children) if (el !== shade) el.classList.toggle('off', on) }
+      unveil = () => veil(false)
+      veil(true)
+      shade.append(tip)
+      root.append(shade)
+      let from: [number, number] | null = null
+      const rect = (e: PointerEvent) => { const [x0, y0] = from!; const [x1, y1] = [between(e.clientX, 0, innerWidth), between(e.clientY, 0, innerHeight)]; return { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) } }
+      const end = (r: { x: number; y: number; w: number; h: number } | null) => {
+        removeEventListener('keydown', esc, true)
+        shade.remove()
+        if (!r) { veil(false); return done(null) }
+        // 等遮罩真正从屏幕上消失再截
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done({ ...r, vw: innerWidth }), 40)))
+      }
+      const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); end(null) } }
+      addEventListener('keydown', esc, true)
+      shade.addEventListener('pointerdown', (e) => { if (!e.isTrusted || e.button) return; e.preventDefault(); from = [e.clientX, e.clientY]; shade.setPointerCapture(e.pointerId) })
+      shade.addEventListener('pointermove', (e) => { if (!from) return; const r = rect(e); if (r.w + r.h < 6) return; if (!cut.isConnected) { shade.append(cut); shade.classList.add('on') } Object.assign(cut.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` }) })
+      shade.addEventListener('pointerup', (e) => { if (!from) return; const r = rect(e); end(r.w < 8 || r.h < 8 ? { x: 0, y: 0, w: innerWidth, h: innerHeight } : r) })
+      // 焦点还在小窗里时按不到 Esc
+      window.focus()
+    })
+  }
+  let unveil = () => {}
+
   chrome.runtime.onMessage.addListener((m, _s, reply) => {
     switch (m.type) {
       case 'mount': {
@@ -304,6 +343,8 @@ export function startOverlay(): void {
         reply(alive)
         return
       }
+      case 'snip': void snip().then(reply); return true
+      case 'snipped': unveil(); return
       case 'ready': box.style.opacity = '1'; return
       case 'close': close(); return
       // 左上角有返回按钮时让开

@@ -1,15 +1,15 @@
-// 右侧固定的 AI 面板。中间一张卡片对应一个来源（一份文件、一句话、一个连接器），从读取、提问到改动都在同一张卡片里走完；底部是输入框，位置不变。
-import { useEffect, useRef, useState } from 'react'
+// 右侧固定的 AI 面板，一来一回像对话：你给文件或说一句，下面接着是它的进度、提问和改动。每件事各自进行、各自能停，输入框一直可用。
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { Ask, Change, Doc, From, Source, Vault } from '../lib/types.ts'
 import { deleteDoc, updateDoc, updateVault } from '../lib/db.ts'
 import { acceptHeld, addFiles, answerAsks, confirmDocs, moveHeld, refuseHeld, say, textFile } from '../lib/ingest.ts'
+import { dropJob, jobs, onJobs, startJob, type Hand, type Job } from '../lib/jobs.ts'
 import { accept, blocks, live, reject, type Answer, type Block } from '../lib/review.ts'
 import { gather, named } from '../lib/sources.ts'
 import { getDraft, setActiveVault, setDraft } from '../lib/store.ts'
 import { fieldName, owner } from '../lib/vault.ts'
-import { Flow, Icon, sure, toast, useLater } from '../ui/kit.tsx'
+import { Flow, Icon, msg, sure, toast, useLater } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
-import type { Act } from './Dossier.tsx'
 
 export const size = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 
@@ -25,10 +25,10 @@ export async function decide(vault: Vault, ids: string[], ok: boolean) {
 
 interface Q { id: string; q: string; from: string; options: string[]; multi?: boolean; about?: string; write: boolean; doc?: Doc; ask?: Ask }
 const SKIP = '跳过这个问题'
-/** 本页面已经开始解析的文件由上层跟踪，其余处于 parsing 的是上次中断的 */
-interface Props { vault: Vault; docs: Doc[]; sources: Source[]; ready: boolean; act: Act; started: Set<string>; parse: (id: string) => void; onTidy: (id: string) => void; onJump: (group: string, key?: string) => void; connect: (address: string, token: string) => Promise<void> }
+export const useJobs = () => useSyncExternalStore(onJobs, jobs)
+interface Props { vault: Vault; docs: Doc[]; sources: Source[]; ready: boolean; parse: (d: Doc) => void; onTidy: (id: string) => void; onJump: (group: string, key?: string) => void; connect: (address: string, token: string) => Promise<boolean> }
 
-export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy, onJump, connect }: Props) {
+export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, connect }: Props) {
   const [text, setText] = useState('')
   const [over, setOver] = useState(false)
   const [answers, setAnswers] = useState<Record<string, Omit<Answer, 'id'>>>({})
@@ -37,50 +37,52 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
   useEffect(() => { void getDraft(vault.id).then((x) => x && setText((t) => t || x)) }, [vault.id])
   const type = (x: string) => { setText(x); later.set(x) }
 
-  const staged = docs.filter((d) => d.status === 'staged').sort((a, b) => a.createdAt - b.createdAt)
+  const work = useJobs()
+  const staged = docs.filter((d) => d.status === 'staged' && !work.some((j) => j.id === `doc:${d.id}` && !j.end)).sort((a, b) => a.createdAt - b.createdAt)
   const changes = live(vault)
-  const cards = trays(vault, docs)
+  const turns = turnsOf(vault, docs, work)
   const feed = useRef<HTMLDivElement>(null)
-  // 新来的卡片在最下面，挨着输入框
-  const last = cards.at(-1)?.id
+  // 新来的在最下面，挨着输入框
+  const last = turns.at(-1)?.id
   const had = useRef(last)
   useEffect(() => { if (last && last !== had.current) setTimeout(() => feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: 'smooth' }), 240); had.current = last }, [last])
   const files = async (fs: File[]) => {
     if (!fs.length) return
-    const { skipped } = await addFiles(vault.id, fs)
-    if (skipped.length) toast({ bad: true, text: skipped.join('；') })
+    try {
+      const { skipped } = await addFiles(vault.id, fs)
+      if (skipped.length) toast({ bad: true, text: skipped.join('；') })
+    } catch (e) { toast({ bad: true, text: `没有收下文件：${msg(e)}` }) }
   }
-  const look = (t: string) => async (queries: string[]) => {
+  const look = (t: string, h: Hand) => async (queries: string[]) => {
     if (!sources.length) return null
-    act.step('正在连接器中查找')
+    h.step('正在连接器中查找')
     const got = await gather(named(sources, t), queries, 1500)
-    act.step('正在整理')
+    h.step('正在整理')
     return got
   }
   const told = (r: { made: number; asked: number; reply: string }) => (r.made || r.asked ? '' : r.reply || '没有需要更新的内容')
+  // 说出去的话立刻变成一条，输入框马上空出来；没做成就把话还给输入框
   const submit = () => {
     const t = text.trim()
-    if ((!t && !staged.length) || act.busy) return
-    // 有待处理的文件时，框里的话就是对这批文件的说明
-    if (staged.length) return void act.run('正在整理', async () => { await confirmDocs(staged.map((d) => d.id), t); type(''); return '' })
+    if (!t && !staged.length) return
+    const back = (ok: boolean) => { if (!ok) setText((x) => { if (x) return x; later.set(t); return t }) }
+    if (staged.length) { type(''); return void confirmDocs(staged.map((d) => d.id), t).catch((e) => { back(false); toast({ bad: true, text: msg(e) }) }) }
     const link = t.match(/^((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]\S*)?|https?:\/\/\S+)(?:\s+(\S{8,}))?$/)
-    if (link) return void connect(link[1], link[2] ?? '').then(() => type(''), () => {})
-    if (!ready) return act.tell('先在上面选一个模型', true)
-    void act.run('正在整理', async () => {
-      if (t.length > 400) {
-        const { ids, skipped } = await addFiles(vault.id, [textFile(t)])
-        await confirmDocs(ids)
-        type('')
-        return skipped.join('；')
-      }
-      const r = await say(vault.id, t, { kind: 'say', name: '你的描述', at: Date.now() }, look(t))
-      type('')
-      return told(r)
-    })
+    if (link) { type(''); return void connect(link[1], link[2] ?? '').then(back) }
+    if (!ready) return toast({ bad: true, text: '先选一个模型' })
+    type('')
+    if (t.length > 400) return void (async () => {
+      const { ids, skipped } = await addFiles(vault.id, [textFile(t)])
+      await confirmDocs(ids)
+      if (skipped.length) toast(skipped.join('；'))
+    })()
+    const at = Date.now()
+    // 改资料要一句一句来，后一句能看到前一句的结果
+    void startJob({ id: `say:${at}`, vaultId: vault.id, name: t, icon: 'user', lane: `edit:${vault.id}`, step: '正在整理' }, async (h) => told(await say(vault.id, t, { kind: 'say', name: t.slice(0, 60), at }, look(t, h), t, h.signal))).then(back)
   }
 
   const answered = (c: Q) => { const a = answers[c.id]; return !!a && (a.picks.length > 0 || !!a.text.trim()) }
-  const send = (filled: Q[]) => void act.run('正在处理你的回答', async () => {
+  const send = (t: Turn, filled: Q[]) => void startJob({ id: t.id, vaultId: vault.id, name: t.name, icon: t.icon, lane: `edit:${vault.id}`, step: '正在处理回答' }, async (h) => {
     const asks: Answer[] = []
     for (const c of filled) {
       const a = answers[c.id]
@@ -92,10 +94,10 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
       else asks.push({ id: c.id, ...a })
     }
     const open = asks.some((a) => { const q = vault.asks?.find((x) => x.id === a.id); return q && !q.fix && !q.hold })
-    if (open && !ready) throw new Error('先在上面选一个模型，回答要交给它更新资料')
-    const r = asks.length ? await answerAsks(vault.id, asks, look('')) : null
+    if (open && !ready) throw new Error('先选一个模型，回答要交给它更新资料')
+    const r = asks.length ? await answerAsks(vault.id, asks, look('', h), h.signal) : null
     setAnswers((x) => Object.fromEntries(Object.entries(x).filter(([id]) => !filled.some((c) => c.id === id))))
-    return r && (r.made || r.asked || r.reply) ? told(r) : `已处理 ${filled.length} 个回答`
+    if (r && !r.made && !r.asked && r.reply) toast(r.reply)
   })
 
   // 整个页面都能接文件
@@ -109,43 +111,42 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
     return () => { removeEventListener('dragover', on); removeEventListener('dragleave', off); removeEventListener('drop', got) }
   }, [])
 
-  const reading = docs.filter((d) => started.has(d.id) && (d.status === 'parsing' || (d.status === 'pending' && ready)))
-  const status = act.busy || (reading.length > 1 ? `正在阅读 ${reading.length} 份文件` : reading.length ? `正在阅读 ${reading[0].name}` : '')
   return (
     <aside className="dock" aria-label="AI 整理">
-      <header><h2>AI 整理</h2><ModelPicker /></header>
-      <div className={`feed ${over ? 'over' : ''} ${cards.length ? '' : 'empty'}`} ref={feed}>
-        {!cards.length && <button className="dropin" onClick={() => pick.current?.click()}><Icon n="file" /><b>{over ? '松手就收下' : '拖入或选择文件'}</b></button>}
-        <Flow items={cards} id={(t) => t.id}>{(t) => {
-          const doc = t.doc && QUEUED.includes(t.doc.status) ? t.doc : undefined
+      <header><h2>AI 整理</h2>
+        {changes.length > 0 && <div className="row"><button className="btn slim plain" aria-label="全部拒绝" onClick={async () => { if (await sure({ title: `拒绝全部 ${changes.length} 处改动？`, body: '资料会还原成改动之前的样子。', action: '全部拒绝' })) await decide(vault, changes.map((c) => c.id), false) }}>全部拒绝</button>
+          <button className="btn main slim" aria-label="全部接受" onClick={() => void decide(vault, changes.map((c) => c.id), true)}>全部接受 {changes.length}</button></div>}
+      </header>
+      <div className={`feed ${over ? 'over' : ''}`} ref={feed}>
+        {!turns.length && <button className="dropin" onClick={() => pick.current?.click()}><span><Icon n="file" /></span><b>{over ? '松手就收下' : '拖入或选择文件'}</b></button>}
+        <Flow items={turns} id={(t) => t.id}>{(t) => {
+          const { job } = t
+          const busy = !!job && !job.end
           const ids = t.blocks.flatMap((b) => b.changes.map((c) => c.id))
           const filled = t.asks.filter(answered)
           return (
-            <article className="tray" aria-label={t.name}>
-              <header><Icon n={t.icon} /><b className="clip" title={t.name}>{t.name}</b><small className="dim">{doc ? size(doc.size) : ''}</small>
-                {doc && <button className="icon" title="移走" aria-label={`移走 ${doc.name}`} disabled={doc.status === 'parsing' && started.has(doc.id)} onClick={() => void deleteDoc(doc.id)}><Icon n="x" /></button>}</header>
-              {doc && <FileState d={doc} ready={ready} on={started.has(doc.id)} retry={() => parse(doc.id)} />}
-              {t.asks.map((c) => <Question key={c.id} c={c} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />)}
-              {t.asks.length > 0 && <footer><span className="grow dim small">{t.asks.length > 1 ? `${filled.length} / ${t.asks.length}` : ''}</span><button className="btn main slim" disabled={!filled.length || !!act.busy} onClick={() => send(filled)}>提交回答</button></footer>}
-              {t.blocks.map((b) => <Diff key={b.id} b={b} vault={vault} jump={onJump} />)}
-              {t.blocks.length > 1 && <footer><span className="grow dim small">{ids.length} 处改动</span><button className="link danger" onClick={() => void decide(vault, ids, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, ids, true)}>接受</button></footer>}
+            <article className="turn" aria-label={t.name}>
+              {t.doc?.status === 'staged' && !busy ? <Staged d={t.doc} /> : <>
+                <p className={`mine ${t.icon === 'user' ? 'said' : ''}`} title={t.name}>{t.icon !== 'user' && <Icon n={t.icon} />}<span>{t.name}</span></p>
+                {(t.doc || job || t.asks.length > 0 || t.blocks.length > 0) && <div className="reply">
+                  <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} />
+                  {t.asks.map((c) => <Question key={c.id} c={c} off={busy} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />)}
+                  {t.asks.length > 0 && <footer><button className="btn main slim" disabled={!filled.length || busy} onClick={() => send(t, filled)}>提交回答{t.asks.length > 1 ? ` ${filled.length}/${t.asks.length}` : ''}</button></footer>}
+                  {t.blocks.length > 0 && <div className="diffs">{t.blocks.map((b) => <Diff key={b.id} b={b} vault={vault} jump={onJump} />)}
+                    {t.blocks.length > 1 && <footer><span className="grow dim small">{ids.length} 处改动</span><button className="link danger" onClick={() => void decide(vault, ids, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, ids, true)}>接受</button></footer>}</div>}
+                </div>}
+              </>}
             </article>
           )
         }}</Flow>
       </div>
-      <div className="dock-bar">
-        <p className={`small ${act.note?.bad && !status ? 'bad' : 'dim'}`} role="status" title={status || act.note?.text}>
-          {status ? <><span className="spin" /><span className="clamp">{status}</span></> : act.note && <><span className="clamp">{act.note.text}</span>{act.note.tidy && <button className="link" onClick={() => onTidy(act.note!.tidy!)}>现在整理</button>}</>}
-        </p>
-        {changes.length > 0 && <><button className="btn slim" aria-label="全部拒绝" onClick={async () => { if (await sure({ title: `拒绝全部 ${changes.length} 处改动？`, body: '资料会还原成改动之前的样子。', action: '全部拒绝' })) await decide(vault, changes.map((c) => c.id), false) }}>全部拒绝</button>
-          <button className="btn main slim" aria-label="全部接受" onClick={() => void decide(vault, changes.map((c) => c.id), true)}>全部接受 {changes.length}</button></>}
-      </div>
       <div className={`write ${over ? 'over' : ''}`}>
-        <textarea aria-label="添加资料" value={text} disabled={!!act.busy} onChange={(e) => type(e.target.value)} onBlur={later.flush}
-          placeholder={staged.length ? '补充说明' : '说点什么，或拖入文件'}
+        <textarea aria-label="添加资料" value={text} onChange={(e) => type(e.target.value)} onBlur={later.flush}
+          placeholder={staged.length ? '备注' : '说点什么'}
           onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); void files([...e.clipboardData.files]) } }}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }} />
-        <div className="row"><button className="icon" title="选文件" aria-label="选文件" onClick={() => pick.current?.click()}><Icon n="clip" /></button><span className="grow" /><button className="btn main slim" disabled={(!text.trim() && !staged.length) || !!act.busy} onClick={submit}>{staged.length ? `整理 ${staged.length} 份` : '整理'}</button></div>
+        <div className="row"><button className="icon" title="选文件" aria-label="选文件" onClick={() => pick.current?.click()}><Icon n="plus" /></button><ModelPicker /><span className="grow" />
+          <button className="btn main send" aria-label={staged.length ? `整理 ${staged.length} 份` : '整理'} title={staged.length ? `整理 ${staged.length} 份` : '整理'} disabled={!text.trim() && !staged.length} onClick={submit}>{staged.length > 0 && <span>整理 {staged.length} 份</span>}<Icon n="up" /></button></div>
         <input ref={pick} type="file" multiple hidden onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ''; void files(fs) }} />
       </div>
     </aside>
@@ -153,11 +154,11 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
 }
 
 const QUEUED: Doc['status'][] = ['staged', 'pending', 'parsing', 'error']
-/** 一张卡片：同一个来源的文件、问题和改动 */
-interface Tray { id: string; name: string; icon: string; at: number; doc?: Doc; asks: Q[]; blocks: Block[] }
-function trays(vault: Vault, docs: Doc[]): Tray[] {
-  const by = new Map<string, Tray>()
-  const at = (f: From): Tray => {
+/** 一来一回：你给的文件或说的话，接着是它的进度、提问和改动 */
+interface Turn { id: string; name: string; icon: string; at: number; doc?: Doc; job?: Job; asks: Q[]; blocks: Block[] }
+function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
+  const by = new Map<string, Turn>()
+  const at = (f: From): Turn => {
     const id = f.kind === 'say' ? `say:${f.at}` : `${f.kind}:${f.id ?? f.name}`
     const t = by.get(id) ?? { id, name: f.name, icon: f.kind === 'doc' ? 'file' : f.kind === 'conn' ? 'plug' : f.kind === 'page' ? 'globe' : 'user', at: f.at, asks: [], blocks: [] }
     by.set(id, t)
@@ -167,40 +168,59 @@ function trays(vault: Vault, docs: Doc[]): Tray[] {
     const other = d.held?.groups.find((g) => g.type === 'basic')?.fields.name
     if (!QUEUED.includes(d.status) && !other) continue
     const t = at({ kind: 'doc', id: d.id, name: d.name, at: d.createdAt })
-    t.doc = d
+    if (QUEUED.includes(d.status)) t.doc = d
     if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${owner(vault).name}」。怎么处理？`, options: ['是同一个，存进来', `放到「${other}」名下`, '内容不要'] })
   }
   for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: a.fix || a.hold ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold })
   for (const b of blocks(vault)) at(b.from).blocks.push(b)
+  for (const j of work) if (j.vaultId === vault.id) {
+    const t = by.get(j.id) ?? { id: j.id, name: j.name, icon: j.icon, at: j.at, asks: [], blocks: [] }
+    by.set(j.id, { ...t, job: j, ...(t.icon === 'user' ? { name: j.name } : {}) })
+  }
   return [...by.values()].sort((a, b) => a.at - b.at)
 }
 
-/** 文件还没读完时的那一行，从放进来到读完高度不变 */
-function FileState({ d, ready, on, retry }: { d: Doc; ready: boolean; on: boolean; retry: () => void }) {
+/** 还没开始整理的文件：备注和要不要留原件 */
+function Staged({ d }: { d: Doc }) {
   const [v, set] = useState(d.remark ?? '')
   // 先在界面上变，再存
   const [keep, setKeep] = useState(!d.once)
   useEffect(() => setKeep(!d.once), [d.once])
   const later = useLater((x) => void updateDoc(d.id, (y) => { y.remark = x || undefined }).catch(() => {}))
-  const broken = d.status === 'error' || (d.status === 'parsing' && !on)
   return (
-    <div className="stage">
-      {d.status === 'staged' ? <><input aria-label={`${d.name} 的备注`} value={v} placeholder="备注" onChange={(e) => { set(e.target.value); later.set(e.target.value) }} onBlur={later.flush} />
-        <label className="check"><input type="checkbox" checked={keep} onChange={(e) => { const once = !e.target.checked; setKeep(!once); void updateDoc(d.id, (x) => { x.once = once }) }} />留原件</label></>
-        : broken ? <><span className="bad clip small grow" title={d.error}>{d.error ?? '上次没有读完'}</span><button className="link small" disabled={!ready} onClick={retry}>重试</button></>
-          : <span className="row dim small">{ready ? <><span className="spin" />正在阅读</> : '选好模型后自动开始'}</span>}
+    <div className="staged">
+      <header><Icon n="file" /><b className="clip" title={d.name}>{d.name}</b><small className="dim">{size(d.size)}</small><button className="icon" title="移走" aria-label={`移走 ${d.name}`} onClick={() => void deleteDoc(d.id)}><Icon n="x" /></button></header>
+      <div><input aria-label={`${d.name} 的备注`} value={v} placeholder="备注" onChange={(e) => { set(e.target.value); later.set(e.target.value) }} onBlur={later.flush} />
+        <label className="check"><input type="checkbox" checked={keep} onChange={(e) => { const once = !e.target.checked; setKeep(!once); void updateDoc(d.id, (x) => { x.once = once }) }} />留原件</label></div>
     </div>
   )
 }
 
-function Question({ c, a, set }: { c: Q; a: Omit<Answer, 'id'>; set: (a: Omit<Answer, 'id'>) => void }) {
+/** 进行中的一行：做到哪了、用了多久、停止。高度不变，内容在里面更新 */
+function State({ d, job, ready, retry, onTidy }: { d?: Doc; job?: Job; ready: boolean; retry: () => void; onTidy: (id: string) => void }) {
+  const [, tick] = useState(0)
+  const on = !!job && !job.end
+  useEffect(() => { if (!on) return; const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t) }, [on])
+  if (on) {
+    const s = Math.floor((Date.now() - job.at) / 1000)
+    return <p className="state" role="status"><span className="spin" /><span className="clip grow" title={job.step}>{job.waiting ? '排队中' : job.step || '正在阅读'}</span>{!job.waiting && s > 2 && <time>{s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`}</time>}<button className="link" aria-label={`停止 ${job.name}`} onClick={job.stop}>停止</button></p>
+  }
+  if (d) {
+    const wait = d.status === 'pending' && !ready
+    return <p className="state"><span className={`grow ${wait ? 'dim' : 'bad'}`}>{wait ? '选好模型后自动开始' : d.status === 'error' ? d.error : d.status === 'pending' ? '等待开始' : '上次没有读完'}</span>{!wait && <button className="link" onClick={retry}>重试</button>}<button className="icon" title="移走" aria-label={`移走 ${d.name}`} onClick={() => void deleteDoc(d.id)}><Icon n="x" /></button></p>
+  }
+  if (!job?.end) return null
+  return <p className={`state ${job.end.bad ? 'bad' : ''}`} role="status"><span className="grow">{job.end.text}</span>{job.end.tidy && <button className="link" onClick={() => { dropJob(job.id); onTidy(job.end!.tidy!) }}>现在整理</button>}<button className="icon" title="知道了" aria-label={`关闭 ${job.name}`} onClick={() => dropJob(job.id)}><Icon n="x" /></button></p>
+}
+
+function Question({ c, a, set, off }: { c: Q; off: boolean; a: Omit<Answer, 'id'>; set: (a: Omit<Answer, 'id'>) => void }) {
   const toggle = (i: number) => {
     const skip = c.options[i] === SKIP
     if (!c.multi || skip) return set({ picks: [i], text: skip ? '' : a.text })
     set({ ...a, picks: a.picks.includes(i) ? a.picks.filter((x) => x !== i) : [...a.picks.filter((x) => c.options[x] !== SKIP), i] })
   }
   return (
-    <fieldset className="ask">
+    <fieldset className="ask" disabled={off}>
       <legend>{c.q}</legend>
       {c.about && <blockquote className="small">{c.about}</blockquote>}
       {c.options.map((o, i) => <label key={i}><input type={c.multi ? 'checkbox' : 'radio'} name={c.id} checked={a.picks.includes(i)} onChange={() => toggle(i)} /><span>{o}</span></label>)}

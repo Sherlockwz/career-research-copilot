@@ -1,11 +1,11 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
-import type { FillPlan, GroupType, PageField, Vault } from './types.ts'
+import type { Adder, FillPlan, Group, GroupType, PageField, Vault } from './types.ts'
 import { conceptsFor, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
-import { fieldLang, hasCjk, needsZh, pageLang, toChinese, toEnglish, unread } from './lang.ts'
-import { datePart, formatDate, matchOption, norm, regions } from './text.ts'
+import { fieldLang, hasCjk, needsZh, pageLang, toChinese, toEnglish, unread, type Lang } from './lang.ts'
+import { datePart, formatDate, matchOption, norm, placeOf, provinceNames, provinceOf, regions } from './text.ts'
 import { basicOf, groupsOf, resolveRef, variant } from './vault.ts'
 
-export interface MemoryItem { ref: string; at: number; by: 'user' | 'ai'; rev?: string }
+export interface MemoryItem { ref: string; at: number; by: 'user' | 'ai'; rev?: string; /** 用户在这个框里亲手写的是哪种语言，和页面的语言不同时才记 */ lang?: Lang }
 export type SiteMemory = Record<string, MemoryItem>
 
 export interface MatchResult {
@@ -16,6 +16,8 @@ export interface MatchResult {
   missing: { field: PageField; what: string; ref?: string; /** 模型已经看过，资料没变就不再问 */ asked?: boolean; /** 不够好、但可以让用户决定要不要用的内容 */ maybe?: string }[]
   /** 资料里有，但要先翻译成页面的语言 */
   foreign: { field: PageField; ref: string; value: string }[]
+  /** 能添加多段的区块：现在有几段、资料里还有几段可填 */
+  entries: Map<GroupType, { have: number; want: number }>
 }
 
 const words = (s: string) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_\-.[\]]+/g, ' ').toLowerCase().trim()
@@ -55,7 +57,7 @@ export function vague(f: PageField, value: string): boolean {
   // 只写着「地址」的单行框，填个省市也说得过去；和省市下拉框排在一起、或标明详细的，就必须是门牌街道
   if (!/详细|具体|门牌|街道|detail|street|address line/i.test(label) && !/^\s*(address|地址)\s*$/i.test(label)) return false
   if (/\d/.test(value)) return false
-  if (!hasCjk(value)) return value.split(/[\s,]+/).filter(Boolean).length <= 3
+  if (!hasCjk(value)) return value.split(/[\s,]+/).filter(Boolean).length <= 3 || !placeOf(value).rest
   return value.replace(/^(中国|中华人民共和国)/, '').replace(regions(value).join(''), '').replace(/[\s,，/]/g, '').length < 4
 }
 
@@ -129,32 +131,70 @@ export function adapt(f: PageField, value: string): string | null {
 export type Level = 'country' | 'province' | 'city' | '区县' | '街道'
 const LEVELS: Level[] = ['country', 'province', 'city', '区县', '街道']
 export const LEVEL_NAME: Record<Level, string> = { country: '国家', province: '省', city: '市', 区县: '区县', 街道: '街道' }
-const PROVINCE = /^(北京|上海|天津|重庆)市?$|省$|(自治区|特别行政区)$/
+const isChina = (s: string) => matchOption([s], '中国') === 0
 export function levels(fields: PageField[]): Map<string, Level> {
   const out = new Map<string, Level>()
   for (let i = 0; i < fields.length;) {
     let j = i
     while (j < fields.length && (fields[j].kind === 'select' || fields[j].kind === 'combo') && fields[j].label === fields[i].label && fields[j].section === fields[i].section) j++
     const row = fields.slice(i, j)
-    const p = row.length > 1 ? row.findIndex((f) => f.options.filter((o) => PROVINCE.test(o.trim())).length >= 3 || PROVINCE.test(f.value)) : -1
+    // 后面几级常要等上一级选好才有选项，所以有一级认得出来，整排就都定下来了
+    let p = row.length > 1 ? row.findIndex((f) => f.options.filter((o) => provinceOf(o)).length >= 3 || !!provinceOf(f.value)) : -1
+    if (p < 0 && row.length > 1) { const c = row.findIndex((f) => isChina(f.value) || (f.options.length >= 3 && f.options.some(isChina))); if (c >= 0) p = c + 1 }
     if (p >= 0) row.forEach((f, k) => { const l = LEVELS[k - p + 1]; if (l) out.set(f.id, l) })
     i = Math.max(j, i + 1)
   }
   return out
 }
 
-export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[] = []): MatchResult {
-  const out: MatchResult = { plans: [], unresolved: [], missing: [], foreign: [] }
+/** 几个下拉框共用一个标签、又认不出是省市的：第几个。存资料时靠它分开，不会互相覆盖 */
+export function twins(fields: PageField[]): Map<string, number> {
+  const out = new Map<string, number>()
+  for (let i = 0; i < fields.length;) {
+    let j = i
+    while (j < fields.length && PICKERS.has(fields[j].kind) && fields[j].label === fields[i].label && fields[j].section === fields[i].section) j++
+    if (j - i > 1) fields.slice(i, j).forEach((f, k) => out.set(f.id, k + 1))
+    i = Math.max(j, i + 1)
+  }
+  return out
+}
+const PICKERS = new Set(['select', 'combo'])
+
+/** 共用标签的几个框各叫什么：省市区、年月日，认不出的写第几个 */
+export function stepNames(fields: PageField[]): Map<string, string> {
+  const steps = levels(fields)
+  const part = (f: PageField) => { const p = ['2020-11-25'].map((d) => datePart(d, f.options))[0]; return p === '2020' ? '年' : p === '11' ? '月' : p === '25' ? '日' : '' }
+  const at = new Map(fields.map((f) => [f.id, f]))
+  return new Map([...twins(fields)].map(([id, n]) => [id, (steps.has(id) && LEVEL_NAME[steps.get(id)!]) || part(at.get(id)!) || `第 ${n} 个`]))
+}
+
+/** 资料里写着的某一级地名的各种写法；born 为籍贯、户口所在地那一项的键 */
+export function placeNames(vault: Vault, step: Level, born = ''): string[] {
+  const g = vault.groups.find((x) => x.type === 'basic')
+  const at = (k: string) => [g?.fields[k], g?.alt?.[k]].filter((x): x is string => !!x?.trim())
+  const places = at(born || 'address').map(placeOf)
+  const part = { country: 'country', province: 'province', city: 'city', 区县: 'district', 街道: 'street' }[step] as keyof (typeof places)[0]
+  const out = [...(born ? [] : at(step)), ...places.flatMap((x) => (x[part] ? [x[part]!] : []))]
+  if (step === 'country' && !out.length && !born && at('province').some((x) => provinceOf(x))) out.push('中国')
+  if (step === 'city' && !out.length) out.push(...placeNames(vault, 'province', born).filter((x) => /^(北京|上海|天津|重庆)/.test(provinceOf(x) || x)))
+  return [...new Set(step === 'province' ? out.flatMap((x) => [x, ...provinceNames(x)]) : out)]
+}
+
+export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[] = [], adders: Adder[] = []): MatchResult {
+  const out: MatchResult = { plans: [], unresolved: [], missing: [], foreign: [], entries: new Map() }
   const lang = pageLang(fields)
   const steps = levels(fields)
   const sigs = signatures(fields)
   const org = vault.kind === 'org'
   const concepts = conceptsFor(vault.kind)
   const qualified = org ? QUALIFIED_ORG : QUALIFIED
-  const sections = new Set(fields.map((f) => sectionType(f.section)))
+  const sections = new Set([...fields.map((f) => sectionType(f.section)), ...adders.map((a) => a.type)])
   const basic = basicOf(vault)
   const custom = new Map<string, string>()
   for (const k of Object.keys(basic)) if (basic[k].trim() && !concepts.some((c) => c.type === 'basic' && c.key === k)) custom.set(norm(k), `basic.${k}`)
+  const base = vault.groups.find((g) => g.type === 'basic')
+  for (const [k, name] of Object.entries(base?.names ?? {})) if (basic[k]?.trim()) custom.set(norm(name), `basic.${k}`)
+  for (const [k, to] of Object.entries(base?.aka ?? {})) if (basic[to]?.trim()) custom.set(norm(k), `basic.${to}`)
   groupsOf(vault, 'qa').forEach((g, i) => g.fields.answer?.trim() && custom.set(norm(g.fields.question ?? ''), `qa.${i}.answer`))
   custom.delete('')
 
@@ -169,32 +209,51 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     return alt && !sections.has(alt) && groupsOf(vault, alt).length ? alt : type
   }
 
+  /** 已经在页面上保存成文字的几段不再填，剩下的按顺序来 */
+  const left = new Map<GroupType, number[]>()
+  const leftOf = (type: GroupType, from: GroupType): number[] => {
+    let x = left.get(type)
+    if (!x) {
+      const text = norm(adders.find((a) => a.type === type)?.text ?? '')
+      const name = (g: Group) => [g.fields, g.alt ?? {}].map((f) => norm(f.school || f.organization || f.title || f.language || f.name || '')).filter((n) => n.length >= 2)
+      x = groupsOf(vault, from).flatMap((g, i) => (text && name(g).some((n) => text.includes(n)) ? [] : [i]))
+      left.set(type, x)
+    }
+    return x
+  }
+
   /** 省市区下拉：几个框常共用「详细地址」一个标签，看选项里有哪一级 */
   const region = (f: PageField, ref: string): boolean => {
     if (org || (f.kind !== 'select' && f.kind !== 'combo') || !/^basic\.(address|province|city|nativePlace|hukou|country|区县)$/.test(ref)) return false
-    const born = /nativePlace|hukou/.test(ref)
-    const own = born ? regions(basic[ref.slice(6)] ?? '') : [...regions(basic.address ?? ''), basic.province, basic.city, basic.区县].filter((x): x is string => !!x?.trim())
+    const born = ref.match(/nativePlace|hukou/)?.[0] ?? ''
     const step = steps.get(f.id)
-    if (!own.length) return false
+    const levelsOf: Level[] = ['province', 'city', '区县']
+    const own = levelsOf.map((l) => placeNames(vault, l, born)[0]).filter((x, i, all) => x && all.indexOf(x) === i)
     if (!f.options.length) {
-      if (f.kind !== 'combo') return false
+      // 上一级选好之后才有选项
+      if (f.kind === 'select' && step) { out.missing.push({ field: f, what: '资料：选好上一级后才有选项', asked: true, ...(born ? {} : { ref: `basic.${step}` }) }); return true }
       // 一个框里逐级选
-      if (own.length < 2) return false
-      out.plans.push({ fieldId: f.id, value: own.slice(0, 3).join('/'), confidence: 0.85, by: 'rule' })
+      if (f.kind !== 'combo' || step || own.length < 2) return false
+      out.plans.push({ fieldId: f.id, value: own.join('/'), confidence: 0.85, by: 'rule' })
       return true
     }
-    // 地址写到了中国的省市，国家才能填中国
-    const home = born || regions([basic.address, basic.province, basic.city].filter(Boolean).join('')).length ? '中国' : ''
-    // 直辖市的省、市同名，由小到大找会选错级，所以按级别各找各的
-    for (const x of step === 'city' ? [...own.slice(1), ...own.slice(0, 1)] : [...own, ...(!step || step === 'country' ? [basic.country, home] : [])]) {
-      const i = x ? matchOption(f.options, x) : -1
+    // 已经知道是哪一级的只找那一级；单独一个框的由小到大都试试
+    const names = step ? placeNames(vault, step, born) : (['区县', 'city', 'province', 'country'] as Level[]).flatMap((l) => placeNames(vault, l, born))
+    for (const x of names) {
+      const i = matchOption(f.options, x)
       if (i >= 0) { out.plans.push({ fieldId: f.id, value: f.options[i], confidence: 0.85, by: 'rule', ...(step && !born ? { ref: `basic.${step}` } : {}) }); return true }
     }
-    if (step && step !== 'country') { out.missing.push({ field: f, what: `资料：资料里的地址是「${own.join('')}」，没有写到${LEVEL_NAME[step]}这一级`, asked: true }); return true }
-    return false
+    if (!step) return false
+    // 资料里写了这一级，只是和选项的写法对不上（拼音、英文），交给模型认
+    if (names.length) { out.unresolved.push(f); return true }
+    if (!own.length && step !== 'country') return false
+    // 省市后面还写着别的，也许看得出是哪个区
+    const more = !!placeOf(basic[born || 'address'] ?? '').rest && step === '区县'
+    out.missing.push({ field: f, what: own.length ? `资料：资料里的地址是「${own.join('')}」，没有写到${LEVEL_NAME[step]}这一级` : '国家', asked: !more, ...(born ? {} : { ref: `basic.${step}` }) })
+    return true
   }
 
-  const propose = (f: PageField, ref: string, confidence: number, by: FillPlan['by'], what: string) => {
+  const propose = (f: PageField, ref: string, confidence: number, by: FillPlan['by'], what: string, wrote?: Lang) => {
     if (region(f, ref)) return
     if (f.kind === 'select' && !f.options.length) return void out.missing.push({ field: f, what: '资料：选好上一级后才有选项', asked: true })
     const found = resolveRef(vault, ref)
@@ -203,7 +262,7 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     let from: string | undefined
     // 选项靠含义匹配，不用翻译；写字的框要和页面同一种语言。先用资料里现成的那种语言，没有才翻译
     if (!f.options.length && f.kind !== 'date') {
-      const want = fieldLang(f, lang, rules)
+      const want = wrote ?? fieldLang(f, lang, rules)
       const own = variant(vault, ref, want)
       if (own) value = own
       else if (want === 'en' || needsZh(ref, found)) {
@@ -229,7 +288,7 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     if (known?.ref) {
       const type = known.ref.split('.')[0] as GroupType
       if (type !== 'basic') lastType = type
-      propose(f, known.ref, known.by === 'user' ? 0.98 : 0.9, 'memory', f.label)
+      propose(f, known.ref, known.by === 'user' ? 0.98 : 0.9, 'memory', f.label, known.lang)
       continue
     }
 
@@ -286,7 +345,8 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     cur.seen.add(key + part)
 
     const from = pool(type)
-    let idx = cur.idx
+    let idx = leftOf(type, from)[cur.idx] ?? (left.get(type)!.length === groupsOf(vault, from).length ? cur.idx : 999)
+    out.entries.set(type, { have: Math.max(out.entries.get(type)?.have ?? 0, cur.idx + 1), want: 0 })
     if (type === 'education' && concept.key !== 'degree') {
       const hint = DEGREE_HINT.find(([re]) => re.test(f.section + f.label))
       if (hint) {
@@ -302,6 +362,7 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     }
     propose(f, ref, conf, 'rule', concept.zh)
   }
+  for (const a of adders) out.entries.set(a.type, { have: out.entries.get(a.type)?.have ?? 0, want: leftOf(a.type, pool(a.type)).length })
   for (const m of out.missing) { const k = memory[sigs.get(m.field.id)!]; m.asked ||= !!k && !k.ref && k.rev === rev }
   return out
 }
@@ -347,9 +408,25 @@ export function fileName(v: { name: string; nameEn?: string }, d: Pick<DocRef, '
   return cleanName(parts.filter(Boolean).join('_')) + ext
 }
 
-/** 为上传框挑文件；类别唯一对应才选，同类多份取最新的 */
+const PLAIN = /^(附件|图片|文件|照片|其他|上传|资料|材料|证明(材料)?|相关|supporting|attachments?|files?|documents?|images?|uploads?|others?|the|and|for|your|please|pdf|docx?|jpe?g|png|zip|format|size|max|less|than|must|选择|点击|支持|格式|大小|不超过|以内|姓名|仅限|年度|扫描|原件|复印)$/i
+/** 拿来比对的词：英文按单词，中文按相邻两个字 */
+const bits = (s: string) => new Set([...(s.toLowerCase().match(/[a-z]{3,}/g) ?? []), ...(s.match(/[\u4e00-\u9fff]{2,}/g) ?? []).flatMap((x) => Array.from({ length: x.length - 1 }, (_, i) => x.slice(i, i + 2)))].filter((x) => !PLAIN.test(x)))
+const GENERIC_FILE = /^[\s*]*(附件|图片|文件|上传|选择|浏览|证明材料|相关材料|补充材料|file|attachment|document|upload|browse|image)s?[\s\d(（:：]*$/i
+/** 这个上传框要的是哪一类文件。先看标签，再看旁边的说明，标签没说清楚才看区块标题 */
+export const wantedDoc = (f: PageField): string | null => docCategory(f.label) ?? docCategory(words(f.name)) ?? docCategory(f.hint ?? '') ?? (GENERIC_FILE.test(f.label) || !f.label ? docCategory(f.section) : null)
+/** 一份文件和上传框有多相关。低于 3 就是看不出关系 */
+export function docScore(f: PageField, d: DocRef): number {
+  const cat = wantedDoc(f)
+  const mine = bits([d.title, d.titleEn, d.name.replace(/\.[^.]+$/, ''), d.category === '其他' ? '' : d.category].join(' '))
+  const hit = (s: string) => [...bits(s)].filter((x) => mine.has(x)).length
+  const own = Math.min(3, hit(f.label)) * 3 + Math.min(3, hit(f.hint ?? '')) * (cat ? 1 : 1.5)
+  // 说清楚了要哪一类，别的类别就算有几个字一样也不推荐
+  if (cat && d.category !== cat) return Math.min(2, own / 4)
+  const lang = hasCjk(f.label || f.hint || '') === hasCjk(d.name) ? 0.5 : 0
+  return (cat ? 10 : 0) + own + lang
+}
+/** 为上传框挑文件，看不出关系就不推荐；一样相关的取最新的 */
 export function pickDoc(f: PageField, docs: DocRef[]): DocRef | null {
-  const cat = docCategory(f.label) ?? docCategory(f.section) ?? docCategory(words(f.name))
-  if (!cat) return null
-  return docs.filter((d) => d.category === cat && accepts(f.accept, d.name, d.mime)).sort((a, b) => b.createdAt - a.createdAt)[0] ?? null
+  const best = docs.filter((d) => accepts(f.accept, d.name, d.mime)).map((d) => ({ d, n: docScore(f, d) })).sort((a, b) => b.n - a.n || b.d.createdAt - a.d.createdAt)[0]
+  return best && best.n >= 3 ? best.d : null
 }

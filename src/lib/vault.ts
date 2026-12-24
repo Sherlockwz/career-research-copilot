@@ -1,8 +1,8 @@
 // 用户资料的纯数据操作：取值、排序、合并、冲突检测
 import type { Conflict, Doubt, Edit, Extraction, From, Group, GroupType, Kind, Vault } from './types.ts'
-import { canonicalKey, keyLabel, TYPE_LABEL } from './concepts.ts'
+import { canonicalKey, isKnown, keyLabel, TYPE_LABEL } from './concepts.ts'
 import { hasCjk, type Lang } from './lang.ts'
-import { norm, parseDate, regions, sameWord } from './text.ts'
+import { norm, parseDate, placeOf, sameWord } from './text.ts'
 
 export const uid = () => crypto.randomUUID().slice(0, 8)
 
@@ -45,11 +45,13 @@ function derive(v: Vault, key: string): string | undefined {
       return String(now.getFullYear() - d.y - (before ? 1 : 0))
     }
     case 'province':
-      return regions(b.address ?? '')[0]
+      return placeOf(b.address ?? '').province
     case 'city': {
-      const r = regions(b.address ?? '')
-      return /^(北京|上海|天津|重庆|香港|澳门)/.test(r[0] ?? '') ? r[0] : r[1]
+      const r = placeOf(b.address ?? '')
+      return /^(香港|澳门)/.test(r.province ?? '') ? r.province : r.city
     }
+    case '区县':
+      return placeOf(b.address ?? '').district
     case 'idType':
       return b.idNumber && /^\d{17}[\dXx]$/.test(b.idNumber) ? '居民身份证' : undefined
     case 'phoneCode':
@@ -63,8 +65,9 @@ export function resolveRef(v: Vault, ref: string): string | undefined {
   if (!m) return undefined
   const [, type, idx, key] = m
   if (type === 'basic') {
-    const b = basicOf(v)
-    return b[key]?.trim() || derive(v, key)
+    const g = v.groups.find((x) => x.type === 'basic')
+    const k = g?.fields[key]?.trim() ? key : g?.aka?.[key] ?? key
+    return g?.fields[k]?.trim() || derive(v, k)
   }
   const g = groupsOf(v, type as GroupType)[+(idx ?? 0)]
   return g?.fields[key]?.trim() || g?.alt?.[key]?.trim() || undefined
@@ -79,7 +82,44 @@ export function putField(g: Group, key: string, value: string | undefined): void
   if (!Object.keys(g.alt).length) delete g.alt
 }
 export const everyField = (g: Pick<Group, 'fields' | 'alt'>): [string, string][] => [...Object.entries(g.fields), ...Object.entries(g.alt ?? {}).map(([k, x]): [string, string] => [`~${k}`, x])].filter(([, x]) => x.trim())
-export const fieldName = (g: Pick<Group, 'type'>, key: string, value: string, kind?: Kind) => (key[0] === '~' ? `${keyLabel(g.type, key.slice(1), kind)}（${hasCjk(value) ? '中文' : '英文'}）` : keyLabel(g.type, key, kind))
+export const fieldName = (g: Pick<Group, 'type' | 'names'>, key: string, value: string, kind?: Kind): string => (key[0] === '~' ? `${fieldName(g, key.slice(1), value, kind)}（${hasCjk(value) ? '中文' : '英文'}）` : g.names?.[key] ?? keyLabel(g.type, key, kind))
+/** 改一项的标题。新名字说的是标准项、而那一项还空着，就直接并过去；否则只换显示的名字 */
+export function renameField(v: Vault, g: Group, key: string, name: string): void {
+  const k = key.replace(/^~/, '')
+  const to = canonicalKey(g.type, name, v.kind)
+  if (to !== k && isKnown(g.type, to, v.kind) && !readField(g, to) && !readField(g, `~${to}`)) return moveField(v, g, k, to)
+  g.names = { ...g.names, [k]: name }
+  if (!name || name === keyLabel(g.type, k, v.kind)) delete g.names[k]
+}
+function moveField(v: Vault, g: Group, from: string, to: string): void {
+  for (const p of ['', '~']) {
+    const [a, b] = [p + from, p + to]
+    putField(g, b, readField(g, a) || undefined)
+    putField(g, a, undefined)
+    if (g.src?.[a]) { g.src[b] = g.src[a]; delete g.src[a] }
+    if (g.parts?.[a]) { g.parts[b] = g.parts[a]; delete g.parts[a] }
+    for (const c of v.changes ?? []) if (c.group === g.id && c.key === a) c.key = b
+    for (const q of v.asks ?? []) if (q.fix?.group === g.id && q.fix.key === a) q.fix.key = b
+  }
+  if (g.names) delete g.names[from]
+  g.aka = { ...g.aka, [from]: to }
+}
+/** 从网页存进来时没认出来的标题（Ethnic Group），现在认得的并到标准项里。返回有没有改动 */
+export function tidyKeys(v: Vault): boolean {
+  let done = false
+  for (const g of v.groups) if (g.type === 'basic') for (const k of Object.keys(g.fields)) {
+    if (isKnown(g.type, k, v.kind) || g.names?.[k]) continue
+    const to = canonicalKey(g.type, k, v.kind)
+    if (to === k) continue
+    const cur = readField(g, to)
+    if (cur && norm(cur) !== norm(g.fields[k]) && !sameWord(cur, g.fields[k])) continue
+    if (cur) { delete g.fields[k]; g.aka = { ...g.aka, [k]: to } } else moveField(v, g, k, to)
+    done = true
+  }
+  return done
+}
+/** 标题太长或者是外文、还没有短名字的 */
+export const longKeys = (v: Vault): string[] => Object.entries(v.groups.find((g) => g.type === 'basic')?.fields ?? {}).flatMap(([k, x]) => (x.trim() && !isKnown('basic', k, v.kind) && !v.groups.find((g) => g.type === 'basic')!.names?.[k] && (k.length > 10 || !hasCjk(k)) ? [k] : []))
 /** 这句话是不是这种语言。没有文字的（数字、日期）两种都算 */
 const speaks = (s: string, lang: Lang) => (lang === 'zh' ? hasCjk(s) || !/[a-z]{3}/i.test(s) : !hasCjk(s))
 /** 资料里现成的、这种语言的写法；没有就要翻译 */
@@ -95,7 +135,7 @@ export function writeRef(v: Vault, ref: string, value: string): void {
   const m = ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/)
   if (!m) return
   const g = m[1] === 'basic' ? ensureBasic(v) : groupsOf(v, m[1] as GroupType)[+(m[2] ?? 0)]
-  if (g) g.fields[m[3]] = value
+  if (g) g.fields[g.aka?.[m[3]] ?? m[3]] = value
 }
 
 export function ensureBasic(v: Vault): Group {
@@ -105,7 +145,7 @@ export function ensureBasic(v: Vault): Group {
 }
 
 /** 写入一批用户改过的值，返回每条对应的引用 */
-export function applyEdits(v: Vault, edits: Edit[]): (string | undefined)[] {
+export function applyEdits(v: Vault, edits: Edit[]): string[] {
   // 先固定「第几条经历」指的是哪一条：写入日期会改变排序
   const slots = new Map<string, Group>()
   const slot = (type: GroupType, i: number): Group => {
@@ -120,30 +160,38 @@ export function applyEdits(v: Vault, edits: Edit[]): (string | undefined)[] {
   for (const type of new Set(v.groups.map((g) => g.type))) groupsOf(v, type).forEach((g, i) => slots.set(`${type}.${i}`, g))
 
   const seen = (g: Group | undefined, key: string, host: string) => { if (g) g.src = { ...g.src, [key]: { kind: 'page', name: host, at: Date.now() } } }
-  return edits.map((e) => {
+  // 写入日期后顺序可能变了，返回的引用按改完之后的顺序算
+  const made: (() => string)[] = []
+  const at = (g: Group, key: string) => made.push(() => `${g.type}.${groupsOf(v, g.type).indexOf(g)}.${key}`)
+  for (const e of edits) {
     const m = e.ref?.match(/^(\w+)\.(\d+)\.(.+)$/)
     if (m) {
       const g = slot(m[1] as GroupType, +m[2])
       g.fields[m[3]] = e.value
       seen(g, m[3], e.host)
-      return e.ref
+      at(g, m[3])
+      continue
     }
     if (e.ref) {
       writeRef(v, e.ref, e.value)
       seen(ensureBasic(v), e.ref.slice(e.ref.indexOf('.') + 1), e.host)
-      return e.ref
+      made.push(() => e.ref!)
+      continue
     }
     if (e.long) {
       const same = v.groups.find((g) => g.type === 'qa' && norm(g.fields.question ?? '') === norm(e.label))
-      if (same) same.fields.answer = e.value
-      else v.groups.push({ id: uid(), type: 'qa', fields: { question: e.label, answer: e.value }, from: [{ kind: 'page', name: e.host, at: Date.now() }] })
-      return undefined
+      const g: Group = same ?? { id: uid(), type: 'qa', fields: { question: e.label }, from: [{ kind: 'page', name: e.host, at: Date.now() }] }
+      g.fields.answer = e.value
+      if (!same) v.groups.push(g)
+      at(g, 'answer')
+      continue
     }
-    const key = canonicalKey('basic', e.label, v.kind)
+    const key = ensureBasic(v).aka?.[e.label.trim()] ?? canonicalKey('basic', e.label, v.kind)
     ensureBasic(v).fields[key] = e.value
     seen(ensureBasic(v), key, e.host)
-    return `basic.${key}`
-  })
+    made.push(() => `basic.${key}`)
+  }
+  return made.map((f) => f())
 }
 
 /** 这个字段的内容从哪里来 */

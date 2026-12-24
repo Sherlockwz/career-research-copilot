@@ -1,5 +1,5 @@
 // 扩展页面 → 网页的桥：按需注入页面脚本，跨所有 iframe 汇总结果
-import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from './types.ts'
+import type { Adder, ApplyItem, ApplyResult, Mark, PageField, PageInfo, Track } from './types.ts'
 import type {} from '../content/index.ts'
 import { Late, within } from './wait.ts'
 
@@ -29,21 +29,23 @@ export async function ready(tabId: number): Promise<void> {
   }
 }
 
-export async function scan(tabId: number): Promise<{ info: PageInfo; fields: PageField[] }> {
+export async function scan(tabId: number): Promise<{ info: PageInfo; fields: PageField[]; adders: Adder[] }> {
   await ready(tabId)
   const rs = await everywhere(tabId, () => globalThis.__zhitian?.scan())
   const fields: PageField[] = []
   let info: PageInfo = { load: 0, host: '', path: '', title: '', heading: '' }
   const rules: string[] = []
+  const adders: Adder[] = []
   for (const r of rs.sort((a, b) => a.frameId - b.frameId)) {
     const got = r.result
     if (!got) continue
     if (r.frameId === 0) info = got.info
     if (got.fields.length) rules.push(...(got.info.rules ?? []))
     fields.push(...got.fields.map((f) => ({ ...f, id: `${r.frameId}:${f.id}` })))
+    adders.push(...got.adders.map((a) => ({ ...a, id: `${r.frameId}:${a.id}` })))
   }
   useful.set(tabId, [...new Set([0, ...fields.map((f) => Number(f.id.split(':')[0]))])])
-  return { info: { ...info, rules }, fields }
+  return { info: { ...info, rules }, fields, adders }
 }
 
 const split = (id: string): [number, string] => [Number(id.split(':')[0]), id.slice(id.indexOf(':') + 1)]
@@ -75,6 +77,22 @@ export async function confirm(tabId: number, ids: string[]): Promise<void> {
   const by = Map.groupBy(ids.map(split), ([f]) => f)
   for (const [frame, xs] of by) await within(chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [xs.map(([, x]) => x)], func: (x) => globalThis.__zhitian?.confirm(x) }), 3000, SLOW)
 }
+/** 点「添加」，返回多出来几个输入框、是不是弹窗里填 */
+export async function add(tabId: number, id: string): Promise<{ added: number; dialog: boolean }> {
+  const [frame, own] = split(id)
+  const [r] = await within(chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own], func: (x) => globalThis.__zhitian?.add(x) }), 8000, SLOW)
+  return (r.result as { added: number; dialog: boolean } | undefined) ?? { added: 0, dialog: false }
+}
+/** 给页面上的字段画框 */
+export async function marks(tabId: number, all: Record<string, Mark>): Promise<void> {
+  const by = Map.groupBy(Object.entries(all).map(([id, m]) => [...split(id), m] as const), ([f]) => f)
+  for (const frame of new Set([...(useful.get(tabId) ?? [0]), ...by.keys()])) void within(chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [Object.fromEntries((by.get(frame) ?? []).map(([, id, m]) => [id, m]))], func: (x) => globalThis.__zhitian?.marks(x) }), 3000, SLOW).catch(() => {})
+}
+/** 选了上一级，下一级迟迟没有选项：再提醒页面一次 */
+export async function nudge(tabId: number, id: string): Promise<void> {
+  const [frame, own] = split(id)
+  await within(chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own], func: (x) => globalThis.__zhitian?.nudge(x) }), 3000, SLOW).catch(() => {})
+}
 export async function locate(tabId: number, id: string): Promise<void> {
   const [frame, own] = split(id)
   await chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own], func: (x) => globalThis.__zhitian?.locate(x) })
@@ -87,6 +105,41 @@ export async function pageMarkdown(tabId: number, limit: number): Promise<string
   await ready(tabId)
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit], func: (n) => globalThis.__zhitian?.markdown(n) ?? '' })
   return (r.result as string) ?? ''
+}
+export interface PageImage { src: string; alt: string; w: number; h: number; big: boolean }
+export async function pageImages(tabId: number): Promise<PageImage[]> {
+  await ready(tabId)
+  const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: () => globalThis.__zhitian?.images() ?? [] })
+  return (r.result as PageImage[]) ?? []
+}
+const FINE = /^image\/(png|jpeg|gif|webp|svg\+xml)$/
+/** 取回一张图片。先由扩展取，取不到再让网页自己取；太大的缩小，不常见的格式转成 PNG */
+export async function fetchImage(tabId: number, src: string): Promise<Blob> {
+  const own = async (u: string) => { const r = await fetch(u, { signal: AbortSignal.timeout(20_000) }); const b = await r.blob(); if (!r.ok || !b.type.startsWith('image/')) throw new Error('不是图片'); return b }
+  const b = await own(src).catch(async () => {
+    const [r] = await within(chrome.scripting.executeScript({ target: { tabId }, args: [src], func: (x) => globalThis.__zhitian?.bytes(x) }), 20_000, SLOW)
+    return own(r.result as string)
+  })
+  if (FINE.test(b.type) && b.size < 6e6) return b
+  const pic = await createImageBitmap(b)
+  const k = Math.min(1, 2400 / Math.max(pic.width, pic.height))
+  const c = new OffscreenCanvas(Math.round(pic.width * k), Math.round(pic.height * k))
+  c.getContext('2d')!.drawImage(pic, 0, 0, c.width, c.height)
+  return c.convertToBlob(b.size < 6e6 ? { type: 'image/png' } : { type: 'image/jpeg', quality: 0.88 })
+}
+/** 让用户在网页上框一块，截下来。按 Esc 返回 null；只点一下就是整个可见区域 */
+export async function snip(tabId: number): Promise<Blob | null> {
+  const at = (await chrome.tabs.sendMessage(tabId, { type: 'snip' }, { frameId: 0 })) as { x: number; y: number; w: number; h: number; vw: number } | null
+  if (!at) return null
+  try {
+    const tab = await chrome.tabs.get(tabId)
+    const url = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
+    const pic = await createImageBitmap(await (await fetch(url)).blob())
+    const k = pic.width / at.vw
+    const c = new OffscreenCanvas(Math.max(1, Math.round(at.w * k)), Math.max(1, Math.round(at.h * k)))
+    c.getContext('2d')!.drawImage(pic, -Math.round(at.x * k), -Math.round(at.y * k))
+    return await c.convertToBlob({ type: 'image/png' })
+  } finally { void chrome.tabs.sendMessage(tabId, { type: 'snipped' }, { frameId: 0 }).catch(() => {}) }
 }
 export async function pageText(tabId: number, limit: number): Promise<string> {
   await ready(tabId)

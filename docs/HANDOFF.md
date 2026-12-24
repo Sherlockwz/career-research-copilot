@@ -12,6 +12,7 @@ scripts/package.mjs        dist/ → release/shunshou-v<版本>.zip
 src/background.ts          网页与填写窗口之间传话、图标与快捷键、旧版迁移、暂存用户改动、打开浏览器时和每小时看一次有没有连接器该更新
 src/content/overlay.ts     右下角按钮、上传框旁的按钮、填写窗口的位置
 src/content/dom.ts         ★ 找控件、推断标签与区块
+src/content/choose.ts      在网页那一侧运行：接住网页临时打开的选文件窗口
 src/content/index.ts       ★ 填入、撤销、定位、监听用户改动
 src/lib/concepts.ts        ★ 字段概念表：标准键 ↔ 中英文写法
 src/lib/match.ts           ★ 本地匹配、多段经历编号、附件匹配
@@ -20,8 +21,10 @@ src/lib/judge.ts           ★ 模型的答案能不能直接填（纯函数）
 src/lib/lang.ts            页面与字段的语言，姓名拆分，中文换英文
 src/lib/ai.ts              全部提示词
 src/lib/llm.ts             两种协议、参数兼容、用量记录
-src/lib/sources.ts         连接器：接入、查找、整理进资料（网页与 MCP）
-src/lib/mcp.ts             MCP 客户端（Streamable HTTP、OAuth）、目录、新建页面
+src/lib/sources.ts         连接器：接入、查找、整理进资料、把网页写进去（网页与 MCP）
+src/lib/note.ts            写进数据库的列、合并后补回附件（纯函数）
+src/lib/jobs.ts            正在进行的整理：各自显示进度、各自停止
+src/lib/mcp.ts             MCP 客户端（Streamable HTTP、OAuth）、目录，认出对方有哪些写入工具（`USES`）
 src/lib/web.ts, refresh.ts 网页连接器取正文、登录后读取；按周期更新
 src/lib/docs.ts, ingest.ts 文件取文字、入库、解析合并、一句话更新、回答提问
 src/lib/review.ts          ★ AI 改动的记录、接受、拒绝，以及提问（纯函数）
@@ -29,7 +32,7 @@ src/lib/vault.ts           用户资料的取值、合并、写回、一句话�
 src/lib/db.ts, store.ts    IndexedDB（用户资料、原件）/ chrome.storage（模型、连接器、用量、记忆）
 src/lib/wait.ts            限时等待与限时锁
 src/lib/page.ts            扩展页面 → 网页的桥，汇总各 iframe
-src/widget                 网页里的窗口
+src/widget                 网页里的窗口；Clip 为整理到连接器
 src/manage                 资料页：Dossier 中间一栏，Dock 右边的 AI 整理，Settings 其余页面
 src/ui                     共用样式与组件（可搜索下拉、确认弹窗、提示）
 tests/                     单元测试；tests/e2e 为真实浏览器测试
@@ -37,7 +40,7 @@ tests/                     单元测试；tests/e2e 为真实浏览器测试
 
 ## 一次填写的流程
 
-识别页面 → 本地匹配 → 剩余字段合并问一次模型 → 仍缺的去连接器查 → 填入 → 长期有用的自动存进资料 → 分成待确认（`ask`）、没填上（`empty`）、已填好（`filled`）。
+识别页面 → 段数不够就点「添加」（`grow`）→ 本地匹配 → 剩余字段合并问一次模型 → 仍缺的去连接器查 → 填入 → 长期有用的自动存进资料 → 分成待确认（`ask`）、没填上（`empty`）、已填好（`filled`）。
 
 模型优先返回引用（`@education.0.school`）而不是值，由程序取值并适配控件格式。
 
@@ -53,7 +56,7 @@ tests/                     单元测试；tests/e2e 为真实浏览器测试
 本地匹配把握低于 `SURE` 的同样只作为选项。
 语言由 `fieldLang` 决定：栏目自己的要求 → 页面上的说明（`PageInfo.rules`）→ 页面语言。取值先用资料里现成的那种语言（`variant`），再查翻译记录，最后才问模型。用户没核对过的译文在 `Vault.draft`，每次都提醒；核对过的进 `Vault.en`。
 
-联动下拉每填一级就重新识别，最多 8 轮。页面自己选上的值带 `PageField.auto`，和资料对不上就改，资料里没有的列入待确认，不算已填，也不算用户补填。
+联动下拉每填一级就重新识别，最多 8 轮；下一级迟迟没有选项时先算没填上，由 `watch` 接着等，选项一到就补填。页面自己选上的值带 `PageField.auto`，和资料对不上就改，资料里没有的列入待确认，不算已填，也不算用户补填。
 
 ## 两种语言与来源
 
@@ -76,17 +79,20 @@ tests/                     单元测试；tests/e2e 为真实浏览器测试
 - **按用户隔离**：资料、文件、连接器、填写记忆都带 `vaultId`，删除用户时一并删除。代码里的 `Vault` 就是界面上的「用户」。
 - **填写窗口只认后台登记过的请求**：`widget.html` 对网页开放嵌入，但没有经过真实点击（`isTrusted`）登记就什么也不显示。不要去掉这层。
 - **不自动上传文件**：只推荐，由用户点。
+- **不占住界面**：耗时的事一律用 `startJob`，把 `signal` 一路传到 `fetch`；停止后马上放手，已经读到的部分不丢。模型回应用流式接收，长时间没有新内容就断开重来（`llm.ts` 的 `FIRST`、`IDLE`）。
+- **标题可改**：改名存在 `Group.names`，从网页抄来的旧标题存在 `Group.aka`，两者都参与匹配；取标题一律用 `fieldName`。
+- **上传框**：没有真正的上传框时，`dom.ts` 的 `uploaders` 找触发它的按钮，`choose.ts` 在点击期间临时接管选文件窗口，用完还原。
 - **不能卡死**：跨标签页的锁一律用 `exclusive`，发给网页的请求一律限时；网页里的 iframe 可能永远加载不完，后台也可能随时被 Chrome 停掉。
 - **扩展编号固定**：`manifest.json` 里的 `key` 决定编号，改了用户的资料就读不到了。
 - 颜色框由 `content/index.ts` 的 `repaint` 维护，页面重画控件后会补上；组件库自己画的下拉框，框画在 `skinOf` 找到的元素上。
-- **不越界**：不提交表单，不勾选单个同意框，不碰密码、验证码、支付字段；MCP 只调用只读工具，只有「整理到连接器」会调用新建页面的工具。
+- **不越界**：不提交表单，不勾选单个同意框，不碰密码、验证码、支付字段；MCP 只调用只读工具，只有「整理到连接器」会写入，而且从不调用删除类工具。并入原文前后比较长度，缩得太多就不写。
 - **接入不整理**：连接和定期更新只记目录，不调用模型；用户点「现在整理」才读正文。
 - 授权用自己开的窗口（`consent`），不用 `launchWebAuthFlow`。有的服务登录后会落在首页，忘了回授权页，`consent` 会带回去。
 - 代码内部的 `zhitian`（数据库名等）是旧名字，改了会丢用户数据。
 - **不浪费**：能本地解决的不问模型；新增请求都要带 `task` 以进入用量统计。
 - `sectionOf` 中同级标题互相隔断，否则字段会归到上一个区块。
 - 待存改动由后台和填写窗口同时读写，必须经过 `changeEdits`。点「存进资料」前先 `page.flush`，否则刚打完的字还没报上来。
-- 填写时脚本引发的 `input`、`focusout` 也是可信事件，判断用户有没有动过只能看 `keydown`、`pointerdown`、`paste`。
+- 填写时脚本引发的 `input`、`focusout` 也是可信事件，判断用户有没有动过只能看 `keydown`、`pointerdown`、`paste`、`compositionstart`、`drop`。
 - 填写窗口可能在页面扫描之前就要填（上传框旁的按钮），按编号取控件一律用 `find`，不要直接读 `controls`。
 - 界面上不写解释性的话，不为某一家服务单独做按钮。
 - 不要内置模型名，会过时；可选参数被接口拒绝时由 `llm.ts` 自动去掉重试。
@@ -105,5 +111,4 @@ tests/                     单元测试；tests/e2e 为真实浏览器测试
 ## 待办
 
 - 单个面板里连续选几级的级联选择器。
-- 自动点击「添加一条」以容纳多段经历。
 - 用真实招聘网站积累更多识别用例。

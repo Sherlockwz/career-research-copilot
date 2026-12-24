@@ -5,6 +5,9 @@ import type { ImagePart } from './llm.ts'
 export interface DocContent { text: string; images: ImagePart[]; note?: string }
 
 const MAX_SCAN_PAGES = 24
+/** 图片长边的像素。再大只会更慢，字已经看得清 */
+const SIDE = 1240
+export interface Reader { signal?: AbortSignal; on?: (s: string) => void }
 const decode = (s: string) =>
   s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, '&')
 export const tidy = (s: string) => s.replace(/\r/g, '').replace(/[ \t\u00a0\u3000]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{2,}/g, '\n').trim()
@@ -30,7 +33,7 @@ export function officeText(bytes: Uint8Array, ext: string): string {
 }
 
 async function shrink(source: CanvasImageSource, w: number, h: number): Promise<ImagePart> {
-  const k = Math.min(1, 1400 / Math.max(w, h))
+  const k = Math.min(1, SIDE / Math.max(w, h))
   const c = new OffscreenCanvas(Math.round(w * k), Math.round(h * k))
   const g = c.getContext('2d')!
   g.fillStyle = '#fff'
@@ -42,7 +45,18 @@ async function shrink(source: CanvasImageSource, w: number, h: number): Promise<
   return { mime: 'image/jpeg', data: btoa(s) }
 }
 
-async function readPdf(file: Blob): Promise<DocContent> {
+/** 整页一个颜色的是空白页，不用看 */
+function blank(c: HTMLCanvasElement): boolean {
+  const s = new OffscreenCanvas(48, 48)
+  const g = s.getContext('2d', { willReadFrequently: true })!
+  g.drawImage(c, 0, 0, 48, 48)
+  const d = g.getImageData(0, 0, 48, 48).data
+  let [lo, hi] = [255, 0]
+  for (let i = 0; i < d.length; i += 4) { const y = (d[i] + d[i + 1] + d[i + 2]) / 3; lo = Math.min(lo, y); hi = Math.max(hi, y) }
+  return hi - lo < 6
+}
+
+async function readPdf(file: Blob, { signal, on }: Reader): Promise<DocContent> {
   const pdfjs = await import('pdfjs-dist')
   pdfjs.GlobalWorkerOptions.workerSrc = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default
   const dir = chrome.runtime.getURL('pdfjs/')
@@ -53,6 +67,7 @@ async function readPdf(file: Blob): Promise<DocContent> {
     // 逐页判断：几乎没有文字的页是扫描件或图片，转成图片看
     const scans: number[] = []
     for (let i = 1; i <= pdf.numPages; i++) {
+      signal?.throwIfAborted()
       const { items } = await (await pdf.getPage(i)).getTextContent()
       const t = items.map((it) => ('str' in it ? it.str + (it.hasEOL ? '\n' : ' ') : '')).join('')
       parts.push(t)
@@ -60,24 +75,27 @@ async function readPdf(file: Blob): Promise<DocContent> {
     }
     const text = tidy(parts.join('\n'))
     const images: ImagePart[] = []
-    for (const i of scans.slice(0, MAX_SCAN_PAGES)) {
+    for (const [n, i] of scans.slice(0, MAX_SCAN_PAGES).entries()) {
+      signal?.throwIfAborted()
+      on?.(`正在看第 ${i} 页，${n + 1} / ${Math.min(scans.length, MAX_SCAN_PAGES)}`)
       const page = await pdf.getPage(i)
       const base = page.getViewport({ scale: 1 })
-      const viewport = page.getViewport({ scale: 1400 / Math.max(base.width, base.height) })
+      const viewport = page.getViewport({ scale: SIDE / Math.max(base.width, base.height) })
       const canvas = document.createElement('canvas')
       canvas.width = viewport.width
       canvas.height = viewport.height
       await page.render({ canvas, viewport }).promise
-      images.push(await shrink(canvas, canvas.width, canvas.height))
+      if (!blank(canvas)) images.push(await shrink(canvas, canvas.width, canvas.height))
+      canvas.width = canvas.height = 0
     }
     return { text, images, note: scans.length > MAX_SCAN_PAGES ? `图片页共 ${scans.length} 页，只识别了前 ${MAX_SCAN_PAGES} 页` : undefined }
   } finally { void task.destroy() }
 }
 
 /** 返回 null 表示这种格式只能保存，不能解析 */
-export async function readDoc(name: string, mime: string, blob: Blob): Promise<DocContent | null> {
+export async function readDoc(name: string, mime: string, blob: Blob, how: Reader = {}): Promise<DocContent | null> {
   const ext = name.toLowerCase().split('.').pop() ?? ''
-  if (ext === 'pdf' || mime === 'application/pdf') return readPdf(blob)
+  if (ext === 'pdf' || mime === 'application/pdf') return readPdf(blob, how)
   if (['docx', 'pptx', 'xlsx'].includes(ext)) {
     try { return { text: tidy(officeText(new Uint8Array(await blob.arrayBuffer()), ext)), images: [] } } catch { throw new Error('文件无法打开，可能已损坏或加密') }
   }

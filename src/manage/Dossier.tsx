@@ -11,37 +11,20 @@ import { hasCjk } from '../lib/lang.ts'
 import { live } from '../lib/review.ts'
 import { absorbSource, addSource, indexSource, reconnect, writable } from '../lib/sources.ts'
 import { forget, getIndex, getModels, memoryOf, modelReady, patchSource, removeSource, sourcesOf } from '../lib/store.ts'
-import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, originOf, owner, renameSection, sectionTitle, setField, vaultSize } from '../lib/vault.ts'
+import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, longKeys, originOf, owner, renameField, renameSection, sectionTitle, setField, tidyKeys, vaultSize } from '../lib/vault.ts'
 import { norm } from '../lib/text.ts'
-import { Avatar, Cite, Combobox, day, HUES, hueOf, Icon, Modal, msg, Pop, sure, useLive, type Origin } from '../ui/kit.tsx'
+import { shortTitles } from '../lib/ai.ts'
+import { startJob } from '../lib/jobs.ts'
+import { Avatar, Cite, Combobox, day, HUES, hueOf, Icon, Modal, Pop, sure, useLive, type Origin } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
-import { Dock, Mark, size } from './Dock.tsx'
+import { Dock, Mark, size, useJobs } from './Dock.tsx'
 import { exportOne } from './Settings.tsx'
 
 const TABS = ['资料', '文件', '连接器', '填写记忆'] as const
 type Tab = (typeof TABS)[number]
-/** 本页面已经开始解析的文件；其余处于 parsing 的是上次中断的 */
+/** 本页面正在解析的文件；其余处于 parsing 的是上次中断的 */
 const started = new Set<string>()
-const parse = (id: string) => { started.add(id); return parseDoc(id) }
-
-/** 正在做的事和上一次的结果，统一显示在面板固定的一行里 */
-export interface Act {
-  busy: string
-  note?: { text: string; bad?: boolean; tidy?: string }
-  step: (s: string) => void
-  tell: (text: string, bad?: boolean) => void
-  run: (first: string, f: () => Promise<string | { text: string; tidy?: string }>) => Promise<boolean>
-}
-function useAct(): Act {
-  const [busy, step] = useState('')
-  const [note, setNote] = useState<Act['note']>()
-  const run: Act['run'] = async (first, f) => {
-    setNote(undefined)
-    step(first)
-    try { const r = await f(); setNote(typeof r === 'string' ? (r ? { text: r } : undefined) : r); return true } catch (e) { setNote({ text: msg(e), bad: true }); return false } finally { step('') }
-  }
-  return { busy, note, step, run, tell: (text, bad) => setNote({ text, bad }) }
-}
+const parse = (d: Doc) => { if (started.has(d.id)) return; started.add(d.id); void parseDoc(d).finally(() => started.delete(d.id)) }
 
 interface Spot { group: string; key?: string; n: number }
 export function Dossier({ vault }: { vault: Vault }) {
@@ -49,7 +32,6 @@ export function Dossier({ vault }: { vault: Vault }) {
   const docs = useLive(() => docsOf(id), [id])
   const sources = useLive(() => sourcesOf(id), [id])
   const models = useLive(getModels, [])
-  const act = useAct()
   const [tab, setTab] = useState<Tab>('资料')
   const [spot, setSpot] = useState<Spot>()
   /** 正在写整理说明的连接器 */
@@ -57,22 +39,21 @@ export function Dossier({ vault }: { vault: Vault }) {
   const ready = !!models && modelReady(models)
   useEffect(() => {
     for (const d of docs ?? []) if (d.conflicts?.length) void adoptConflicts(d)
-    if (ready) for (const d of docs ?? []) if (d.status === 'pending' && !started.has(d.id)) void parse(d.id)
+    if (ready) for (const d of docs ?? []) if (d.status === 'pending') parse(d)
   }, [docs, ready])
+  useTitles(vault, ready)
   useEffect(() => { void sourcesOf(id).then((s) => refreshDue(s, true)) }, [id])
   // 都读到了再一起显示，避免一块一块跳出来
   if (!models || !docs || !sources) return <><main className="page" /><aside className="dock" /></>
   const kept = docs.filter((d) => !d.held && !d.gone && d.status !== 'staged')
   const count: Record<Tab, number> = { 资料: 0, 文件: kept.length, 连接器: sources.length, 填写记忆: 0 }
-  const connect = async (address: string, token: string, every?: number) => {
-    const ok = await act.run('正在连接', async () => {
-      const s = await addSource(id, address, token, act.step, every)
-      act.step('正在记下里面有哪些内容')
+  const connect = (address: string, token: string, every?: number) =>
+    startJob({ id: `link:${address}`, vaultId: id, name: address.replace(/^https?:\/\//, ''), icon: 'plug', step: '正在连接' }, async (h) => {
+      const s = await addSource(id, address, token, h.step, every)
+      h.step('正在记下里面有哪些内容')
       const n = (await indexSource(s).catch(() => null))?.items.length
       return { text: `已连接「${s.name}」${n ? `，记下了 ${n} 个页面的目录` : ''}`, tidy: s.id }
     })
-    if (!ok) throw new Error('没有连上')
-  }
   const tidy = sources.find((s) => s.id === tidying)
   return (
     <>
@@ -80,13 +61,28 @@ export function Dossier({ vault }: { vault: Vault }) {
         <div className="page-top"><div><Head vault={vault} />
         <div className="tabs" role="tablist">{TABS.map((t) => <button key={t} role="tab" aria-selected={t === tab} onClick={() => setTab(t)}>{t}<small>{count[t] || ''}</small></button>)}</div></div></div>
         <div className="page-body" key={tab}><div>
-        {tab === '资料' ? <Facts vault={vault} docs={docs} spot={spot} /> : tab === '文件' ? <Files vault={vault} docs={kept} /> : tab === '连接器' ? <Connectors sources={sources} act={act} connect={connect} setTidying={setTidying} /> : <Memory vault={vault} />}
+        {tab === '资料' ? <Facts vault={vault} docs={docs} spot={spot} /> : tab === '文件' ? <Files vault={vault} docs={kept} /> : tab === '连接器' ? <Connectors vault={vault} sources={sources} connect={connect} setTidying={setTidying} /> : <Memory vault={vault} />}
         </div></div>
       </main>
-      <Dock vault={vault} docs={docs} sources={sources} ready={ready} act={act} started={started} parse={(x) => void parse(x)} onTidy={setTidying} connect={connect} onJump={(group, key) => { setTab('资料'); setSpot({ group, key, n: Date.now() }) }} />
-      {tidy && <Tidy s={tidy} ready={ready} busy={!!act.busy} close={() => setTidying('')} go={(n) => { setTidying(''); void act.run(`正在看 ${tidy.name}`, () => absorbSource(vault, tidy, n, act.step)) }} />}
+      <Dock vault={vault} docs={docs} sources={sources} ready={ready} parse={parse} onTidy={setTidying} connect={connect} onJump={(group, key) => { setTab('资料'); setSpot({ group, key, n: Date.now() }) }} />
+      {tidy && <Tidy s={tidy} ready={ready} close={() => setTidying('')} go={(n) => { setTidying(''); void startJob({ id: `conn:${tidy.id}`, vaultId: id, name: tidy.name, icon: tidy.kind === 'web' ? 'globe' : 'plug', lane: 'read', size: 2 }, (h) => absorbSource(vault, tidy, n, h)) }} />}
     </>
   )
+}
+
+const asked = new Set<string>()
+/** 从网页存进来的标题：认得的并到标准项，太长或外文的自动起个短名 */
+function useTitles(vault: Vault, ready: boolean) {
+  useEffect(() => {
+    if (tidyKeys(structuredClone(vault))) return void updateVault(vault.id, tidyKeys)
+    const keys = longKeys(vault).filter((k) => !asked.has(`${vault.id}|${k}`)).slice(0, 40)
+    if (!ready || !keys.length) return
+    for (const k of keys) asked.add(`${vault.id}|${k}`)
+    void shortTitles(keys).then((ts) => updateVault(vault.id, (v) => {
+      const g = v.groups.find((x) => x.type === 'basic')
+      if (g) keys.forEach((k, i) => { if (ts[i] && g.fields[k] && !g.names?.[k]) renameField(v, g, k, ts[i]) })
+    })).catch(() => {})
+  }, [vault.updatedAt, ready])
 }
 
 function Head({ vault }: { vault: Vault }) {
@@ -123,6 +119,11 @@ const inOrder = (g: Group) => { const all = everyField(g); const main = all.filt
 const Row = ({ title, children }: { title: ReactNode; children: ReactNode }) => <section className="sec"><h2>{title}</h2><div>{children}</div></section>
 const Title = ({ vault, g }: { vault: Vault; g: Pick<Group, 'type' | 'section'> }) => <Text label="分区标题" value={sectionTitle(vault, g)} save={(x) => void updateVault(vault.id, (v) => renameSection(v, g, x))} />
 
+/** 每一项的标题也能改；另一种语言的那行跟着主标题走 */
+function Name({ g, k, x, kind, save }: { g: Group; k: string; x: string; kind: Vault['kind']; save: (s: string) => void }) {
+  const name = fieldName(g, k, x, kind)
+  return <dt title={name}>{k[0] === '~' ? name : <Text label={`${name} 的标题`} value={name} save={save} />}</dt>
+}
 function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }) {
   const box = useRef<HTMLDivElement>(null)
   // 从面板跳过来：滚到那一条并闪一下
@@ -145,6 +146,8 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
       : key ? (g.parts?.[key] ? parts(key) : originOf(g, key)) : [...originOf(g), ...everyField(g).flatMap(([k]) => [...(g.src?.[k] ? [g.src[k]] : []), ...parts(k)])]
     const out = new Map<number, Origin>()
     for (const f of all) {
+      // 自己写的、自己改过的没有出处
+      if (f.kind === 'say') continue
       const d = f.kind === 'doc' ? docs.find((x) => (f.id ? x.id === f.id : x.name === f.name || x.title === f.name) && !x.gone) : undefined
       const k = `${f.kind}:${d?.id ?? f.id ?? f.name}`
       if (!nums.has(k)) nums.set(k, nums.size + 1)
@@ -161,10 +164,11 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
     return t === 'other' ? [...Map.groupBy(gs, (g) => g.section ?? '').values()] : gs.length ? [gs] : []
   })
   if (!vaultSize(vault)) return <p className="none">还没有内容</p>
+  const rename = (g: Group, k: string) => (x: string) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) renameField(v, y, k, x) })
   return (
     <div className="facts" ref={box}>
       {basic && facts.length > 0 && <Row title={<Title vault={vault} g={basic} />}><dl className="kv" data-g={basic.id}>{facts.map(([k, x]) => { const c = pending.find((y) => y.group === basic.id && y.key === k); return (
-        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><dt>{fieldName(basic, k, x, vault.kind)}</dt><dd><Text label={fieldName(basic, k, x, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /><Cite list={cite(basic, k)} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={fieldName(basic, k, x, vault.kind)} /></span>}</dd></div>
+        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><Name g={basic} k={k} x={x} kind={vault.kind} save={rename(basic, k)} /><dd><Text label={fieldName(basic, k, x, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /><Cite list={cite(basic, k)} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={fieldName(basic, k, x, vault.kind)} /></span>}</dd></div>
       ) })}</dl></Row>}
       {rows.map((gs) => <Row key={gs[0].type + (gs[0].section ?? '')} title={<Title vault={vault} g={gs[0]} />}>{gs.map((g) => <Entry key={g.id} vault={vault} g={g} cite={cite} pending={pending.filter((c) => c.group === g.id)} />)}</Row>)}
     </div>
@@ -221,7 +225,7 @@ function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: Cite
   const shown = inOrder(g).filter(([k, x]) => !(k === 'title' && x === sectionTitle(vault, g)))
   return (
     <div className="entry open" ref={box} data-g={g.id}>
-      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><dt>{fieldName(g, k, x)}</dt><dd><Text label={fieldName(g, k, x)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) setField(y, k, n) })} /><Cite list={cite(g, k)} /></dd></div>)}</dl>
+      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><Name g={g} k={k} x={x} kind={vault.kind} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) renameField(v, y, k, n) })} /><dd><Text label={fieldName(g, k, x)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) setField(y, k, n) })} /><Cite list={cite(g, k)} /></dd></div>)}</dl>
       <div className="row"><span className="grow" /><button className="link danger" onClick={async () => { if (await sure({ title: `删除「${title.slice(0, 40)}」？`, body: '删除后不能恢复。', action: '删除' })) await updateVault(vault.id, (v) => { v.groups = v.groups.filter((x) => x.id !== g.id) }) }}>删除这条</button></div>
     </div>
   )
@@ -269,34 +273,36 @@ function Short({ value, save, label }: { value: string; save: (s: string) => voi
 }
 
 // ---- 连接器 ----
-function Connectors({ sources, act, connect, setTidying }: { sources: Source[]; act: Act; connect: (address: string, token: string, every?: number) => Promise<void>; setTidying: (id: string) => void }) {
+function Connectors({ vault, sources, connect, setTidying }: { vault: Vault; sources: Source[]; connect: (address: string, token: string, every?: number) => Promise<boolean>; setTidying: (id: string) => void }) {
   const [url, setUrl] = useState('')
   const [token, setToken] = useState('')
   const [every, setEvery] = useState(-1)
   const [outline, setOutline] = useState<Source>()
-  const add = (address: string, t = '') => void connect(address, t, every).then(() => { setUrl(''); setToken('') }, () => {})
-  const again = (s: Source) => void act.run('请在弹出的窗口中授权', async () => { const x = await reconnect(s, ''); act.step('正在记下里面有哪些内容'); await indexSource(x).catch(() => null); return `「${x.name}」已重新连接` })
-  const update = (s: Source) => void act.run(`正在更新 ${s.name}`, async () => ((await refresh(s)) ? { text: `「${s.name}」有新内容，还没有整理`, tidy: s.id } : `「${s.name}」已是最新`))
-  const busy = !!act.busy
+  const add = (address: string, t = '') => void connect(address, t, every).then((ok) => { if (ok) { setUrl(''); setToken('') } })
+  const job = (s: Source) => ({ id: `conn:${s.id}`, vaultId: vault.id, name: s.name, icon: s.kind === 'web' ? 'globe' : 'plug' })
+  const again = (s: Source) => void startJob({ ...job(s), step: '请在弹出的窗口中授权' }, async (h) => { const x = await reconnect(s, ''); h.step('正在记下里面有哪些内容'); await indexSource(x).catch(() => null); return `「${x.name}」已重新连接` })
+  const update = (s: Source) => void startJob({ ...job(s), step: '正在更新' }, async () => ((await refresh(s)) ? { text: `「${s.name}」有新内容，还没有整理`, tidy: s.id } : `「${s.name}」已是最新`))
+  const work = useJobs().filter((j) => !j.end)
+  const on = (id: string) => work.some((j) => j.id === id)
   return (
     <>
       <form className="add" onSubmit={(e) => { e.preventDefault(); add(url, token.trim()) }}>
         <label><span>地址</span><input className="input" required value={url} onChange={(e) => setUrl(e.target.value)} placeholder="网页或 MCP 地址" /></label>
         <label><span>访问令牌</span><input className="input" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} /></label>
         <div className="field"><span>更新</span><Every value={every} set={setEvery} /></div>
-        <button className="btn main" disabled={busy}>连接</button>
+        <button className="btn main" disabled={on(`link:${url}`)}>连接</button>
       </form>
-      <ul className="list">{sources.map((s) => (
+      <ul className="list">{sources.map((s) => { const busy = on(`conn:${s.id}`); return (
         <li key={s.id} className="conn"><Icon n={s.kind === 'web' ? 'globe' : 'plug'} />
           <div className="grow"><b className="clip">{s.name}</b><p className="dim small clip" title={s.url}>{s.url}</p>
-            <p className={`small clip ${s.trouble ? 'bad' : 'dim'}`} title={s.trouble}>{s.offline ? '还没有授权' : s.trouble ? `上次更新失败：${s.trouble}` : `${s.kind === 'web' ? '网页，只读' : writable(s) ? '可读，可新建页面' : '只读'}，${s.news ? '有新内容还没整理' : s.at ? `${day(s.at)}整理过` : '还没有整理过'}`}</p>
+            <p className={`small clip ${s.trouble ? 'bad' : 'dim'}`} title={s.trouble}>{s.offline ? '还没有授权' : s.trouble ? `上次更新失败：${s.trouble}` : `${s.kind === 'web' ? '网页，只读' : writable(s) ? '可读，可写入' : '只读'}，${s.news ? '有新内容还没整理' : s.at ? `${day(s.at)}整理过` : '还没有整理过'}`}</p>
           </div>
           <div className="conn-do">
             <div>{s.offline ? <button className="link" disabled={busy} onClick={() => again(s)}>重新连接</button> : <><button className="link" disabled={busy} onClick={() => setTidying(s.id)}>现在整理</button>{(s.kind === 'mcp' || s.signedIn) && <button className="link quiet" disabled={busy} title="换账号，或改成可以写入" onClick={() => again(s)}>重新授权</button>}</>}</div>
             <div>{s.kind === 'mcp' && <button className="icon" title="看目录" aria-label={`${s.name} 的目录`} onClick={() => setOutline(s)}><Icon n="list" /></button>}<button className="icon" title={s.seen ? `立即更新，上次是${day(s.seen)}` : '立即更新'} aria-label={`更新 ${s.name}`} disabled={busy || s.offline} onClick={() => update(s)}><Icon n="again" /></button><Every value={everyOf(s)} set={(n) => void patchSource(s.id, { every: n })} name={s.name} />
               <button className="icon danger" title="移除" aria-label={`移除 ${s.name}`} onClick={async () => { if (await sure({ title: `移除「${s.name}」？`, body: '保存的授权和目录会删掉，已经整理出的资料会保留。', action: '移除' })) await removeSource(s.id) }}><Icon n="trash" /></button></div>
           </div></li>
-      ))}</ul>
+      ) })}</ul>
       {outline && <Outline s={outline} close={() => setOutline(undefined)} />}
     </>
   )
@@ -305,13 +311,13 @@ const Every = ({ value, set, name }: { value: number; set: (n: number) => void; 
   <Combobox plain label={name ? `${name} 的更新时机` : '更新时机'} value={String(value)} options={EVERY.map(([n, t]) => ({ id: String(n), label: t }))} onChange={(x) => set(+x)} />
 )
 /** 整理前说一句要什么，只读相关的页面 */
-function Tidy({ s, busy, ready, go, close }: { s: Source; busy: boolean; ready: boolean; go: (note: string) => void; close: () => void }) {
+function Tidy({ s, ready, go, close }: { s: Source; ready: boolean; go: (note: string) => void; close: () => void }) {
   const [v, set] = useState('')
   return (
     <Modal title={`整理 ${s.name}`} close={close}>
-      <form className="form" onSubmit={(e) => { e.preventDefault(); if (!busy && ready) go(v.trim()) }}>
-        <label><span>要整理哪些内容</span><textarea className="input area" rows={3} autoFocus value={v} onChange={(e) => set(e.target.value)} placeholder="例如：只要论文和获奖；看「求职」下面的页面。不写就由 AI 从目录里挑" onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form!.requestSubmit() } }} /></label>
-        <div className="row"><ModelPicker /><span className="grow" /><button className="btn main" disabled={busy || !ready}>开始整理</button></div>
+      <form className="form" onSubmit={(e) => { e.preventDefault(); if (ready) go(v.trim()) }}>
+        <label><span>备注</span><textarea className="input area" rows={3} autoFocus value={v} onChange={(e) => set(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form!.requestSubmit() } }} /></label>
+        <div className="row"><ModelPicker /><span className="grow" /><button className="btn main" disabled={!ready}>开始整理</button></div>
       </form>
     </Modal>
   )
