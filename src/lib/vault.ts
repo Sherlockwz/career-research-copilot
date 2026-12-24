@@ -1,6 +1,6 @@
 // 用户资料的纯数据操作：取值、排序、合并、冲突检测
 import type { Conflict, Doubt, Edit, Extraction, From, Group, GroupType, Kind, Vault } from './types.ts'
-import { canonicalKey, isKnown, keyLabel, TYPE_LABEL } from './concepts.ts'
+import { canonicalKey, CONCEPTS, QUALIFIED, isKnown, keyLabel, PAPER_NAMES, paperOf, TYPE_LABEL } from './concepts.ts'
 import { hasCjk, type Lang } from './lang.ts'
 import { norm, parseDate, placeOf, sameWord } from './text.ts'
 
@@ -27,6 +27,9 @@ export const groupsOf = (v: Vault, type: GroupType): Group[] =>
 
 const COMPOUND = /^(欧阳|司马|上官|诸葛|东方|皇甫|尉迟|公孙|慕容|令狐|长孙|宇文|司徒|夏侯|端木|百里|南宫|独孤)/
 
+/** 某一份证件那一条 */
+export const paper = (v: Vault, name: string): Group | undefined => v.groups.find((g) => g.type === 'document' && (paperOf(g.fields.title ?? '') ?? g.fields.title) === name)
+
 function derive(v: Vault, key: string): string | undefined {
   if (v.kind === 'org') return undefined
   const b = basicOf(v)
@@ -52,8 +55,13 @@ function derive(v: Vault, key: string): string | undefined {
     }
     case '区县':
       return placeOf(b.address ?? '').district
+    case 'idNumber':
+      return paper(v, '居民身份证')?.fields.number?.trim()
+    case 'passport':
+      return paper(v, '护照')?.fields.number?.trim()
     case 'idType':
-      return b.idNumber && /^\d{17}[\dXx]$/.test(b.idNumber) ? '居民身份证' : undefined
+      if (!resolveRef(v, 'basic.idNumber')) return ['居民身份证', '护照'].find((x) => paper(v, x))
+      return /^\d{17}[\dXx]$/.test(resolveRef(v, 'basic.idNumber') ?? '') ? '居民身份证' : undefined
     case 'phoneCode':
       return /^(\+?86)?1\d{10}$/.test((b.phone ?? '').replace(/[\s-]/g, '')) ? '+86' : undefined
   }
@@ -82,7 +90,7 @@ export function putField(g: Group, key: string, value: string | undefined): void
   if (!Object.keys(g.alt).length) delete g.alt
 }
 export const everyField = (g: Pick<Group, 'fields' | 'alt'>): [string, string][] => [...Object.entries(g.fields), ...Object.entries(g.alt ?? {}).map(([k, x]): [string, string] => [`~${k}`, x])].filter(([, x]) => x.trim())
-export const fieldName = (g: Pick<Group, 'type' | 'names'>, key: string, value: string, kind?: Kind): string => (key[0] === '~' ? `${fieldName(g, key.slice(1), value, kind)}（${hasCjk(value) ? '中文' : '英文'}）` : g.names?.[key] ?? keyLabel(g.type, key, kind))
+export const fieldName = (g: Pick<Group, 'type' | 'names'>, key: string, value: string, kind?: Kind): string => (key[0] === '~' ? `${fieldName(g, key.slice(1), value, kind)}（${hasCjk(value) ? '中文' : '英文'}）` : g.names?.[key] ?? (isKnown(g.type, key, kind) ? keyLabel(g.type, key, kind) : key.replace(/([a-z])([A-Z])/g, '$1 $2')))
 /** 改一项的标题。新名字说的是标准项、而那一项还空着，就直接并过去；否则只换显示的名字 */
 export function renameField(v: Vault, g: Group, key: string, name: string): void {
   const k = key.replace(/^~/, '')
@@ -106,7 +114,7 @@ function moveField(v: Vault, g: Group, from: string, to: string): void {
 }
 /** 从网页存进来时没认出来的标题（Ethnic Group），现在认得的并到标准项里。返回有没有改动 */
 export function tidyKeys(v: Vault): boolean {
-  let done = false
+  let done = [tidyPapers(v), tidyNumbers(v), askStrays(v)].some(Boolean)
   for (const g of v.groups) if (g.type === 'basic') for (const k of Object.keys(g.fields)) {
     if (isKnown(g.type, k, v.kind) || g.names?.[k]) continue
     const to = canonicalKey(g.type, k, v.kind)
@@ -118,8 +126,98 @@ export function tidyKeys(v: Vault): boolean {
   }
   return done
 }
+const PAPER_KEYS = /^(issueDate|expiryDate|validFrom|validUntil|startDate|endDate|签发日期|有效期至?|到期日期?|失效日期|起始日期|截止日期)$/
+/** 以前只写着「证件有效期」、没说是哪份证件的，改成一份证件一条；看不出是哪份的，问用户 */
+function tidyPapers(v: Vault): boolean {
+  let done = false
+  for (const g of v.groups) {
+    if (g.type !== 'other' || !/证件|身份证|护照|有效期/.test(g.section ?? '') || !Object.keys(g.fields).some((k) => PAPER_KEYS.test(k))) continue
+    const name = paperOf([g.fields.title, g.section, ...(g.from ?? []).map((x) => x.name)].join(' '))
+    g.type = 'document'
+    delete g.section
+    for (const [from, to] of [['validFrom', 'issueDate'], ['startDate', 'issueDate'], ['起始日期', 'issueDate'], ['签发日期', 'issueDate'], ['validUntil', 'expiryDate'], ['endDate', 'expiryDate'], ['有效期', 'expiryDate'], ['有效期至', 'expiryDate'], ['到期日', 'expiryDate'], ['到期日期', 'expiryDate'], ['失效日期', 'expiryDate'], ['截止日期', 'expiryDate']]) if (g.fields[from]?.trim() && !g.fields[to]) moveField(v, g, from, to)
+    if (name) g.fields.title = name
+    else delete g.fields.title
+    done = true
+  }
+  if (done) askPapers(v)
+  return done
+}
+/** 身份证号、护照号归到那一份证件下面 */
+const NUMBERS = { idNumber: '居民身份证', passport: '护照' } as const
+function tidyNumbers(v: Vault): boolean {
+  if (v.kind === 'org') return false
+  let done = false
+  const b = v.groups.find((g) => g.type === 'basic')
+  for (const [k, name] of Object.entries(NUMBERS)) {
+    const x = b?.fields[k]?.trim()
+    // 还等着用户确认的先不动
+    if (!b || !x || v.changes?.some((c) => c.group === b.id && c.key === k) || v.asks?.some((a) => a.fix?.group === b.id && a.fix.key === k)) continue
+    let g = paper(v, name)
+    if (g?.fields.number && norm(g.fields.number) !== norm(x)) continue
+    if (!g) v.groups.push((g = { id: uid(), type: 'document', fields: { title: name }, from: b.src?.[k] ? [b.src[k]] : b.from }))
+    g.fields.number = x
+    if (b.src?.[k]) { g.src = { ...g.src, number: b.src[k] }; delete b.src[k] }
+    delete b.fields[k]
+    done = true
+  }
+  // 证件类型由有哪些证件得出，不单独存
+  if (b?.fields.idType && paper(v, paperOf(b.fields.idType) ?? '')) { delete b.fields.idType; done = true }
+  return done
+}
+/** 以前从网页存进来、放错在基本信息里的单位、考试等：问用户该归到哪一条 */
+const ENTRY_WORD = /机构|单位|公司|雇主|职位|岗位|学校|院校|专业|学位|考试|成绩|分数|项目|奖项|奖学金|证书|论文|期刊|organi[sz]ation|employer|company|position|school|universit|institution|major|degree|\btest\b|\bexam|score|project|award|certificat|publication/i
+const STRAY: [GroupType, RegExp][] = [['exam', /考试|成绩|分数|\btest\b|\bexam|score/i], ['education', /学校|院校|专业|学位|school|universit|major|degree/i], ['award', /奖/], ['certificate', /证书|certificat/i], ['publication', /论文|期刊|publication/i], ['project', /项目|project/i], ['work', /./]]
+function askStrays(v: Vault): boolean {
+  const g = v.groups.find((x) => x.type === 'basic')
+  if (!g || v.kind === 'org') return false
+  let done = false
+  for (const [k, x] of Object.entries(g.fields)) {
+    const name = g.names?.[k] ?? k
+    if (!x.trim() || g.src?.[k]?.kind !== 'page' || isKnown('basic', k, v.kind) || !ENTRY_WORD.test(`${name} ${k}`) || QUALIFIED.test(name) || /[?？]|是否|期望|意向/.test(`${name} ${k}`) || g.kept?.includes(k) || v.asks?.some((a) => a.move?.key === k)) continue
+    const type = STRAY.find(([, re]) => re.test(`${name} ${k}`))![0]
+    const near = groupsOf(v, type).concat(type === 'work' ? groupsOf(v, 'internship') : []).slice(0, 4)
+    v.asks = [...(v.asks ?? []), { id: uid(), from: g.src[k], at: Date.now(), q: `「${name}：${x.slice(0, 60)}」放在基本信息里，看不出是哪一段的。归到哪里？`,
+      options: [...near.map((y) => groupTitle(y).slice(0, 60)), `新的一条${TYPE_LABEL[type]}`, '就放在基本信息', '删掉'], move: { key: k, to: [...near.map((y) => y.id), `new:${type}`, 'keep', 'del'] } }]
+    done = true
+  }
+  return done
+}
+/** 把放错的一项挪到用户指定的地方 */
+export function moveStray(v: Vault, key: string, to: string): void {
+  const b = v.groups.find((g) => g.type === 'basic')
+  const x = b?.fields[key]
+  if (!b || !x) return
+  if (to === 'keep') { b.kept = [...(b.kept ?? []), key]; return }
+  let g = v.groups.find((y) => y.id === to)
+  if (to.startsWith('new:')) v.groups.push((g = { id: uid(), type: to.slice(4) as GroupType, fields: {}, ...(b.src?.[key] ? { from: [b.src[key]] } : {}) }))
+  if (g) {
+    const k = canonicalKey(g.type, b.names?.[key] ?? key, v.kind)
+    // 那一条已经有这一项了，不覆盖，两个都留
+    const at = g.fields[k]?.trim() && norm(g.fields[k]) !== norm(x) ? `${b.names?.[key] ?? key}（网页）` : k
+    g.fields[at] = x
+    if (b.src?.[key]) g.src = { ...g.src, [at]: b.src[key] }
+  } else if (to !== 'del') return
+  delete b.fields[key]
+  if (b.src) delete b.src[key]
+  if (b.names) delete b.names[key]
+}
+/** 不知道是哪一份证件的，问一句 */
+export function askPapers(v: Vault): void {
+  for (const g of v.groups) {
+    if (g.type !== 'document' || g.fields.title?.trim() || v.asks?.some((a) => a.name === g.id)) continue
+    const what = everyField(g).map(([k, x]) => `${fieldName(g, k, x)} ${x}`).join('，')
+    if (what) v.asks = [...(v.asks ?? []), { id: uid(), from: g.from?.[0] ?? { kind: 'say', name: '你', at: 0 }, at: Date.now(), q: `「${what.slice(0, 80)}」是哪一份证件的？`, options: PAPER_NAMES, name: g.id }]
+  }
+}
+/** 网页上的「护照有效期至」该存到哪份证件的哪一项 */
+function paperSpot(label: string): { title: string; key: string } | null {
+  const title = paperOf(label)
+  const k = title && CONCEPTS.find((x) => x.type === 'document' && /Date$|^issuer$/.test(x.key) && x.re.test(label.toLowerCase()))
+  return title && k ? { title, key: k.key } : null
+}
 /** 标题太长或者是外文、还没有短名字的 */
-export const longKeys = (v: Vault): string[] => Object.entries(v.groups.find((g) => g.type === 'basic')?.fields ?? {}).flatMap(([k, x]) => (x.trim() && !isKnown('basic', k, v.kind) && !v.groups.find((g) => g.type === 'basic')!.names?.[k] && (k.length > 10 || !hasCjk(k)) ? [k] : []))
+export const longKeys = (v: Vault): string[] => [...new Set(v.groups.flatMap((g) => Object.entries(g.fields).flatMap(([k, x]) => (g.type !== 'qa' && x.trim() && !isKnown(g.type, k, v.kind) && !g.names?.[k] && (k.length > 10 || !hasCjk(k)) ? [k] : []))))]
 /** 这句话是不是这种语言。没有文字的（数字、日期）两种都算 */
 const speaks = (s: string, lang: Lang) => (lang === 'zh' ? hasCjk(s) || !/[a-z]{3}/i.test(s) : !hasCjk(s))
 /** 资料里现成的、这种语言的写法；没有就要翻译 */
@@ -164,6 +262,18 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
   const made: (() => string)[] = []
   const at = (g: Group, key: string) => made.push(() => `${g.type}.${groupsOf(v, g.type).indexOf(g)}.${key}`)
   for (const e of edits) {
+    // 证件的有效期、签发日期存到那一份证件下面
+    const to = e.ref?.match(/^paper\.(.+)\.(\w+)$/)
+    const num = e.ref?.match(/^basic\.(idNumber|passport)$/)?.[1] ?? (!e.ref && !e.long && v.kind !== 'org' ? canonicalKey('basic', e.label) : '')
+    const spot = to ? { title: to[1], key: to[2] } : v.kind === 'org' ? null : (!e.ref && !e.long && paperSpot(e.label)) || (num in NUMBERS ? { title: NUMBERS[num as keyof typeof NUMBERS], key: 'number' } : null)
+    if (spot) {
+      let g = paper(v, spot.title)
+      if (!g) v.groups.push((g = { id: uid(), type: 'document', fields: { title: spot.title }, from: [{ kind: 'page', name: e.host, at: Date.now() }] }))
+      g.fields[spot.key] = e.value
+      seen(g, spot.key, e.host)
+      at(g, spot.key)
+      continue
+    }
     const m = e.ref?.match(/^(\w+)\.(\d+)\.(.+)$/)
     if (m) {
       const g = slot(m[1] as GroupType, +m[2])
@@ -245,11 +355,11 @@ export function vaultContext(v: Vault, full: boolean, { skip = () => false, lang
 
 // ---- 解析结果合并 ----
 const IDENTITY: Partial<Record<GroupType, string[]>> = {
-  education: ['school'], work: ['organization'], internship: ['organization'], project: ['title'], research: ['title'],
-  award: ['title'], certificate: ['title'], publication: ['title'], language: ['language'], family: ['name'], qa: ['question'], other: ['title'],
+  education: ['school'], work: ['organization'], internship: ['organization'], project: ['title'], research: ['title'], document: ['title'],
+  award: ['title'], certificate: ['title'], publication: ['title'], exam: ['title'], language: ['language'], family: ['name'], qa: ['question'], other: ['title'],
 }
 const SECOND: Partial<Record<GroupType, string[]>> = {
-  education: ['degree', 'major'], work: ['role', 'startDate'], internship: ['role', 'startDate'], award: ['level', 'date'],
+  education: ['degree', 'major'], work: ['role', 'startDate'], internship: ['role', 'startDate'], award: ['level', 'date'], exam: ['date'],
 }
 
 const alike = (a?: string, b?: string) => {
@@ -367,7 +477,25 @@ export function nameMismatch(v: Vault, ex: Extraction): string | null {
 export function mergeExtraction(v: Vault, ex: Extraction, from: From): Conflict[] {
   const conflicts: Conflict[] = []
   const credit = (g: Group) => { g.from = [from, ...(g.from ?? []).filter((x) => x.kind !== from.kind || (x.id ?? x.name) !== (from.id ?? from.name))].slice(0, 5) }
-  const groups = [...ex.groups]
+  const loose: Extraction['groups'] = []
+  const groups = ex.groups.map((g) => {
+    // 证件号码归到那一份证件
+    if (g.type === 'basic' && v.kind !== 'org' && ex.kind !== 'org') {
+      const fields = { ...g.fields }
+      for (const [k, title] of Object.entries(NUMBERS)) {
+        if (!fields[k]?.trim()) continue
+        loose.push({ type: 'document', fields: { title, number: fields[k] } })
+        delete fields[k]
+      }
+      if (fields.idType && paperOf(fields.idType)) delete fields.idType
+      return { ...g, fields }
+    }
+    if (g.type !== 'document') return g
+    // 身份证、护照的名称统一写法；没写是哪份的，看文件名和同一份文件里还有什么号码
+    const b = ex.groups.find((x) => x.type === 'basic')?.fields ?? {}
+    const title = paperOf(g.fields.title ?? '') ?? (g.fields.title?.trim() || paperOf(`${ex.title} ${from.name}`) || (b.idNumber && !b.passport ? '居民身份证' : b.passport && !b.idNumber ? '护照' : ''))
+    return { ...g, fields: { ...g.fields, title } }
+  }).concat(loose)
   if (ex.nameEn && !owner(v).nameEn && !groups.some((g) => g.type === 'basic' && (g.fields.nameEn || g.fields.英文名))) groups.push({ type: 'basic', fields: { nameEn: ex.nameEn } })
   // 一整份都没有中文的，列表类内容（技能）存成另一种语言的版本
   const all = groups.flatMap((g) => Object.values(g.fields))
@@ -451,11 +579,16 @@ export function toExtraction(raw: unknown): Extraction {
   return { kind, category: str(r.category) || '其他', title: str(r.title).slice(0, 40), titleEn: str(r.titleEn).slice(0, 60), nameEn: str(r.nameEn).slice(0, 60), groups, asks: toDoubts(r.ask) }
 }
 
-export const groupTitle = (g: Group) => {
+/** 这一条自己的名称；没有就返回空 */
+export const ownTitle = (g: Pick<Group, 'fields'>) => {
   const f = g.fields
   const main = f.school || f.organization || f.title || f.language || f.question || f.name || f.items || ''
-  const sub = f.major || f.role || f.level || f.relation || ''
-  return [main, sub].filter(Boolean).join(' · ') || `未命名${keyLabel(g.type, 'title') === '名称' ? '' : TYPE_LABEL[g.type]}`
+  const sub = f.major || f.role || f.level || f.relation || f.score || ''
+  return [main, sub].filter(Boolean).join(' · ')
+}
+export const groupTitle = (g: Group): string => {
+  const any = everyField(g).filter(([k]) => !/date$/i.test(k)).map(([, x]) => x).find((x) => x.length <= 40)
+  return ownTitle(g) || any || g.section || TYPE_LABEL[g.type]
 }
 
 /** 分区标题：用户改过的优先 */

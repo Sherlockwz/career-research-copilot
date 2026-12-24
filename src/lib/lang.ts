@@ -56,7 +56,7 @@ export function toEnglish(v: Vault, ref: string, value: string): string | null {
   return v.en?.[value] ?? EN[value] ?? v.draft?.[value] ?? null
 }
 /** 中文页面上，只有外文写法时需要翻译的内容；账号、技能名这类照用原文 */
-const WORDY = /\.(school|major|organization|role|title|description|address|courses|summary|city|province|hobbies)$/
+const WORDY = /\.(school|major|organization|role|title|description|address|homeAddress|courses|summary|city|province|hobbies)$/
 export const needsZh = (ref: string, value: string) => WORDY.test(ref) && !hasCjk(value) && /[a-z]{3}/i.test(value)
 /** 记着的中文译法 */
 export const toChinese = (v: Vault, value: string): string | null => v.en?.[value] ?? v.draft?.[value] ?? null

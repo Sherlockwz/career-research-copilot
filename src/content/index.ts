@@ -67,7 +67,8 @@ function create() {
       if (home && !sectionType(c.field.section)) c.field.section = home
       return [c.id, c]
     }))
-    const more = adders()
+    // 页面上有表单时，看不出用途的「添加」多半和它无关
+    const more = adders().filter((x) => !x.loose || !controls.size)
     plus = new Map(more.map((x, i) => [`+${i}`, x.el]))
     byEl.clear()
     const nth = new Map<string, number>()
@@ -76,7 +77,7 @@ function create() {
     for (const m of [mine, given, framed]) for (const el of m.keys()) if (!el.isConnected) m.delete(el)
     repaint()
     return {
-      adders: more.map((x, i) => ({ id: `+${i}`, type: x.type, text: x.text, ...(x.off ? { off: true } : {}) })),
+      adders: more.map((x, i) => ({ id: `+${i}`, type: x.type, text: x.text, title: x.section.slice(0, 80), ...(x.loose ? { loose: true } : {}), ...(x.off ? { off: true } : {}) })),
       info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100), rules: langRules() },
       fields: [...controls.values()].map((c) => {
         const auto = given.has(c.el) ? 'linked' as const : untouched(c) ? 'first' as const : undefined
@@ -463,13 +464,17 @@ function create() {
     try { if (own && other) { other.click(); await sleep(30); own.click() } else fire(s, 'input', 'change') } finally { busy = false }
   }
 
-  function locate(id: string) {
+  /** edit：直接开始改，文字全选中，画出来的下拉框点开 */
+  function locate(id: string, edit = false) {
     const c = controls.get(id)
     if (!c) return
     const t = target(c)
     t.scrollIntoView({ block: 'center', behavior: 'smooth' })
     t.animate([{ boxShadow: '0 0 0 6px rgba(20,128,94,.45)' }, { boxShadow: '0 0 0 0 rgba(20,128,94,0)' }], { duration: 1200 })
     c.el.focus({ preventScroll: true })
+    if (!edit) return
+    if (c.el instanceof HTMLTextAreaElement || (c.el instanceof HTMLInputElement && /^(text|tel|url|search|password|)$/.test(c.el.type))) c.el.select()
+    else if (c.skin) { const face = c.skin.querySelector('[class*="title"],[class*="current"],[class*="selection"]'); if (face) setTimeout(() => (face as HTMLElement).click(), 420) }
   }
 
   /** 便宜的变化检测：多步表单切换、动态新增经历时提示填写窗口重新识别 */
@@ -507,7 +512,8 @@ function create() {
       hands.delete(c.el)
       given.delete(c.el)
       trusted.add(c.el)
-      unframe(c.el)
+      // 用户自己填的也算填好；清空了就又是没填上
+      if (framed.has(c.el)) paint(c, now.trim() ? 'ok' : 'none')
       const t = tracked.get(c.el)
       if (!t) continue
       const { fieldId: _, ...rest } = t
@@ -523,8 +529,8 @@ function create() {
   // 停下来不打字了就算一次，不必等焦点离开；否则直接去点「存进资料」会没有反应
   document.addEventListener('input', (e) => {
     if (!e.isTrusted) return
-    // 开始补填了，红框就先撤掉
-    for (const [el, f] of framed) if (f.mark === 'none' && (el === e.target || f.node.contains(e.target as Node))) unframe(el)
+    // 开始补填了，就先变成绿框
+    for (const [el, f] of framed) { const c = byEl.get(el); if (c && f.mark !== 'ok' && (el === e.target || f.node.contains(e.target as Node)) && valueOf(c).trim()) paint(c, 'ok') }
     clearTimeout(timer)
     timer = setTimeout(() => void compare(true), 700)
   }, true)

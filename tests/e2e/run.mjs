@@ -439,8 +439,12 @@ try {
     gender: true, combo: '上海', why: '我在云帆数据实习时重构过查询服务，希望继续做后端。', gh: 'https://github.com/xiaoyu', major: '计算机科学', cv: '',
   })
   // 上传框只推荐，不自动放
+  await w.getByRole('tab', { name: /文件上传/ }).click()
+  assert.match(await form.locator('#cv').evaluate((e) => (e.closest('label.btn') ?? e.parentElement).style.outline + e.style.outline), /solid/)
   await w.locator('.choice', { hasText: '张晓雨_简历.pdf' }).click()
   await until('点了推荐才上传', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === '张晓雨_简历.pdf'))
+  await w.getByText('已上传', { exact: true }).waitFor()
+  await w.getByRole('tab', { name: /待确认/ }).click()
   // 填上了但要看一眼的，确认后变成已填好，框从橙色变绿色
   const outline = (s) => form.locator(s).evaluate((e) => e.style.outline)
   assert.match(await outline('#pp'), /dashed/)
@@ -463,7 +467,7 @@ try {
 
   await w.getByText('从连接器存进资料：').waitFor()
   assert.deepEqual(await inner(), inside)
-  await until('护照存进资料', async () => (await m.getByRole('textbox', { name: '护照号' }).count()) > 0)
+  await until('护照存进资料', async () => (await m.locator('.entry', { hasText: '护照' }).filter({ hasText: 'E12345678' }).count()) > 0)
   step('连接器里找到的长期信息存进资料，并列入待确认')
 
   // 上传框旁的按钮：选英文名版本
@@ -647,6 +651,7 @@ try {
   await w.getByRole('heading', { name: /^已填/ }).waitFor()
   assert.deepEqual(await Promise.all([0, 1, 2, 3, 4, 5, 6].map((i) => val(`#f${i}`))), ['杭州云帆数据有限公司', '91330100MA2XXXXX0X', '陈立', '1000 万元', '2018-05-21', '杭州市西湖区文三路 1 号', '0571-88880000'])
   assert.equal(await form.locator('#lic').evaluate((e) => e.files.length), 0)
+  await w.getByRole('tab', { name: /文件上传/ }).click()
   await w.locator('.choice', { hasText: '杭州云帆数据有限公司_营业执照.txt' }).waitFor()
   assert.equal(calls.length, free)
   if (shots) await form.screenshot({ path: `${shots}/widget-org.png` })

@@ -1,5 +1,5 @@
 // chrome.storage.local：模型、连接器、填写记忆、token 用量、当前用户
-import type { Edit, ModelSettings, Protocol, Provider, Source, SourceIndex, UsageEntry, Vault } from './types.ts'
+import type { Edit, GroupType, ModelSettings, PageInfo, Protocol, Provider, Source, SourceIndex, UsageEntry, Vault } from './types.ts'
 import type { MemoryItem, SiteMemory } from './match.ts'
 import { exclusive } from './wait.ts'
 
@@ -159,3 +159,16 @@ export const changeEdits = (fn: (all: Edit[]) => Edit[]): Promise<void> =>
     const { edits = [] } = (await chrome.storage.session.get('edits')) as { edits?: Edit[] }
     await chrome.storage.session.set({ edits: fn(edits).slice(-60) })
   })
+
+/** 一次只能填一条的网页：正在填哪一条，后面还有哪几条。换了页面也接得上 */
+export interface Queue { vaultId: string; host: string; type: GroupType; now?: string; left: string[]; /** 点「添加」之前，这一页上已经有的字段 */ load?: PageInfo['load']; old?: string[]; /** 刚点过「添加」的时间，新页面据此接着填 */ go?: number; at: number }
+const queueKey = (tabId: number) => `queue:${tabId}`
+export async function getQueue(tabId: number): Promise<Queue | null> {
+  const q = (await chrome.storage.session.get(queueKey(tabId)))[queueKey(tabId)] as Queue | undefined
+  return q && Date.now() - q.at < 30 * 60_000 ? q : null
+}
+export const setQueue = (tabId: number, q: Omit<Queue, 'at'> | null): Promise<void> => (q ? chrome.storage.session.set({ [queueKey(tabId)]: { ...q, at: Date.now() } }) : chrome.storage.session.remove(queueKey(tabId)))
+
+/** 外文字段名的中文叫法，认过一次就记住 */
+export const getZh = () => get<Record<string, string>>('zhNames', {})
+export const addZh = (x: Record<string, string>) => serial(async () => set('zhNames', Object.fromEntries(Object.entries({ ...(await getZh()), ...x }).slice(-1500))))

@@ -1,15 +1,15 @@
 // 一键填写的完整流程：识别 → 本地匹配 → 模型补全 → 连接器查找 → 填入
 import type { Adder, ApplyItem, Conflict, Choice, Edit, FillPlan, From, FillResult, GroupType, Outcome, PageField, PageInfo, Track, Vault } from './types.ts'
-import { askFill, askLookup } from './ai.ts'
+import { askFill, askLookup, askTranslate, shortTitles } from './ai.ts'
 import { docsOf, getDoc, keepWords, listVaults, toBase64, updateVault } from './db.ts'
 import { fieldLang, hasCjk, needsZh, pageLang } from './lang.ts'
 import { judge, SURE } from './judge.ts'
-import { accepts, adapt, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, vague, signatures, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
+import { accepts, adapt, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
 import * as page from './page.ts'
 import { refreshDue } from './refresh.ts'
 import { gather, named } from './sources.ts'
-import { addFillStat, changeEdits, getModels, modelReady, remember, siteMemory, sourcesOf } from './store.ts'
-import { canonicalKey, TYPE_LABEL } from './concepts.ts'
+import { addFillStat, addZh, changeEdits, getModels, getQueue, getZh, modelReady, remember, setQueue, siteMemory, sourcesOf, type Queue } from './store.ts'
+import { canonicalKey, QUALIFIED, sectionType, TYPE_LABEL } from './concepts.ts'
 import { norm } from './text.ts'
 import { ask, track } from './review.ts'
 import { applyEdits, owner, ensureBasic, groupsOf, putField, resolveRef, vaultContext, writeRef } from './vault.ts'
@@ -25,30 +25,81 @@ export interface Preview {
   files: { field: PageField; doc: DocRef }[]
   docs: DocRef[]
   adders: Adder[]
+  /** 有「添加」，但看不出加的是哪一类 */
+  loose: Adder[]
+  /** 正在一条一条地加 */
+  queue: Queue | null
+  /** 眼前的表单就是为 queue.now 打开的 */
+  alone: boolean
+  /** 已经写在页面上的那几条 */
+  onPage: Set<string>
+  /** 网页要求从最早的开始填 */
+  early: boolean
+  /** 字段的中文叫法 */
+  names: Map<string, string>
 }
 
 const docRefs = async (vaultId: string): Promise<DocRef[]> =>
   (await docsOf(vaultId)).filter((d) => !d.held && !d.gone && d.status !== 'staged').map(({ id, name, mime, category, title, titleEn = '', createdAt, file, fileEn }) => ({ id, name, mime, category, title, titleEn, createdAt, file, fileEn }))
+const EARLY = /(start|begin)\w* (with|from) .{0,24}(bachelor|earliest|first|lowest)|earliest .{0,12}first|bachelor.{0,40}(first|followed by).{0,30}master|从(本科|高中|最早|最低).{0,8}(开始|起|填)|由(远|低)(及|到)(近|高)|(^|[^倒])(正序|时间顺序)/i
 
 /** 只读页面并做本地匹配，不联网、不花 token。填写窗口打开时自动调用 */
-export async function preview(tabId: number, vault: Vault): Promise<Preview> {
-  const { info, fields, adders } = await page.scan(tabId)
+export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []): Promise<Preview> {
+  const got = await page.scan(tabId)
+  const { info } = got
+  let { fields } = got
+  const adders = got.adders.filter((a) => !a.loose)
+  const loose = got.adders.filter((a) => a.loose)
   // 上一位资料填的内容视同空白，切换后可以直接改填
   const last = await filledBy(tabId)
   const others = !!last && last !== vault.id
   const docs = await docRefs(vault.id)
   const memory = await siteMemory(vault.id, info.host)
+  const rev = revOf(vault, (await sourcesOf(vault.id)).map((s) => s.id))
+  const match = (fs: PageField[], pick: Chosen[]) => matchFields(others ? fs.map((f) => (f.ours ? { ...f, value: '' } : f)) : fs, vault, memory, rev, info.rules, adders, pick)
+  const q = await getQueue(tabId)
+  const queue = q?.vaultId === vault.id && q.host === info.host ? q : null
+  let alone = false
   // 用全部字段匹配以保证「第几段经历」的编号正确，再只保留空字段
-  const m = matchFields(fields, vault, memory, revOf(vault, (await sourcesOf(vault.id)).map((s) => s.id)), info.rules, adders)
+  let m: MatchResult | undefined
+  // 弹窗后面原来就有的字段照旧，只有新出来的才是这一条的
+  const old = new Set(queue?.load === info.load ? queue?.old : [])
+  const fresh = fields.filter((f) => !old.has(f.id))
+  if (queue?.now && fresh.some((f) => f.kind !== 'file') && !usable({ adders, loose }, queue.type)) {
+    // 只为一条打开的表单：没写明是哪一块的，都算这一类
+    const here = fields.map((f) => { if (old.has(f.id)) return f; const t = sectionType(f.section); return t === queue.type || t === 'family' || QUALIFIED.test(f.section) ? f : { ...f, section: TYPE_LABEL[queue.type] } })
+    const got = match(here, [{ type: queue.type, ids: [queue.now], alone: true }])
+    // 用户去了别的页面，就不是这张表了
+    const mine = fresh.filter((f) => got.block.has(f.id)).length
+    if (mine && mine >= fresh.filter((f) => got.names.has(f.id) && !got.block.has(f.id)).length) { fields = here; m = got; alone = true }
+  }
+  m ??= match(fields, chosen)
   // 网页自动带出来的值不算填好；停在第一项的下拉框，资料里有才去改
   const known = new Set(m.plans.map((p) => p.fieldId))
   const open = fields.filter((f) => !f.value.trim() || (others && f.ours) || f.auto === 'linked' || (f.auto === 'first' && known.has(f.id)))
   const blank = new Set(open.map((f) => f.id))
   const files = open.filter((f) => f.kind === 'file').flatMap((field) => { const doc = pickDoc(field, docs); return doc ? [{ field, doc }] : [] })
+  const zh = await getZh()
+  const names = new Map(m.names)
+  for (const f of fields) { const n = zh[norm(f.label)]; if (n && !names.has(f.id)) names.set(f.id, n) }
+  const all = [...adders, ...loose]
   return {
-    info, fields, open, docs, files, adders,
-    match: { entries: m.entries, plans: m.plans.filter((p) => blank.has(p.fieldId)), unresolved: m.unresolved.filter((f) => blank.has(f.id)), missing: m.missing.filter((x) => blank.has(x.field.id)), foreign: m.foreign.filter((x) => blank.has(x.field.id)) },
+    info, fields, open, docs, files, adders, loose, queue, alone, names,
+    onPage: new Set(all.length ? vault.groups.filter((g) => all.some((a) => written(vault, g, a.text))).map((g) => g.id) : []),
+    early: all.length > 0 && !fields.length && EARLY.test(await page.pageText(tabId, 4000)),
+    match: { ...m, plans: m.plans.filter((p) => blank.has(p.fieldId)), unresolved: m.unresolved.filter((f) => blank.has(f.id)), missing: m.missing.filter((x) => blank.has(x.field.id)), foreign: m.foreign.filter((x) => blank.has(x.field.id)), unsure: m.unsure.filter((x) => blank.has(x.field.id)) },
   }
+}
+/** 现在点得到这一类的「添加」 */
+export const usable = (p: Pick<Preview, 'adders' | 'loose'>, type: GroupType): boolean => p.adders.some((a) => a.type === type && !a.off) || p.loose.some((a) => !a.off)
+/** 外文字段名起个中文叫法，记住以后都不用再问 */
+export async function nameFields(pre: Preview): Promise<boolean> {
+  const labels = [...new Set(pre.fields.filter((f) => f.label && !hasCjk(f.label) && !pre.names.has(f.id)).map((f) => f.label))].slice(0, 40)
+  if (!labels.length || !modelReady(await getModels())) return false
+  const got = await shortTitles(labels, 'fill').catch(() => [])
+  const add = Object.fromEntries(labels.flatMap((l, i) => (got[i] && hasCjk(got[i]) ? [[norm(l), got[i]]] : [])))
+  if (Object.keys(add).length) await addZh(add)
+  return Object.keys(add).length > 0
 }
 
 const filledBy = async (tabId: number) => ((await chrome.storage.session.get('filledBy')).filledBy as Record<number, string> | undefined)?.[tabId]
@@ -75,8 +126,8 @@ function tracksOf(pre: Preview, refOf: (f: PageField) => string | undefined): Tr
   const sigs = signatures(pre.fields)
   const lang = pageLang(pre.fields)
   // 省、市各存各的；籍贯、户口的不和现住址混在一起
-  const place = (f: PageField) => (steps.has(f.id) && !/籍贯|户|出生|native|hukou|birth/i.test(f.label) ? `basic.${steps.get(f.id)}` : undefined)
-  return pre.fields.filter((f) => f.kind !== 'file').map((f) => ({ fieldId: f.id, sig: sigs.get(f.id)!, label: nameOf(f, names), ref: place(f) ?? refOf(f), ...(fieldLang(f, lang, pre.info.rules) === 'en' ? { en: true } : {}) }))
+  const place = (f: PageField) => (steps.has(f.id) && !pre.match.home.has(f.id) && !/籍贯|户|出生|家庭|native|hukou|birth|home|permanent|family/i.test(f.label) ? `basic.${steps.get(f.id)}` : undefined)
+  return pre.fields.filter((f) => f.kind !== 'file').map((f) => ({ fieldId: f.id, sig: sigs.get(f.id)!, label: nameOf(f, names), ref: place(f) ?? refOf(f) ?? pre.match.home.get(f.id), ...(fieldLang(f, lang, pre.info.rules) === 'en' ? { en: true } : {}) }))
 }
 /** 填写窗口开着时，用户自己填的也记下来，新出现的字段也算 */
 export async function watch(tabId: number, vault: Vault, pre: Preview, r?: FillReport): Promise<void> {
@@ -98,21 +149,36 @@ export function waiting(fields: PageField[]): { field: PageField; after: PageFie
   })
 }
 const PICKS = new Set(['select', 'combo', 'radio', 'checkbox'])
-/** 资料里有几段，就替用户把「添加」点够几次。弹窗里填的一次只开一段，等用户保存 */
-async function grow(tabId: number, vault: Vault, pre: Preview, step: (s: string) => void, signal: AbortSignal): Promise<{ pre: Preview; more?: FillReport['more'] }> {
-  for (const type of new Set(pre.adders.filter((a) => !a.off).map((a) => a.type))) {
-    for (let i = 0; i < 8; i++) {
-      const at = pre.adders.find((a) => a.type === type && !a.off)
-      const { have = 0, want = 0 } = pre.match.entries.get(type) ?? {}
-      if (!at || have >= want) break
+/** 要往哪个按钮下面添加哪几条 */
+export interface AddPlan { adder: string; type: GroupType; ids: string[] }
+const nap = (ms: number) => new Promise((ok) => setTimeout(ok, ms))
+/** 把「添加」点够几次。一次只能填一条的（弹窗、另开一页）先开第一条，其余的记下来，等用户保存后接着来 */
+async function grow(tabId: number, vault: Vault, pre: Preview, plans: AddPlan[], chosen: Chosen[], step: (s: string) => void, signal: AbortSignal): Promise<{ pre: Preview; more?: FillReport['more']; warning?: string }> {
+  for (const { adder, type, ids } of plans) {
+    for (let i = 0; i < 10; i++) {
+      const at = i ? pre.adders.find((a) => a.type === type && !a.off) : [...pre.adders, ...pre.loose].find((a) => a.id === adder)
+      if (!at || at.off) break
+      const { have, want } = at.loose || at.type !== type ? { have: i, want: ids.length } : pre.match.entries.get(type) ?? { have: 0, want: 0 }
+      if (have >= want) break
       signal.throwIfAborted()
-      step(`正在添加${TYPE_LABEL[type]}，第 ${have + 1} 段`)
-      const got = await page.add(tabId, at.id)
-      if (!got.added) break
-      const now = await preview(tabId, vault)
-      const grew = (now.match.entries.get(type)?.have ?? 0) > have
-      pre = now
-      if (got.dialog) return { pre, more: { type, left: want - 1 } }
+      step(`正在添加${TYPE_LABEL[type]}`)
+      const [now, ...left] = at.loose || at.type !== type ? ids.slice(i) : pre.match.rest.get(type) ?? []
+      if (!now) break
+      const queue = { vaultId: vault.id, host: pre.info.host, type, now, left, load: pre.info.load, old: pre.fields.map((f) => f.id) }
+      // 点了以后整个网页可能会换掉，先记下来
+      await setQueue(tabId, { ...queue, go: Date.now() })
+      const got = await page.add(tabId, at.id).catch(() => ({ added: 0, dialog: false }))
+      let next = await preview(tabId, vault, chosen).catch(() => pre)
+      for (let t = 0; t < 14 && !got.added && next.fields.length <= pre.fields.length && next.info.load === pre.info.load; t++) { await nap(400); signal.throwIfAborted(); next = await preview(tabId, vault, chosen).catch(() => next) }
+      if (next.info.load !== pre.info.load) for (let t = 0; t < 14 && !next.fields.length; t++) { await nap(400); signal.throwIfAborted(); next = await preview(tabId, vault, chosen).catch(() => next) }
+      if (next.fields.length <= pre.fields.length && !got.added) { await setQueue(tabId, null); return { pre: next, warning: '点了「添加」，网页没有反应，请手动点开再填写' } }
+      if (got.dialog || !next.adders.some((a) => a.type === type && !a.off)) {
+        await setQueue(tabId, queue)
+        return { pre: await preview(tabId, vault, chosen), more: { type, left: left.length } }
+      }
+      await setQueue(tabId, null)
+      const grew = (next.match.entries.get(type)?.have ?? 0) > have
+      pre = next
       if (!grew) break
     }
   }
@@ -121,7 +187,7 @@ async function grow(tabId: number, vault: Vault, pre: Preview, step: (s: string)
 /** 选了省才有市、点开过才知道有哪些选项：页面变了就再来一轮 */
 const ROUNDS = 8
 
-export async function runFill(tabId: number, vault: Vault, remark: string, step: (s: string) => void, signal: AbortSignal, /** 只补这几个字段，其余的上次已经处理过 */ only?: (f: PageField) => boolean): Promise<FillReport> {
+export async function runFill(tabId: number, vault: Vault, remark: string, step: (s: string) => void, signal: AbortSignal, /** 只补这几个字段，其余的上次已经处理过 */ only?: (f: PageField) => boolean, /** 用户选好要添加的几条 */ add?: AddPlan[]): Promise<FillReport> {
   step('正在识别页面')
   // 换了资料：先撤掉上一位的内容，避免两个人的信息混在一张表里
   const last = await filledBy(tabId)
@@ -148,10 +214,24 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
   const tried = new Map<string, string>()
   let warning: string | undefined
   let local = 0
-  let pre = await preview(tabId, vault)
+  const chosen: Chosen[] = (add ?? []).map(({ type, ids }) => ({ type, ids }))
+  let pre = await preview(tabId, vault, chosen)
   let more: FillReport['more']
+  // 刚从「添加」跳到新的一页，等表单出来
+  if (!add && pre.queue?.now && pre.queue.go) {
+    for (let i = 0; i < 20 && !pre.fields.length; i++) { await nap(400); signal.throwIfAborted(); pre = await preview(tabId, vault, chosen) }
+    const { go: _, at: __, ...q } = pre.queue ?? {} as Queue
+    if (pre.queue) await setQueue(tabId, q)
+  }
+  if (pre.alone) more = { type: pre.queue!.type, left: pre.queue!.left.length }
   // 备注里说了只要哪一段的，不自动多加
-  if (!only && !/只|仅|最近|不要|不用|only|latest/i.test(note)) ({ pre, more } = await grow(tabId, vault, pre, step, signal))
+  const plan = add ?? (only || pre.queue?.now || /只|仅|最近|不要|不用|only|latest/i.test(note) ? [] : pre.adders.filter((a, i, all) => !a.off && all.findIndex((x) => x.type === a.type) === i).map((a) => ({ adder: a.id, type: a.type, ids: pre.match.rest.get(a.type) ?? [] })))
+  if (plan.length) {
+    const got = await grow(tabId, vault, pre, plan, chosen, step, signal)
+    pre = got.pre
+    more = got.more
+    warning = got.warning
+  }
   const first = pre
 
   for (let round = 0; round < ROUNDS; round++) {
@@ -167,6 +247,7 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     for (const p of pre.match.plans) if (now.has(p.fieldId)) { if (p.confidence < SURE) { weak.set(p.fieldId, p); choices.set(p.fieldId, [{ value: p.value!, ref: p.ref }]) } else plans.set(p.fieldId, p) }
     const foreign = pre.match.foreign.filter((x) => now.has(x.field.id))
     for (const x of foreign) { refs.set(x.field.id, x.ref); notes.set(x.field.id, `资料里是「${x.value.slice(0, 24)}」，要翻译成${fieldLang(x.field, lang, info.rules) === 'en' ? '英文' : '中文'}`) }
+    for (const x of pre.match.unsure) if (now.has(x.field.id)) { choices.set(x.field.id, x.choices); notes.set(x.field.id, x.note) }
     for (const { field, doc } of pre.files) if (now.has(field.id)) choices.set(field.id, [suggest(vault, field, doc, pre.fields)])
     const missing = pre.match.missing.filter((m) => now.has(m.field.id))
     for (const m of missing) {
@@ -183,7 +264,6 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     // 有备注时，本地能填的也交给模型按备注重新判断，模型没给答案的仍用本地结果
     const asks = (note ? todo : [
       ...pre.match.unresolved.filter((f) => now.has(f.id)),
-      ...foreign.map((x) => x.field),
       ...todo.filter((f) => weak.has(f.id)),
       // 有选项的题，资料里没有直接写明也常能推出来，例如称谓、是否本国居民
       ...missing.filter((m) => PICKS.has(m.field.kind) && m.field.options.length && (!m.asked || round > 0)).map((m) => m.field),
@@ -227,6 +307,37 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
         if (signal.aborted) throw e
         warning = `模型没有帮上忙：${(e as Error).message}`
         asks.forEach((f) => plans.has(f.id) || notes.set(f.id, '模型调用失败'))
+      }
+    }
+
+    // ---- 资料里有、只是语言不对的：译好直接填上，请用户看一眼 ----
+    const toDo = foreign.filter((x) => !plans.has(x.field.id))
+    if (toDo.length && !ready) warning = '选一个模型，可以翻译和识别更多字段'
+    for (const want of ready ? (['en', 'zh'] as const) : []) {
+      let rest = toDo.filter((x) => (fieldLang(x.field, lang, info.rules) === 'en') === (want === 'en'))
+      for (let turn = 0; turn < 2 && rest.length; turn++) {
+        step(`正在翻译 ${rest.length} 项`)
+        let got: string[]
+        try { got = await askTranslate(info.host, want, rest.map((x) => ({ field: x.field, text: x.value })), signal) } catch (e) {
+          if (signal.aborted) throw e
+          warning = `没有翻译成：${(e as Error).message}`
+          break
+        }
+        rest = rest.filter(({ field: f, ref, value: from }, i) => {
+          const value = got[i] && adapt(f, got[i])
+          if (!value || hasCjk(value) !== (want === 'zh')) {
+            if (value) choices.set(f.id, [{ value, ref }])
+            else if (got[i]) notes.set(f.id, '译文超过了这里的字数限制')
+            return true
+          }
+          const digits = from.replace(/[,，\s]/g, '')
+          // 译文里冒出原文没有的数字，不直接填
+          if ((value.replace(/,(?=\d{3})/g, '').match(/\d{2,}/g) ?? []).some((n) => !digits.includes(n))) { choices.set(f.id, [{ value, ref }]); notes.set(f.id, '译文里的数字和原文对不上'); return false }
+          choices.delete(f.id)
+          plans.set(f.id, { fieldId: f.id, value, ref, confidence: 0.85, by: 'ai', check: fromText(from), from })
+          if (from.length <= 200) words[from] = value
+          return false
+        })
       }
     }
 
@@ -299,7 +410,7 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     for (let i = 0; i < (hold ? 32 : slow ? 9 : 5) && !next; i++) {
       await new Promise((ok) => setTimeout(ok, 260))
       signal.throwIfAborted()
-      const p = await preview(tabId, vault)
+      const p = await preview(tabId, vault, chosen)
       if (p.info.load !== info.load) break
       for (const f of p.fields) {
         const was = plans.get(f.id)
@@ -345,7 +456,7 @@ export async function choose(tabId: number, vault: Vault, pre: Preview, field: P
   if (source && (translated || field.options.length || adapt(field, source) === c.value)) {
     await remember(vault.id, pre.info.host, { [sig]: { ref: c.ref!, at: Date.now(), by: 'user' } })
     if (translated && source.length <= 200) await keepWords(vault.id, { [source]: c.value }, true)
-  } else await changeEdits((all) => [...all.filter((x) => !(x.sig === sig && x.host === pre.info.host && x.vaultId === vault.id)), { host: pre.info.host, sig, label, long: field.kind === 'long', value: c.value, vaultId: vault.id, /** 模型写的草稿多半只适合这一次，默认不勾 */ ...(field.kind === 'long' ? { off: true } : {}) }])
+  } else await changeEdits((all) => [...all.filter((x) => !(x.sig === sig && x.host === pre.info.host && x.vaultId === vault.id)), { host: pre.info.host, sig, label, long: field.kind === 'long', value: c.value, vaultId: vault.id, ...(pre.match.home.has(field.id) ? { ref: pre.match.home.get(field.id) } : {}), /** 模型写的草稿多半只适合这一次，默认不勾 */ ...(field.kind === 'long' ? { off: true } : {}) }])
   return r.shown || c.value
 }
 

@@ -451,23 +451,27 @@ function uploaders(out: Control[]): Control[] {
 const ADD_TEXT = /^[+＋\s]*(点击|继续|再)?(添加|新增|增加|加一|添一|add)(\s*(another|more|new|an?|一|新的?|更多))?\s*[条段项个份行]?/i
 const NOT_ADD = /附件|文件|图片|照片|上传|购物车|收藏|好友|关注|日历|提交|保存|下一步|字段|标签|备注|file|upload|attach|image|photo|cart|friend|calendar|favou?rite|submit|save|next|comment|note/i
 const ADD_CLASS = /(^|[-_\s])(add|plus|xinzeng|tianjia|addition)([-_\s]|$)|add(btn|button|item|row)|(btn|button|icon)add/i
-const MANY = new Set<GroupType>(['education', 'work', 'internship', 'project', 'research', 'award', 'certificate', 'publication', 'language', 'family'])
+const MANY = new Set<GroupType>(['education', 'work', 'internship', 'project', 'research', 'award', 'certificate', 'publication', 'exam', 'language', 'family'])
 export const DIALOG = '[role=dialog],[aria-modal=true],dialog[open],.layui-layer-page,.layui-layer-iframe,.el-dialog,.el-drawer,.ant-modal,.ant-drawer,[class*="modal" i],[class*="dialog" i],[class*="drawer" i],[class*="popup" i]'
 
 /** 开着的弹窗里有输入框时，只看弹窗里的 */
 export const openDialog = (): HTMLElement | null => [...document.querySelectorAll<HTMLElement>(DIALOG)].filter((x) => !x.closest('[data-zhitian]') && onScreen(x) && x.querySelector(FILLABLE) && /fixed|absolute/.test([x, x.parentElement, x.parentElement?.parentElement].map((y) => (y ? getComputedStyle(y).position : '')).join())).at(-1) ?? null
 
 /** 「项目经历 ＋」「添加一段实习」这样的按钮，和它属于哪一类经历 */
-export function adders(): { el: HTMLElement; type: GroupType; section: string; text: string; off: boolean }[] {
+export function adders(): { el: HTMLElement; type: GroupType; section: string; text: string; off: boolean; loose?: boolean }[] {
   const out: ReturnType<typeof adders> = []
   const dialog = openDialog()
+  const blank = ![...document.querySelectorAll<HTMLElement>(FILLABLE)].some((x) => !x.closest('nav,header,footer,[role=search],[data-zhitian]') && onScreen(x))
   for (const el of document.querySelectorAll<HTMLElement>('button,a,[role=button],input[type=button],[onclick],[class*="add" i],[class*="plus" i],[class*="btn" i]')) {
     if (el.closest('nav,[role=navigation],[data-zhitian],[class*="number" i],[class*="upload" i],label') || el.querySelector(FILLABLE) || !onScreen(el)) continue
     if ((el as HTMLButtonElement).disabled || el.getAttribute('type') === 'submit') continue
-    if (el instanceof HTMLAnchorElement && !/^(#.*|javascript:.*|)$/i.test((el.getAttribute('href') ?? '').trim())) continue
+    // 会跳走的链接：只有这一页没有别的要填、又在同一个网站里，才算「添加」
+    const leaves = el instanceof HTMLAnchorElement && !/^(#.*|javascript:.*|)$/i.test((el.getAttribute('href') ?? '').trim())
+    if (leaves && (!blank || (el as HTMLAnchorElement).origin !== location.origin)) continue
     const words = squash((el.textContent || (el as HTMLInputElement).value || '').replace(/[\ue000-\uf8ff]/g, '')) || el.title || el.getAttribute('aria-label') || ''
     if (words.length > 24 || NOT_ADD.test(words)) continue
     const bare = !words || /^[+＋]$/.test(words)
+    if (leaves && bare) continue
     if (!(bare ? /^[+＋]$/.test(words) || ADD_CLASS.test(`${el.className} ${el.id}`) || !!el.querySelector('[class*="plus" i],[class*="add" i]') : ADD_TEXT.test(words))) continue
     let section = sectionType(words.replace(ADD_TEXT, '')) ? words.replace(ADD_TEXT, '') : ''
     let box: Element | null = null
@@ -478,10 +482,13 @@ export function adders(): { el: HTMLElement; type: GroupType; section: string; t
       box = p
     }
     if (!section) section = sectionOf(el, '')
-    const type = sectionType(section)
-    if (!type || !MANY.has(type)) continue
+    const sure = sectionType(section)
+    // 只写着「添加」、看不出加什么的，先记下，由用户或模型说明
+    const loose = !sure || !MANY.has(sure)
+    if (loose && (bare || out.filter((x) => x.loose).length > 2 || out.some((x) => x.el.contains(el) || el.contains(x.el)))) continue
+    const type = loose ? 'other' : sure
     // 同一个按钮套了几层，留最里面能点的；同一类只留一个
-    const had = out.findIndex((x) => x.type === type)
+    const had = loose ? -1 : out.findIndex((x) => x.type === type)
     // 开着弹窗时，后面的按钮不能点，但仍要从那里看哪几段已经存过
     const off = !!dialog && !dialog.contains(el)
     if (had >= 0) { if (out[had].el.contains(el) && el.matches('button,a,[role=button],input')) out[had].el = el; else if (/^(basic)$/.test(type)) continue; continue }
@@ -492,8 +499,11 @@ export function adders(): { el: HTMLElement; type: GroupType; section: string; t
       if ([...up.querySelectorAll(HEADING)].some((h) => { const t = sectionType(readable(h)); return t && t !== type && MANY.has(t) })) break
       area = up
     }
-    out.push({ el, type, section, text: squash((area as HTMLElement | null)?.innerText ?? '').slice(0, 3000), off })
+    out.push({ el, type, section, text: squash((area as HTMLElement | null)?.innerText ?? '').slice(0, 3000), off, ...(loose ? { loose, section: squash(`${words} ${section}`).slice(0, 80) } : {}) })
   }
+  // 整页只有一个「添加」：页面大标题说的就是它
+  const h = [...document.querySelectorAll<HTMLElement>('h1,h2')].filter((x) => onScreen(x) && !x.closest('nav,header,footer,aside,[data-zhitian]')).map((x) => readable(x)).find((t) => { const k = sectionType(t); return !!k && MANY.has(k) })
+  if (out.length === 1 && !dialog) return [{ ...out[0], ...(blank ? { text: squash(document.body.innerText).slice(0, 6000) } : {}), ...(h && out[0].loose ? { type: sectionType(h)!, section: h, loose: false } : {}) }]
   return out
 }
 

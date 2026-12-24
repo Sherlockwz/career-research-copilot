@@ -1,7 +1,7 @@
 // 一个用户的档案：左边是整理好的资料，右边是固定的 AI 面板。不需要选类别或字段。
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Change, Doc, Group, GroupType, Source, SourceIndex, Vault } from '../lib/types.ts'
-import { TYPE_LABEL } from '../lib/concepts.ts'
+import { BASIC_PARTS, basicPart, TYPE_LABEL } from '../lib/concepts.ts'
 import { deleteDoc, deleteVault, docsOf, updateDoc, updateVault } from '../lib/db.ts'
 import { adoptConflicts, parseDoc } from '../lib/ingest.ts'
 import { cleanName, extOf, fileName } from '../lib/match.ts'
@@ -11,7 +11,7 @@ import { hasCjk } from '../lib/lang.ts'
 import { live } from '../lib/review.ts'
 import { absorbSource, addSource, indexSource, reconnect, writable } from '../lib/sources.ts'
 import { forget, getIndex, getModels, memoryOf, modelReady, patchSource, removeSource, sourcesOf } from '../lib/store.ts'
-import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, longKeys, originOf, owner, renameField, renameSection, sectionTitle, setField, tidyKeys, vaultSize } from '../lib/vault.ts'
+import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, longKeys, originOf, owner, ownTitle, renameField, renameSection, sectionTitle, setField, tidyKeys, vaultSize } from '../lib/vault.ts'
 import { norm } from '../lib/text.ts'
 import { shortTitles } from '../lib/ai.ts'
 import { startJob } from '../lib/jobs.ts'
@@ -79,8 +79,7 @@ function useTitles(vault: Vault, ready: boolean) {
     if (!ready || !keys.length) return
     for (const k of keys) asked.add(`${vault.id}|${k}`)
     void shortTitles(keys).then((ts) => updateVault(vault.id, (v) => {
-      const g = v.groups.find((x) => x.type === 'basic')
-      if (g) keys.forEach((k, i) => { if (ts[i] && g.fields[k] && !g.names?.[k]) renameField(v, g, k, ts[i]) })
+      for (const g of v.groups) keys.forEach((k, i) => { if (ts[i] && g.fields[k] && !g.names?.[k]) renameField(v, g, k, ts[i]) })
     })).catch(() => {})
   }, [vault.updatedAt, ready])
 }
@@ -158,6 +157,8 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
   }
   const basic = vault.groups.find((g) => g.type === 'basic')
   const facts = basic ? inOrder(basic) : []
+  // 个人的基本信息分成几块，地址、籍贯、联系方式不混在一起
+  const blocks = vault.kind === 'org' || !basic ? [{ part: '', xs: facts }] : BASIC_PARTS.flatMap((part) => { const xs = facts.filter(([k, x]) => basicPart(k, fieldName(basic, k, x)) === part); return xs.length ? [{ part: part as string, xs }] : [] })
   const kinds = (Object.keys(TYPE_LABEL) as GroupType[]).filter((t) => t !== 'basic')
   const rows = kinds.flatMap((t): Group[][] => {
     const gs = groupsOf(vault, t)
@@ -167,9 +168,9 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
   const rename = (g: Group, k: string) => (x: string) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) renameField(v, y, k, x) })
   return (
     <div className="facts" ref={box}>
-      {basic && facts.length > 0 && <Row title={<Title vault={vault} g={basic} />}><dl className="kv" data-g={basic.id}>{facts.map(([k, x]) => { const c = pending.find((y) => y.group === basic.id && y.key === k); return (
+      {basic && facts.length > 0 && <Row title={<Title vault={vault} g={basic} />}><div className="parts" data-g={basic.id}>{blocks.map(({ part, xs }) => <section key={part}>{blocks.length > 1 && <h3>{part}</h3>}<dl className="kv">{xs.map(([k, x]) => { const c = pending.find((y) => y.group === basic.id && y.key === k); return (
         <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><Name g={basic} k={k} x={x} kind={vault.kind} save={rename(basic, k)} /><dd><Text label={fieldName(basic, k, x, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /><Cite list={cite(basic, k)} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={fieldName(basic, k, x, vault.kind)} /></span>}</dd></div>
-      ) })}</dl></Row>}
+      ) })}</dl></section>)}</div></Row>}
       {rows.map((gs) => <Row key={gs[0].type + (gs[0].section ?? '')} title={<Title vault={vault} g={gs[0]} />}>{gs.map((g) => <Entry key={g.id} vault={vault} g={g} cite={cite} pending={pending.filter((c) => c.group === g.id)} />)}</Row>)}
     </div>
   )
@@ -194,6 +195,8 @@ function runs(g: Group, k: string, text: string, cite: CiteOf): { text: string; 
   }
   return out
 }
+/** 一看就知道是什么的，不用再写名称；号码、地址、分数要写明 */
+const PLAIN = /^(degree|degreeType|major|department|role|level|language|relation|name|nameEn)$/
 /** 平时像简历里的一条，点开就能改，点别处收起 */
 function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: CiteOf; pending: Change[] }) {
   const [open, setOpen] = useState(false)
@@ -210,14 +213,19 @@ function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: Cite
   }, [open])
   const f = g.fields
   const title = groupTitle(g)
-  const when = f.date || [f.startDate, f.endDate].filter(Boolean).join(' 至 ')
+  const named = !!ownTitle(g)
+  const when = f.date || [f.startDate || (f.issueDate && !f.expiryDate ? `签发于 ${f.issueDate}` : f.issueDate), f.endDate || (f.expiryDate && !f.issueDate ? `有效期至 ${f.expiryDate}` : f.expiryDate)].filter(Boolean).join(' 至 ')
   const body = LONG.filter((k) => f[k] && f[k] !== title)
   // 技能这类只有一串内容的，标题就是内容本身
   const list = LONG.find((k) => LIST.test(k) && f[k] === title && g.parts?.[k])
   // 另一种语言的版本：给一行名称，点开看全部
   const alt = Object.entries(g.alt ?? {}).filter(([k, x]) => x.trim() && !/date$/i.test(k))
   const other = [...alt.filter(([k]) => !LONG.includes(k)), ...alt.filter(([k]) => LONG.includes(k))].map(([, x]) => x).join('，')
-  const sub = Object.entries(f).filter(([k, x]) => x && !title.includes(x) && !/date$/i.test(k) && !LONG.includes(k)).map(([, x]) => x).join('，')
+  const sub = Object.entries(f).filter(([k, x]) => x && !title.includes(x) && !/date$/i.test(k) && !LONG.includes(k)).map(([k, x]) => (PLAIN.test(k) ? x : `${fieldName(g, k, x, vault.kind)} ${x}`)).join('，')
+  // 没有名称的：直接把每一项写出来
+  if (!open && !named) return (
+    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><dl className="kv one">{inOrder(g).map(([k, x]) => <div key={k}><dt>{fieldName(g, k, x, vault.kind)}</dt><dd><button title="点击修改">{x}</button><Cite list={cite(g, k)} /></dd></div>)}</dl></div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
+  )
   if (!open) return (
     <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><b>{list ? runs(g, list, title, cite).map((r, i) => <span key={i}><button title="点击修改">{r.text}</button><Cite list={r.by} /></span>) : <><button title="点击修改">{title}</button>{!body.some((k) => g.parts?.[k]) && <Cite list={cite(g)} />}</>}</b>{when && <time>{when}</time>}{sub && <span>{sub}</span>}{other && <span className="alt clip" title={other}><em>{hasCjk(other) ? '中' : 'EN'}</em>{other}</span>}{body.map((k) => <Body key={k} g={g} k={k} text={f[k]} cite={cite} />)}</div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
   )

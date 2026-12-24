@@ -1,8 +1,8 @@
 // AI 的改动先写进资料并记下来，由用户逐条接受或拒绝；拿不准和有冲突的不写，变成提问。
 import { norm } from './text.ts'
 import type { Ask, Change, Conflict, Extraction, From, Group, Vault } from './types.ts'
-import { TYPE_LABEL } from './concepts.ts'
-import { applyOps, everyField, fieldName, groupTitle, itemize, LIST, mergeExtraction, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
+import { paperOf, TYPE_LABEL } from './concepts.ts'
+import { applyOps, askPapers, moveStray, everyField, fieldName, groupTitle, itemize, LIST, mergeExtraction, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
 
 const same = (a: From, b: From) => a.kind === b.kind && (a.id ?? a.name) === (b.id ?? b.name)
 
@@ -125,6 +125,23 @@ export function settle(v: Vault, answers: Answer[]): { ask: Ask; answer: Answer 
     const a = v.asks?.find((x) => x.id === answer.id)
     if (!a) continue
     const text = answer.text.trim()
+    if (a.move) {
+      if (!answer.picks.length && !text) continue
+      const to = a.move.to[answer.picks[0]]
+      // 自己写了归到哪里的，交给模型
+      if (!to) { rest.push({ ask: a, answer: { ...answer, text } }); continue }
+      moveStray(v, a.move.key, to)
+      v.asks = v.asks!.filter((x) => x !== a)
+      continue
+    }
+    if (a.name) {
+      const g = v.groups.find((x) => x.id === a.name)
+      const title = text || a.options[answer.picks[0]]
+      if (!title) continue
+      if (g) g.fields.title = paperOf(title) ?? title
+      v.asks = v.asks!.filter((x) => x !== a)
+      continue
+    }
     if (!a.fix) { if (text || answer.picks.length) rest.push({ ask: a, answer: { ...answer, text } }); continue }
     if (!text && !answer.picks.length) continue
     const g = v.groups.find((x) => x.id === a.fix!.group)
@@ -149,6 +166,7 @@ export function absorbInto(v: Vault, ex: Extraction, from: From): Change[] {
   let conflicts: Conflict[] = []
   const made = track(v, from, () => { conflicts = mergeExtraction(v, ex, from) })
   ask(v, from, conflicts, ex.asks)
+  askPapers(v)
   return made
 }
 export function applyTracked(v: Vault, ops: Ops, from: From, say?: string): Change[] {

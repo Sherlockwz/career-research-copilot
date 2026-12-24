@@ -268,7 +268,10 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
 .sec > h2 b { font: 600 14px/1.7 -apple-system, "PingFang SC", sans-serif; }
 .sec > h2 small { display: block; font: 400 12.5px/1.6 -apple-system, "PingFang SC", sans-serif; color: var(--dim); }
 .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 26px; }
-.kv > div { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; }
+.kv > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 12px; }
+.kv.one > div { grid-template-columns: 112px minmax(0, 1fr); }
+.parts { display: grid; gap: 22px; }
+.parts h3 { margin-bottom: 8px; font-size: 13px; font-weight: 600; color: var(--ink); }
 .kv .wide { grid-column: 1 / -1; }
 .kv.one { grid-template-columns: 1fr; gap: 8px; }
 .kv dt { color: var(--dim); overflow-wrap: anywhere; min-width: 0; }
@@ -420,14 +423,29 @@ th:last-child, td:last-child { padding-right: 0; }
 .learn-list { position: absolute; z-index: 4; left: 10px; right: 10px; bottom: calc(100% + 6px); max-height: 260px; overflow-y: auto; scrollbar-width: thin; padding: 8px 14px; border-radius: 12px; background: var(--lift); box-shadow: 0 0 0 1px var(--line), 0 14px 34px -12px light-dark(#1a245066, #000); }
 .learn-list label { display: grid; grid-template-columns: 16px minmax(0, 2fr) minmax(0, 3fr); align-items: center; gap: 10px; min-height: 32px; font-size: 13px; cursor: pointer; }
 .learn-list label span { color: var(--dim); overflow-wrap: anywhere; }
-.learn-list label:has(:not(:checked)) b { color: var(--dim); font-weight: 400; }
+.learn-list section + section { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.learn-to { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.learn-to > span { flex: none; color: var(--dim); }
+/* 字段名：中文在上，网页原文在下面做注释 */
+.fn { min-width: 0; }
+.fn small, .res-list .fn small, .learn-list .fn small { display: block; margin-top: 1px; font-size: 11.5px; line-height: 1.35; color: var(--dim); opacity: .85; overflow-wrap: anywhere; }
+.addto { display: grid; gap: 14px; }
+.addto label { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13.5px; cursor: pointer; }
+.addto label input { margin-top: 3px; }
+.addto label b { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.addto label:has(input:not(:checked)) b { color: var(--dim); font-weight: 400; }
+.addto label small { display: block; font-size: 12px; color: var(--dim); }
+.addto .btn.big { width: 100%; }
+.w-view > .addto { padding: 0 18px 18px; }
+.addto .none { padding: 6px 0; }
+.learn-list label:has(input:not(:checked)) b { color: var(--dim); font-weight: 400; }
 .learn + .w-foot { border-color: transparent; }
 .w-acts { display: grid; gap: 10px; padding: 18px; }
 .w-acts .btn { width: 100%; height: 44px; font-size: 15px; }
 .seg.wide button { flex: 1; }
 .res .none { padding: 4px 0; font-size: 13px; }
 .res { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.segs { flex: none; display: flex; align-items: center; gap: 14px; height: 40px; font-size: 13px; }
+.segs { flex: none; display: flex; align-items: center; gap: 12px; white-space: nowrap; height: 40px; font-size: 13px; }
 .segs [role=tab] { height: 100%; color: var(--dim); }
 .segs [role=tab] b { margin-left: 4px; font-weight: 600; }
 .segs [aria-selected=true] { color: var(--ink); font-weight: 600; box-shadow: inset 0 -2px var(--blue); }
@@ -436,7 +454,12 @@ th:last-child, td:last-child { padding-right: 0; }
 .res-list li > div > button { display: grid; align-content: start; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 0 12px; width: 100%; padding: 5px 8px; border-radius: 8px; font-size: 13px; }
 .res-list li > div > button:hover { background: var(--wash); }
 .pickone { display: grid; gap: 6px; padding: 7px 8px 11px; font-size: 13px; }
-.pickone .where { color: var(--dim); overflow-wrap: anywhere; }
+.res-list h3 { padding: 12px 8px 3px; font-size: 13px; font-weight: 600; }
+.upl { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.upl > .where { flex: 1; min-width: 0; text-align: left; }
+.upl > em, .upl > .link { flex: none; font-style: normal; font-size: 12.5px; line-height: 1.6; }
+.upl > em.ok { color: light-dark(#1d8a5f, #55c19a); }
+.pickone .where { overflow-wrap: anywhere; font-weight: 500; }
 .pickone .where:hover { color: var(--blue); }
 .pickone .choice { width: 100%; padding: 7px 12px; border-radius: 9px; background: var(--lift); box-shadow: inset 0 0 0 1px var(--edge); }
 .pickone .choice:hover:not(:disabled) { box-shadow: inset 0 0 0 1.5px var(--blue); background: var(--wash); }
@@ -450,7 +473,7 @@ th:last-child, td:last-child { padding-right: 0; }
 .why { margin-top: -3px; }
 .res-foot { flex: none; height: 34px; display: flex; align-items: center; }
 .pickone .choice > span > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; font-weight: 500; overflow-wrap: anywhere; }
-.res-list li > div > button > span:first-child { color: var(--dim); overflow-wrap: anywhere; }
+.res-list li > div > button > span:first-child { overflow-wrap: anywhere; }
 .res-list b, .learn-list b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .res-list small { display: block; font-size: 12px; color: var(--dim); }
 .read { display: grid; gap: 14px; padding: 0 18px 18px; }

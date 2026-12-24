@@ -2,7 +2,7 @@
 import type { Edit, PageField, WidgetRequest } from './lib/types.ts'
 import { listVaults, migrateLegacy } from './lib/db.ts'
 import { refreshDue } from './lib/refresh.ts'
-import { changeEdits, getActiveVault, getMuted, migrateSettings, setActiveVault, setMuted } from './lib/store.ts'
+import { changeEdits, getActiveVault, getMuted, getQueue, migrateSettings, setActiveVault, setMuted } from './lib/store.ts'
 import { chooseFile } from './content/choose.ts'
 
 // API Key 存在 storage.local，禁止页面脚本读取
@@ -53,6 +53,7 @@ type Msg =
   | { type: 'open'; field?: PageField; near?: unknown }
   | { type: 'count'; count: unknown }
   | { type: 'boot' }
+  | { type: 'resume' }
   | { type: 'choose'; key: string; file: { name: string; mime: string; data: string } }
   | { type: 'mute' }
   | { type: 'hello' }
@@ -82,6 +83,12 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       }
       case 'boot':
         return { muted: (await getMuted()).includes(host), size: (await chrome.storage.local.get('size')).size }
+      // 点「添加」后换了一页，或者保存后回到了列表：窗口跟过来
+      case 'resume': {
+        const q = await getQueue(tabId)
+        if (!q || q.host !== host) return
+        return open(tabId, { mode: 'fill', go: !!q.go && Date.now() - q.go < 20_000, at: Date.now() })
+      }
       case 'size':
         return chrome.storage.local.set({ size: { w: m.w, h: m.h, x: m.x, y: m.y } })
       case 'mute':
@@ -94,7 +101,7 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       }
     }
   }
-  if (!['edit', 'open', 'count', 'boot', 'choose', 'mute', 'hello', 'size'].includes(m.type)) return
+  if (!['edit', 'open', 'count', 'boot', 'resume', 'choose', 'mute', 'hello', 'size'].includes(m.type)) return
   run().then((x) => reply(x ?? null), () => reply(null))
   return true
 })

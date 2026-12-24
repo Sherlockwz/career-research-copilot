@@ -93,9 +93,9 @@ export async function nudge(tabId: number, id: string): Promise<void> {
   const [frame, own] = split(id)
   await within(chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own], func: (x) => globalThis.__zhitian?.nudge(x) }), 3000, SLOW).catch(() => {})
 }
-export async function locate(tabId: number, id: string): Promise<void> {
+export async function locate(tabId: number, id: string, edit = false): Promise<void> {
   const [frame, own] = split(id)
-  await chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own], func: (x) => globalThis.__zhitian?.locate(x) })
+  await chrome.scripting.executeScript({ target: { tabId, frameIds: [frame] }, args: [own, edit] as [string, boolean], func: (x, e) => globalThis.__zhitian?.locate(x, e) })
 }
 export async function fingerprint(tabId: number): Promise<string> {
   const rs = await everywhere(tabId, () => globalThis.__zhitian?.fingerprint() ?? location.href)

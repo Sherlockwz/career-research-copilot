@@ -1,8 +1,8 @@
 // 全项目共享的数据类型
 
 export type GroupType =
-  | 'basic' | 'education' | 'work' | 'internship' | 'project' | 'research'
-  | 'award' | 'certificate' | 'publication' | 'language' | 'skill' | 'family' | 'qa' | 'other'
+  | 'basic' | 'document' | 'education' | 'work' | 'internship' | 'project' | 'research'
+  | 'award' | 'certificate' | 'publication' | 'exam' | 'language' | 'skill' | 'family' | 'qa' | 'other'
 
 /** 内容从哪里来：哪份文件、哪个连接器，或用户自己说的 */
 export interface From { kind: 'doc' | 'conn' | 'say' | 'page'; id?: string; name: string; at: number }
@@ -23,6 +23,8 @@ export interface Group {
   parts?: Record<string, Record<string, From[]>>
   /** 用户改过、或者自动拟的标题：键 → 显示的名字 */
   names?: Record<string, string>
+  /** 用户说过就放在这里的键，不再问 */
+  kept?: string[]
   /** 改名后并进标准项的旧键 → 现在的键，网页上记住的对应关系还能用 */
   aka?: Record<string, string>
   /** 1.1 及以前的来源，只有名字 */
@@ -36,7 +38,7 @@ export interface Change { id: string; from: From; at: number; kind: 'set' | 'add
 /** 模型提出的问题 */
 export interface Doubt { q: string; options: string[]; multi?: boolean; /** 相关的原文 */ about?: string }
 /** 等用户回答的问题。fix 为两处说法冲突，选了就直接改；hold 为主人对不上、先没存的内容 */
-export interface Ask extends Doubt { id: string; from: From; at: number; say?: string; fix?: { group: string; key: string; current: string; incoming: string }; hold?: Extraction }
+export interface Ask extends Doubt { id: string; from: From; at: number; say?: string; fix?: { group: string; key: string; current: string; incoming: string }; hold?: Extraction; /** 回答的是这一条的名称，例如有效期是哪份证件的 */ name?: string; /** 放错地方的一项该归到哪里：to 与 options 一一对应，是条目 id、new:类型、keep 或 del */ move?: { key: string; to: string[] } }
 
 /** 一个用户（一份身份）：某个人，或一家公司、一个机构。同一个人可以有几份 */
 export interface Vault {
@@ -151,7 +153,7 @@ export interface PageInfo {
 }
 
 /** 「添加一段」的按钮：点一下多出一段经历 */
-export interface Adder { id: string; type: GroupType; /** 这一块里已经写成文字的内容，用来看哪几段已经保存过 */ text: string; /** 被弹窗挡住，现在不能点 */ off?: boolean }
+export interface Adder { id: string; type: GroupType; /** 看不出加的是哪一类，type 不算数 */ loose?: boolean; /** 按钮和它所在区块的文字 */ title?: string; /** 这一块里已经写成文字的内容，用来看哪几段已经保存过 */ text: string; /** 被弹窗挡住，现在不能点 */ off?: boolean }
 /** 页面上框的颜色：绿的填好了，橙的等确认，红的没填上 */
 export type Mark = 'ok' | 'ask' | 'none'
 
@@ -173,7 +175,7 @@ export interface FillPlan {
   from?: string
 }
 /** 拿不准时给用户选的一项。ref 为它在资料里的依据 */
-export interface Choice { value: string; ref?: string; /** 上传框推荐的文件 */ doc?: string }
+export interface Choice { value: string; ref?: string; /** 上传框推荐的文件 */ doc?: string; /** 这是哪一份的，例如护照 */ note?: string }
 
 export interface ApplyItem { fieldId: string; value?: string; file?: { name: string; mime: string; data: string }; review: boolean; /** 上传框被页面换掉时，按标签找回来 */ like?: string }
 /** options：点开自定义下拉框后看到的选项，没选中时用来再匹配一次 */

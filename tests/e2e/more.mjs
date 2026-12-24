@@ -105,7 +105,7 @@ try {
   // 弹窗里的经历：点开、填好，由用户自己保存，存完接着下一段
   const saved = () => p.locator('#award li').allTextContents()
   for (const title of ['国家奖学金', 'ACM 银奖']) {
-    if (!(await p.locator('.modal').count())) await w.getByRole('button', { name: '继续填写' }).click()
+    // 第一条由「填写」打开，保存后看到列表里有了，自己接着开下一条
     await until(`弹窗填好 ${title}`, async () => (await p.locator('.modal input').first().inputValue().catch(() => '')) === title)
     if (shots) await p.screenshot({ path: `${shots}/m-dialog.png` })
     await p.locator('.modal button').click()
@@ -118,14 +118,17 @@ try {
   await p.locator('#res').pressSequentially('Yes')
   await p.locator('#zz').pressSequentially('T2039')
   await w.getByRole('button', { name: /你补填了 2 项/ }).click()
-  await w.getByRole('button', { name: /^存/ }).click()
+  await w.getByRole('button', { name: /^存(进资料| \d)/ }).click()
   await w.getByText(/已存进资料/).waitFor()
   await show()
   await until('刷新后填上', async () => (await p.locator('#res').inputValue()) === 'Yes' && (await p.locator('#zz').inputValue()) === 'T2039')
   step('存进资料：刷新网页后直接填上')
 
   // 网页平时没有上传框，两个按钮的名字还一样
-  await w.getByRole('tab', { name: /待确认/ }).click()
+  const files = w.getByRole('tab', { name: /文件上传/ })
+  assert.equal(await files.locator('b').textContent(), '2')
+  await files.click()
+  if (shots) await p.screenshot({ path: `${shots}/m-files.png` })
   await w.locator('.choice', { hasText: '实习证明' }).click()
   await until('放进第二个', async () => /实习证明.*pdf 2$/.test(await p.locator('#o2').textContent()))
   assert.equal(await p.locator('#o1').textContent(), '')

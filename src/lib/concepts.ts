@@ -15,6 +15,12 @@ const c = (type: GroupType, key: string, zh: string, re: RegExp, generic = false
 
 // 顺序即优先级：越具体越靠前。正则作用于「小写、保留空格」的标签文本
 export const CONCEPTS: Concept[] = [
+  // 证件：每份一条。有效期、签发日期必须说清是哪一份的，见 match.ts
+  c('document', 'title', '证件名称', /证件名称/),
+  c('document', 'number', '号码', /^号码$/),
+  c('document', 'issueDate', '签发日期', /(身份证|护照|证件|passport|identity|identif|\bid\b).{0,16}(签发|发证|颁发|issu)\S{0,3}.{0,4}(日期|时间|日|date)?|(签发|发证)(日期|时间)|date of issue|issu(e|ed|ing|ance) date/),
+  c('document', 'expiryDate', '有效期至', /((身份证|护照|证件|passport|identity|identif|\bid\b).{0,16})?(有效(期限?|日期|截止)(截?止|至)?(日期|时间)?|到期(日期?|时间)|失效日期|expir\w*( date)?|valid (until|till|thru|through|to)|validity)/),
+  c('document', 'issuer', '签发机关', /(签发|发证)(机关|机构|单位|地点?)|issuing (authority|office|body|place)|place of issue/),
   // 基本信息
   c('basic', 'nameEn', '英文名', /英文(姓)?名|姓名拼音|拼音|english name|name in english/),
   c('basic', 'lastName', '姓', /^姓(氏)?$|last ?name|family ?name|surname/),
@@ -45,7 +51,8 @@ export const CONCEPTS: Concept[] = [
   c('basic', 'expectedSalary', '期望薪资', /(期望|意向|expected|desired).{0,6}(薪|工资|salary|compensation)/),
   c('basic', 'expectedCity', '期望城市', /(期望|意向|目标|preferred|desired).{0,6}(城市|地点|地区|city|location)/),
   c('basic', 'availableDate', '到岗时间', /到岗|入职时间|可入职|available (from|date)|start working|earliest start/),
-  c('basic', 'address', '通讯地址', /(通讯|联系|家庭|居住|详细|收货|邮寄|现住)(地)?址|^地址$|street|(?<!\b(school|university|institution|college|company|employer|office|bank|web|ip)('s)?\s)address/),
+  c('basic', 'homeAddress', '家庭住址', /家庭.{0,3}(住|地)址|家庭所在地|(home|permanent|family) (mailing )?address/),
+  c('basic', 'address', '通讯地址', /(通讯|联系|居住|详细|收货|邮寄|现住)(地)?址|^地址$|street|(?<!\b(school|university|institution|college|company|employer|office|bank|web|ip)('s)?\s)address/),
   c('basic', 'province', '省份', /^省(份)?$|所在省|province|^state$/),
   c('basic', 'city', '现居城市', /现居|(?<![校院司位构口籍])所在(城市|地)|居住(城市|地)|常住|^城市$|current (city|location)|^city$|^location$|(place|city) of residence|(current|permanent) residence|residential (address|region)/),
   c('basic', 'country', '国家/地区', /^国家|所在国|国家.?地区|^country/),
@@ -54,6 +61,8 @@ export const CONCEPTS: Concept[] = [
   c('basic', 'name', '姓名', /name in chinese|chinese (full )?name|中文(姓)?名|姓名|真实姓名|名字|称呼|联系人$|full ?name|your ?name|legal name|^name$|applicant name/),
 
   // 教育
+  c('education', 'address', '学校地址', /(学校|院校|学院|school|university|college|institution)('s)?.{0,3}(地址|address)/),
+  c('education', 'city', '学校所在地', /(学校|院校)所在(地|城市)/),
   c('education', 'school', '学校', /学校|院校|毕业院|就读(于|单位)|大学名|university|college|school|institution/),
   c('education', 'department', '学院', /学院|院系|系别|department|faculty/),
   c('education', 'degreeType', '学习形式', /学习形式|是否全日制|培养方式|study mode/),
@@ -68,7 +77,9 @@ export const CONCEPTS: Concept[] = [
   c('education', 'advisor', '导师', /导师|advisor|supervisor/),
 
   // 工作 / 实习（work 与 internship 共用键）
-  c('work', 'organization', '公司/单位', /公司|单位|雇主|企业|实习(单位|机构)|company|employer|organi[sz]ation/),
+  c('work', 'address', '单位地址', /(公司|单位|工作|办公|employer|company|office|work\w*)('s)?.{0,3}(地址|address)/),
+  c('work', 'city', '工作地点', /工作(地点|城市)|work(ing)? (location|city)/),
+  c('work', 'organization', '公司/单位', /公司|单位|雇主|企业|实习(单位|机构)|^机构名称|company|employer|organi[sz]ation/),
   c('work', 'role', '职位', /职位|职务|岗位|担任|job title|position|\btitle\b|\brole\b/),
   c('work', 'department', '部门', /部门|department|team/),
   c('work', 'description', '工作内容', /(工作|实习)(内容|描述|职责|经历描述|业绩)|responsibilit|job description/),
@@ -80,6 +91,16 @@ export const CONCEPTS: Concept[] = [
   c('project', 'link', '项目链接', /项目(链接|地址|网址)|project (url|link)/),
   c('project', 'description', '项目描述', /项目(描述|介绍|内容|简介|成果)|project description/),
   c('research', 'title', '课题名称', /课题|研究(题目|项目)/),
+
+  // 考试：每场一条
+  c('exam', 'title', '考试名称', /(考试|测试)(名称|类型|类别|种类|项目)|(test|exam\w*) (type|name|taken)|(type|name) of (the )?(english )?(\w+ )?(test|exam)|english (test|exam\w*)$|(language|proficiency) test$/),
+  c('exam', 'listening', '听力', /听力|listening/),
+  c('exam', 'reading', '阅读', /阅读(?!并)|reading/),
+  c('exam', 'writing', '写作', /写作|writing/),
+  c('exam', 'speaking', '口语', /口语|speaking/),
+  c('exam', 'score', '总分', /总分|考试成绩|分数|(overall|total|test|exam) (score|band|result)|band score|^scores?$/),
+  c('exam', 'date', '考试日期', /考试(日期|时间)|(test|exam\w*) date|date of (the )?(test|exam\w*)/),
+  c('exam', 'number', '准考证号/成绩单编号', /准考证|成绩单编号|(test report form|trf|registration|candidate|test|exam\w*) (no\b|number|id\b)/),
 
   // 奖项 / 证书 / 论文 / 语言 / 技能 / 家庭
   c('award', 'title', '奖项名称', /(获奖|奖项|奖励|荣誉|竞赛|奖学金)(名称|经历|情况)?|award|honou?r|scholarship/),
@@ -103,6 +124,10 @@ export const CONCEPTS: Concept[] = [
   c('other', 'description', '描述', /描述|说明|内容|职责|详情|description|details|summary/, true),
   c('other', 'title', '名称', /名称|标题|\bname\b|title/, true),
   c('other', 'city', '地点', /地点|城市|location|city/, true),
+  c('other', 'address', '地址', /地址|address/, true),
+  c('other', 'country', '国家/地区', /国家|country|territory/, true),
+  c('other', 'province', '省份', /省份|province/, true),
+  c('other', 'postcode', '邮编', /邮编|post(al)? ?code/, true),
   c('other', 'link', '链接', /链接|网址|url|link/, true),
   c('other', 'level', '级别', /级别|等级|level/, true),
   c('other', 'role', '角色', /角色|role/, true),
@@ -135,23 +160,24 @@ export const ORG_CONCEPTS: Concept[] = [
 export const conceptsFor = (kind: Kind) => (kind === 'org' ? ORG_CONCEPTS : CONCEPTS)
 
 export const TYPE_LABEL: Record<GroupType, string> = {
-  basic: '基本信息', education: '教育经历', work: '工作经历', internship: '实习经历', project: '项目经历',
-  research: '科研经历', award: '获奖荣誉', certificate: '证书证明', publication: '论文成果', language: '语言能力',
+  basic: '基本信息', document: '证件', education: '教育经历', work: '工作经历', internship: '实习经历', project: '项目经历',
+  research: '科研经历', award: '获奖荣誉', certificate: '证书证明', publication: '论文成果', exam: '考试成绩', language: '语言能力',
   skill: '技能', family: '家庭成员', qa: '常用问答', other: '其他信息',
 }
 
 const SECTION_RE: [GroupType, RegExp][] = [
   ['family', /家庭|家属|亲属|family/],
-  ['education', /教育|学历|学业|就读|education|academic background/],
+  ['education', /教育|学历|学业|就读|education|academic (background|qualification|record|history|detail)|degrees? obtained/],
   ['internship', /实习|internship/],
   ['research', /科研|研究经历|课题|research/],
   ['project', /项目|project/],
   ['award', /获奖|奖项|奖励|荣誉|竞赛|award|honou?r/],
-  ['certificate', /证书|资格|certificat|licen/],
+  ['certificate', /证书|资格|certificat|licen|(professional|vocational|other) qualification|^qualifications?$/],
   ['publication', /论文|著作|发表|publication/],
+  ['exam', /考试成绩|考试信息|(语言|英语|标准化)考试|test scores?|exam(ination)?s?\b|(language|english) (proficiency )?tests?\b/],
   ['language', /语言能力|外语|languages?/],
   ['skill', /技能|skill/],
-  ['work', /工作经[历验]|任职|从业|职业经历|(work|professional|employment) ?(experience|history)?|experience/],
+  ['work', /工作经[历验]|任职|从业|职业经历|\bwork(ing)?\b|(professional|employment) (experience|history|record)|\bemployment\b|experience/],
   ['basic', /基本信息|个人信息|联系(方式|信息)|求职意向|basic|personal (info|detail)|contact/],
 ]
 export function sectionType(s: string): GroupType | null {
@@ -175,14 +201,16 @@ export function keyLabel(type: GroupType, key: string, kind: Kind = 'person'): s
 /** 各类型新增时默认给出的空字段 */
 export const TEMPLATE: Record<GroupType, string[]> = {
   basic: ['name', 'phone', 'email', 'gender', 'birthday', 'city'],
-  education: ['school', 'degree', 'major', 'startDate', 'endDate', 'gpa'],
-  work: ['organization', 'role', 'startDate', 'endDate', 'description'],
-  internship: ['organization', 'role', 'startDate', 'endDate', 'description'],
+  document: ['title', 'number', 'issueDate', 'expiryDate', 'issuer'],
+  education: ['school', 'degree', 'major', 'startDate', 'endDate', 'gpa', 'city', 'address'],
+  work: ['organization', 'role', 'startDate', 'endDate', 'city', 'address', 'description'],
+  internship: ['organization', 'role', 'startDate', 'endDate', 'city', 'address', 'description'],
   project: ['title', 'role', 'startDate', 'endDate', 'description'],
   research: ['title', 'role', 'startDate', 'endDate', 'description'],
   award: ['title', 'level', 'date', 'issuer'],
   certificate: ['title', 'number', 'date', 'issuer'],
   publication: ['title', 'authors', 'venue', 'date', 'link'],
+  exam: ['title', 'score', 'listening', 'reading', 'writing', 'speaking', 'date', 'number', 'expiryDate'],
   language: ['language', 'level'],
   skill: ['items'],
   family: ['name', 'relation', 'phone', 'organization'],
@@ -225,3 +253,24 @@ export const QUALIFIED =
 
 /** 公司填表时，只有这些才算「别人」 */
 export const QUALIFIED_ORG = /紧急|父|母|配偶|家长|推荐人|证明人|emergency|referee|referr/i
+
+/** 说的是哪一份证件。有效期、签发日期只有知道是哪份的才有用 */
+const PAPERS: [string, RegExp][] = [
+  ['护照', /护照|passport/i], ['港澳通行证', /港澳|往来港|hong ?kong.{0,12}permit/i], ['台湾通行证', /台湾.{0,4}通行证|往来台湾/i], ['居留许可', /居留|residence permit/i], ['签证', /签证|\bvisa\b/i],
+  ['驾驶证', /驾驶证|驾照|driv\w+ licen/i], ['社保卡', /社保卡/i], ['学生证', /学生证|student (id|card)/i], ['居民身份证', /身份证(?!件)|(identity|\bid) card|national id|resident id/i],
+]
+export const PAPER_NAMES = ['居民身份证', '护照', '港澳通行证']
+/** 基本信息里的几块，各是说什么的 */
+const PARTS: [string, RegExp][] = [
+  ['联系方式', /^(phone|phoneCode|email|wechat|qq|github|linkedin|homepage)$|电话|邮箱/],
+  ['现居地', /^(country|province|city|区县|街道|address|homeAddress|postcode)$|现居|居住(地|城市)/],
+  ['籍贯与户口', /^(nativePlace|hukou)$|籍贯|户口|户籍|出生地/],
+  ['求职意向', /^(expected\w+|availableDate)$|期望|意向/],
+  ['身份', /^(name\w*|lastName|firstName|gender|birthday|age|nationality|ethnicity|politics|marriage|id\w+|passport|height|weight)$/],
+]
+export const BASIC_PARTS = ['身份', '联系方式', '现居地', '籍贯与户口', '求职意向', '其他'] as const
+export const basicPart = (key: string, name: string): (typeof BASIC_PARTS)[number] => {
+  const k = key.replace(/^~/, '')
+  return (PARTS.find(([, re]) => re.test(k))?.[0] ?? PARTS.find(([, re]) => re.test(name))?.[0] ?? '其他') as (typeof BASIC_PARTS)[number]
+}
+export const paperOf = (s: string): string | null => PAPERS.find(([, re]) => re.test(s))?.[0] ?? null

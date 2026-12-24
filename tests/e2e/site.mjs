@@ -32,6 +32,7 @@ const next=(from,to)=>from.addEventListener('change',()=>setTimeout(()=>{to.inne
 next(p,c);next(c,d);document.querySelectorAll('.raw').forEach(s=>s.addEventListener('change',draw));draw()
 </script>`
 const reply = (system, user) => {
+  if (system.includes('翻译成指定的语言')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|.*"软件工程"$/gm)].map((x) => [x[1], 'Software Engineering'])) }
   if (!system.includes('网页表单')) return {}
   const a = {}
   for (const [, n, label] of user.matchAll(/^(\d+)\|([^|\n]*)/gm)) if (/^major/i.test(label)) a[n] = ['Software Engineering', '@education.0.major']
@@ -114,7 +115,9 @@ try {
   assert.equal(await val('#ad'), '')
   await item('Address').locator('.choice', { hasText: '浙江省杭州市' }).waitFor()
   assert.equal(await p.locator('#cv').evaluate((e) => e.files.length), 0)
+  await w.getByRole('tab', { name: /文件上传/ }).click()
   await item('Curriculum Vitae').locator('.choice', { hasText: '.pdf' }).waitFor()
+  await w.getByRole('tab', { name: /待确认/ }).click()
   step('联动下拉：能填的逐级填好，网页自动带出的列进待确认；译文提醒核对，不够详细的不填')
 
   const frames = () => p.evaluate(() => [...document.querySelectorAll('.skin')].map((e) => e.style.outline))

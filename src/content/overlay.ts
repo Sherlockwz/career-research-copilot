@@ -1,7 +1,7 @@
 // 网页上的两个入口：右下角的填写按钮、上传框旁的「从这里选择」。都画在封闭的 Shadow DOM 里，不改动网页自身的结构。
 import type { PageField } from '../lib/types.ts'
-import { CONCEPTS, ORG_CONCEPTS } from '../lib/concepts.ts'
-import { collect, type Control } from './dom.ts'
+import { CONCEPTS, ORG_CONCEPTS, TYPE_LABEL } from '../lib/concepts.ts'
+import { adders, collect, type Control } from './dom.ts'
 
 interface Count { total: number; known: number; texts: number; files: number; password: boolean }
 
@@ -110,9 +110,11 @@ export function startOverlay(): void {
     if (!top) return
     const all = [...counts.values()]
     const sum = all.reduce((a, c) => ({ total: a.total + c.total, known: a.known + c.known, texts: a.texts + c.texts, files: a.files + c.files, password: a.password || c.password }), { total: 0, known: 0, texts: 0, files: 0, password: false })
-    const ok = worth(sum) || !!status
+    // 没有表单、但能往里添加经历的列表页
+    const list = !sum.total && !sum.password ? adders().find((x) => !x.loose && !x.off) : undefined
+    const ok = worth(sum) || !!status || !!list
     if (ok && muted === null) muted = !!(await send({ type: 'boot' }))?.muted
-    text.textContent = status || `填写 ${sum.total} 项`
+    text.textContent = status || (list ? `添加${TYPE_LABEL[list.type]}` : `填写 ${sum.total} 项`)
     pill.hidden = !ok || !!muted || opened()
     if (!pill.hidden) show()
   }
@@ -353,4 +355,5 @@ export function startOverlay(): void {
       case 'count': counts.set(m.frameId, m.count); void paint(); return
     }
   })
+  void send({ type: 'resume' })
 }

@@ -1,9 +1,9 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
-import type { Adder, FillPlan, Group, GroupType, PageField, Vault } from './types.ts'
-import { conceptsFor, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
+import type { Adder, Choice, FillPlan, Group, GroupType, PageField, Vault } from './types.ts'
+import { canonicalKey, conceptsFor, keyLabel, paperOf, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
 import { fieldLang, hasCjk, needsZh, pageLang, toChinese, toEnglish, unread, type Lang } from './lang.ts'
 import { datePart, formatDate, matchOption, norm, placeOf, provinceNames, provinceOf, regions } from './text.ts'
-import { basicOf, groupsOf, resolveRef, variant } from './vault.ts'
+import { basicOf, fieldName, groupsOf, resolveRef, variant } from './vault.ts'
 
 export interface MemoryItem { ref: string; at: number; by: 'user' | 'ai'; rev?: string; /** 用户在这个框里亲手写的是哪种语言，和页面的语言不同时才记 */ lang?: Lang }
 export type SiteMemory = Record<string, MemoryItem>
@@ -18,7 +18,19 @@ export interface MatchResult {
   foreign: { field: PageField; ref: string; value: string }[]
   /** 能添加多段的区块：现在有几段、资料里还有几段可填 */
   entries: Map<GroupType, { have: number; want: number }>
+  /** 每一类里还没填到页面上的是哪几条 */
+  rest: Map<GroupType, string[]>
+  /** 有几种可能，要用户选的 */
+  unsure: { field: PageField; choices: Choice[]; note: string }[]
+  /** 认得的字段叫什么（中文） */
+  names: Map<string, string>
+  /** 这个字段在第几段经历里 */
+  block: Map<string, number>
+  /** 用户在这个字段里写的，该存到哪一条的哪一项 */
+  home: Map<string, string>
 }
+/** 用户指定要填的几条。alone 为整页（或弹窗）只填这一条 */
+export interface Chosen { type: GroupType; ids: string[]; alone?: boolean }
 
 const words = (s: string) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_\-.[\]]+/g, ' ').toLowerCase().trim()
 
@@ -61,6 +73,8 @@ export function vague(f: PageField, value: string): boolean {
   return value.replace(/^(中国|中华人民共和国)/, '').replace(regions(value).join(''), '').replace(/[\s,，/]/g, '').length < 4
 }
 
+/** 这一条就是用户写的那个吗：同一个名字，或者是它的另一种语言 */
+export const calledSo = (vault: Vault, g: Group, name: string): boolean => { const v = norm(name); return callings(vault, g).some((n) => n === v || (Math.min(n.length, v.length) >= 4 && (n.includes(v) || v.includes(n)))) }
 export const translated = (from: string) => `由「${from.replace(/\s+/g, ' ').slice(0, 24)}」翻译`
 
 const LONG_OK = new Set(['summary', 'scope', 'description', 'address', 'courses', 'hobbies', 'items', 'authors', 'title'])
@@ -73,7 +87,9 @@ function findConcept(f: PageField, sect: GroupType | null, list: Concept[]): Hit
   const allowed = (c: Concept) => {
     if (t === 'family') return ['name', 'relation', 'phone', 'organization', 'role', 'age', 'birthday'].includes(c.key) && c.type !== 'project'
     if (!t || t === 'basic') return true
-    return c.type === t || c.generic || c.type === 'basic' || (t === 'research' && c.type === 'project')
+    // 工作经历里的国家、地址说的是那段经历的，不是本人的
+    if (c.type === 'basic' && ['country', 'province', 'city', 'address', 'homeAddress', 'postcode', '区县'].includes(c.key)) return false
+    return c.type === t || c.generic || c.type === 'basic' || (t === 'language' && c.type === 'exam') || (t === 'research' && c.type === 'project')
   }
   const sources: [string, number][] = [
     [f.label.replace(/[(（【[].*?[)）】\]]/g, ' ').toLowerCase(), 1],
@@ -180,8 +196,27 @@ export function placeNames(vault: Vault, step: Level, born = ''): string[] {
   return [...new Set(step === 'province' ? out.flatMap((x) => [x, ...provinceNames(x)]) : out)]
 }
 
-export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[] = [], adders: Adder[] = []): MatchResult {
-  const out: MatchResult = { plans: [], unresolved: [], missing: [], foreign: [], entries: new Map() }
+/** 一条经历的各种叫法：两种语言的版本，加上翻译过的 */
+function callings(vault: Vault, g: Group): string[] {
+  const own = [g.fields, g.alt ?? {}].map((f) => f.school || f.organization || f.title || f.language || f.name || '').filter(Boolean)
+  return [...own, ...own.flatMap((x) => [vault.en?.[x], vault.draft?.[x]])].flatMap((x) => { const n = norm(x ?? ''); return n.length >= (hasCjk(n) ? 2 : 4) ? [n] : [] })
+}
+/** 页面上已经写着这一条了 */
+export const written = (vault: Vault, g: Group, text: string): boolean => { const t = norm(text); return callings(vault, g).some((n) => t.includes(n)) }
+/** 每类经历靠哪一项认出是哪一条 */
+export const IDENT: Partial<Record<GroupType, string>> = { education: 'school', work: 'organization', internship: 'organization', project: 'title', research: 'title', award: 'title', certificate: 'title', publication: 'title', exam: 'title', language: 'language', family: 'name' }
+/** 页面上叫「工作」的，也可以填实习 */
+export const COUSIN: Partial<Record<GroupType, GroupType>> = { work: 'internship', internship: 'work', project: 'research', research: 'project' }
+type Blocks = Map<GroupType, { value: string; ours: boolean }[]>
+
+export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[] = [], adders: Adder[] = [], chosen: Chosen[] = []): MatchResult {
+  // 先看页面上已经填着的是哪几条，剩下的空段再按顺序往下排
+  const blocks: Blocks = new Map()
+  const first = matchOnce(fields, vault, memory, rev, rules, adders, chosen, new Map(), blocks)
+  return [...blocks.values()].some((xs) => xs.some((x) => x?.value)) ? matchOnce(fields, vault, memory, rev, rules, adders, chosen, blocks, new Map()) : first
+}
+function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[], adders: Adder[], chosen: Chosen[], had: Blocks, found: Blocks): MatchResult {
+  const out: MatchResult = { plans: [], unresolved: [], missing: [], foreign: [], entries: new Map(), rest: new Map(), unsure: [], names: new Map(), block: new Map(), home: new Map() }
   const lang = pageLang(fields)
   const steps = levels(fields)
   const sigs = signatures(fields)
@@ -204,28 +239,42 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
 
   const pool = (type: GroupType): GroupType => {
     if (groupsOf(vault, type).length) return type
-    const alt = ({ work: 'internship', internship: 'work', project: 'research', research: 'project' } as Partial<Record<GroupType, GroupType>>)[type]
+    const alt = COUSIN[type]
     // 表单自己有实习区块时，不把实习再填进工作区块
     return alt && !sections.has(alt) && groupsOf(vault, alt).length ? alt : type
   }
 
   /** 已经在页面上保存成文字的几段不再填，剩下的按顺序来 */
-  const left = new Map<GroupType, number[]>()
-  const leftOf = (type: GroupType, from: GroupType): number[] => {
+  const left = new Map<GroupType, string[]>()
+  /** 页面上每一段各用哪一条，写成 internship.0 这样 */
+  const leftOf = (type: GroupType, from: GroupType): string[] => {
     let x = left.get(type)
     if (!x) {
-      const text = norm(adders.find((a) => a.type === type)?.text ?? '')
-      const name = (g: Group) => [g.fields, g.alt ?? {}].map((f) => norm(f.school || f.organization || f.title || f.language || f.name || '')).filter((n) => n.length >= 2)
-      x = groupsOf(vault, from).flatMap((g, i) => (text && name(g).some((n) => text.includes(n)) ? [] : [i]))
+      const pick = chosen.find((c) => c.type === type)
+      const at = (t: GroupType) => groupsOf(vault, t).map((g, i) => ({ g, ref: `${t}.${i}` }))
+      const all = [...at(from), ...(pick && COUSIN[from] ? at(COUSIN[from]!) : [])]
+      const text = adders.find((a) => a.type === type)?.text ?? ''
+      const blocks = had.get(type) ?? []
+      const fixed = Array.from(blocks, (b) => { const v = norm(b?.value ?? ''); return v ? all.find(({ g }) => calledSo(vault, g, b.value)) : undefined })
+      const rest = (pick ? pick.ids.flatMap((id) => all.find(({ g }) => g.id === id) ?? []) : all.filter(({ g }) => !text || !written(vault, g, text))).filter((y) => !fixed.includes(y))
+      const none = (i: number) => `${from}.${groupsOf(vault, from).length + i}`
+      x = blocks.length ? Array.from(blocks, (b, i) => fixed[i]?.ref ?? (pick && !pick.alone && b?.value && !b.ours ? none(i) : rest.shift()?.ref ?? none(i))) : []
+      out.rest.set(type, rest.map(({ g }) => g.id))
+      x.push(...rest.map((y) => y.ref))
       left.set(type, x)
     }
     return x
   }
+  /** 这张表里选的是哪种证件 */
+  const paperHere = (): string | null => {
+    const f = fields.find((x) => /证件(类型|类别|种类)|id ?type|document type|type of (id\b|identif)/i.test(x.label))
+    return f ? paperOf(f.value) ?? paperOf(resolveRef(vault, 'basic.idType') ?? '') : null
+  }
 
   /** 省市区下拉：几个框常共用「详细地址」一个标签，看选项里有哪一级 */
   const region = (f: PageField, ref: string): boolean => {
-    if (org || (f.kind !== 'select' && f.kind !== 'combo') || !/^basic\.(address|province|city|nativePlace|hukou|country|区县)$/.test(ref)) return false
-    const born = ref.match(/nativePlace|hukou/)?.[0] ?? ''
+    if (org || (f.kind !== 'select' && f.kind !== 'combo') || !/^basic\.(address|province|city|nativePlace|hukou|country|区县|homeAddress)$/.test(ref)) return false
+    const born = ref.match(/nativePlace|hukou|homeAddress/)?.[0] ?? ''
     const step = steps.get(f.id)
     const levelsOf: Level[] = ['province', 'city', '区县']
     const own = levelsOf.map((l) => placeNames(vault, l, born)[0]).filter((x, i, all) => x && all.indexOf(x) === i)
@@ -257,7 +306,18 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     if (region(f, ref)) return
     if (f.kind === 'select' && !f.options.length) return void out.missing.push({ field: f, what: '资料：选好上一级后才有选项', asked: true })
     const found = resolveRef(vault, ref)
-    if (!found) return void out.missing.push({ field: f, what, ref })
+    if (!found) {
+      // 家庭住址和通讯地址不一定是同一个，问过才用
+      const near = ({ 'basic.homeAddress': 'basic.address', 'basic.address': 'basic.homeAddress' } as Record<string, string>)[ref]
+      const other = near && resolveRef(vault, near)
+      if (other) {
+        const lang2 = fieldLang(f, lang, rules)
+        const v = adapt(f, f.options.length ? other : variant(vault, near, lang2) ?? (lang2 === 'en' ? toEnglish(vault, near, other) : other) ?? '')
+        const name = keyLabel('basic', near.slice(6))
+        return void (v && !vague(f, v) ? out.unsure.push({ field: f, choices: [{ value: v, ref: near }], note: `资料里没有「${what}」，只有「${name}」` }) : out.missing.push({ field: f, what: `资料：资料里没有「${what}」，只有「${name}」`, ref, asked: true }))
+      }
+      return void out.missing.push({ field: f, what, ref })
+    }
     let value = found
     let from: string | undefined
     // 选项靠含义匹配，不用翻译；写字的框要和页面同一种语言。先用资料里现成的那种语言，没有才翻译
@@ -285,19 +345,25 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     if (f.kind === 'file') continue
 
     const known = memory[sigs.get(f.id)!]
-    if (known?.ref) {
+    const sect = org ? null : sectionType(f.section)
+    // 记得的是哪一项；页面上能填好几段时，第几段要现看，不能总用上次那一条
+    const told = known?.ref?.match(/^(\w+)\.\d+\.(.+)$/)
+    const many = told && IDENT[told[1] as GroupType] && ((sect && sect !== 'basic') || chosen.length > 0 || adders.some((a) => a.type === told[1])) ? { type: told[1] as GroupType, key: told[2] } : null
+    if (known?.ref && !many) {
       const type = known.ref.split('.')[0] as GroupType
       if (type !== 'basic') lastType = type
+      const [, , at, key] = known.ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/) ?? []
+      const g = type === 'basic' ? base : groupsOf(vault, type)[+(at ?? 0)]
+      if (key) out.names.set(f.id, fieldName(g ?? { type }, key, '', vault.kind))
       propose(f, known.ref, known.by === 'user' ? 0.98 : 0.9, 'memory', f.label, known.lang)
       continue
     }
 
     const auto = AUTOCOMPLETE[f.autocomplete.toLowerCase().split(/\s+/).at(-1) ?? '']
-    const sect = org ? null : sectionType(f.section)
     const other = qualified.test(f.label) || (sect !== 'family' && qualified.test(f.section))
-    const byLabel = custom.get(norm(fullLabel(f))) ?? (other || sect === 'family' ? undefined : custom.get(norm(f.label)))
+    const byLabel = many ? undefined : custom.get(norm(fullLabel(f))) ?? (other || sect === 'family' ? undefined : custom.get(norm(f.label)))
     if (byLabel) { propose(f, byLabel, 0.95, 'rule', f.label); continue }
-    if (auto && !org && !other && (!sect || sect === 'basic')) { propose(f, `basic.${auto}`, 0.95, 'rule', f.label || auto); continue }
+    if (auto && !many && !org && !other && (!sect || sect === 'basic')) { propose(f, `basic.${auto}`, 0.95, 'rule', f.label || auto); continue }
 
     const giveUp = () => {
       if (known && known.rev === rev) out.missing.push({ field: f, what: '资料里没有相关内容' })
@@ -305,22 +371,44 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     }
 
     // 称谓：Mr / Ms，不是职位
-    if (!org && !other && f.options.some((o) => /^(mr|先生)\.?$/i.test(o.trim()))) { propose(f, 'basic.gender', 0.9, 'rule', '性别'); continue }
+    if (!many && !org && !other && f.options.some((o) => /^(mr|先生)\.?$/i.test(o.trim()))) { out.names.set(f.id, '称谓'); propose(f, 'basic.gender', 0.9, 'rule', '性别'); continue }
 
-    let hit = other ? null : findConcept(f, sect, concepts)
+    let hit: Hit | null = many ? { concept: { ...many, zh: keyLabel(many.type, many.key), re: /./ }, score: known!.by === 'user' ? 0.98 : 0.9 } : other ? null : findConcept(f, sect, concepts)
     if (!hit && !other && !sect) {
       if (f.inputType === 'email') hit = { concept: concepts.find((c) => c.key === 'email')!, score: 0.9 }
       else if (f.inputType === 'tel') hit = { concept: concepts.find((c) => c.key === 'phone')!, score: 0.9 }
     }
     if (!hit || hit.score < 0.6) { giveUp(); continue }
     const { concept } = hit
-    if (f.kind === 'long' && !LONG_OK.has(concept.key)) { giveUp(); continue }
+    out.names.set(f.id, concept.zh)
+    if (concept.type === 'document') {
+      const said = `${f.label} ${f.section}`
+      if (/证书|合同|执照|licen|certificat|contract/i.test(said)) { out.names.delete(f.id); giveUp(); continue }
+      const name = paperOf(f.label) ?? paperOf(f.section) ?? paperHere()
+      const all = groupsOf(vault, 'document').map((g, i) => ({ g, ref: `document.${i}.${concept.key}`, name: paperOf(g.fields.title ?? '') ?? g.fields.title ?? '' }))
+      const it = all.find((x) => x.name && x.name === name)
+      if (name) { propose(f, it?.ref ?? `document.${all.length}.${concept.key}`, hit.score, 'rule', `${name}的${concept.zh}`); if (!it) for (const m of out.missing) if (m.field === f) m.ref = `paper.${name}.${concept.key}`; continue }
+      // 没说是哪一份证件的，不替用户猜
+      const may = all.flatMap(({ g, ref, name: n }) => { const v = g.fields[concept.key]?.trim(); const x = v && adapt(f, v); return x ? [{ value: x, ref, note: n }] : [] })
+      if (may.length) out.unsure.push({ field: f, choices: may, note: '网页没有写明是哪一份证件' })
+      else out.missing.push({ field: f, what: concept.zh })
+      continue
+    }
+    if (!many && f.kind === 'long' && !LONG_OK.has(concept.key)) { giveUp(); continue }
     if (f.inputType === 'email' && concept.key !== 'email') { giveUp(); continue }
 
     let type: GroupType = concept.generic || (sect && sect !== 'basic' && concept.type !== 'basic') ? sect ?? lastType ?? 'other' : concept.type
     if (sect === 'family') type = 'family'
     if (concept.type === 'work' && sect === 'internship') type = 'internship'
+    if (concept.type === 'exam') type = 'exam'
     if (concept.generic && (type === 'basic' || type === 'other')) { giveUp(); continue }
+    // 证件号码跟着这张表选的证件走
+    if (type === 'basic' && concept.key === 'idNumber') {
+      const name = paperOf(f.label) ?? paperHere()
+      const i = name ? groupsOf(vault, 'document').findIndex((g) => (paperOf(g.fields.title ?? '') ?? g.fields.title) === name) : -1
+      if (name && name !== '居民身份证' && i < 0) { propose(f, name === '护照' ? 'basic.passport' : `paper.${name}.number`, hit.score, 'rule', `${name}号码`); continue }
+      if (i >= 0 && groupsOf(vault, 'document')[i].fields.number) { propose(f, `document.${i}.number`, hit.score, 'rule', `${name}号码`); continue }
+    }
     if (type === 'basic') { propose(f, `basic.${concept.key}`, hit.score, 'rule', concept.zh); continue }
     lastType = type
 
@@ -343,24 +431,39 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     }
     if (cur.seen.has(key + part)) { cur.idx++; cur.seen.clear() }
     cur.seen.add(key + part)
+    out.block.set(f.id, cur.idx)
+    out.names.set(f.id, keyLabel(type, key))
+    if (key === IDENT[type]) { const xs = found.get(type) ?? []; xs[cur.idx] = { value: f.value, ours: f.ours }; found.set(type, xs) }
+    else if (!found.get(type)?.[cur.idx]) { const xs = found.get(type) ?? []; xs[cur.idx] = { value: '', ours: false }; found.set(type, xs) }
 
     const from = pool(type)
-    let idx = leftOf(type, from)[cur.idx] ?? (left.get(type)!.length === groupsOf(vault, from).length ? cur.idx : 999)
+    let slot = leftOf(type, from)[cur.idx] ?? `${from}.${groupsOf(vault, from).length + cur.idx}`
     out.entries.set(type, { have: Math.max(out.entries.get(type)?.have ?? 0, cur.idx + 1), want: 0 })
     if (type === 'education' && concept.key !== 'degree') {
       const hint = DEGREE_HINT.find(([re]) => re.test(f.section + f.label))
       if (hint) {
-        idx = groupsOf(vault, 'education').findIndex((g) => matchOption([g.fields.degree ?? ''], hint[1]) === 0)
+        const idx = groupsOf(vault, 'education').findIndex((g) => matchOption([g.fields.degree ?? ''], hint[1]) === 0)
+        slot = `education.${idx}`
         if (idx < 0) { out.missing.push({ field: f, what: `${hint[1]}阶段的${concept.zh}` }); continue }
       }
     }
-    const ref = `${from}.${idx}.${key}`
+    const ref = `${slot}.${key}`
+    out.home.set(f.id, ref)
     const conf = hit.score * (concept.generic && !sect ? 0.75 : 1)
     if (span) {
-      const s = resolveRef(vault, ref), e = resolveRef(vault, `${from}.${idx}.endDate`)
+      const s = resolveRef(vault, ref), e = resolveRef(vault, `${slot}.endDate`)
       if (s && e && !(lang === 'en' && hasCjk(s + e))) { out.plans.push({ fieldId: f.id, value: `${s} ~ ${e}`, confidence: 0.8, by: 'rule' }); continue }
     }
-    propose(f, ref, conf, 'rule', concept.zh)
+    propose(f, ref, conf, many ? 'memory' : 'rule', keyLabel(type, key), many ? known!.lang : undefined)
+  }
+  // 认不出的字段，和旁边认得的在同一块里，就是同一段经历的
+  for (const list of [fields, fields.toReversed()]) {
+    let near: { section: string; slot: string } | undefined
+    for (const f of list) {
+      const ref = out.home.get(f.id)
+      if (ref) near = { section: f.section, slot: ref.split('.').slice(0, 2).join('.') }
+      else if (near && near.section === f.section && !!sectionType(f.section) && f.kind !== 'long' && !QUESTION.test(f.label) && f.kind !== 'file' && !out.plans.some((p) => p.fieldId === f.id && p.ref?.startsWith('basic.')) && !qualified.test(f.label)) out.home.set(f.id, `${near.slot}.${canonicalKey(near.slot.split('.')[0] as GroupType, f.label || f.placeholder || f.name)}`)
+    }
   }
   for (const a of adders) out.entries.set(a.type, { have: out.entries.get(a.type)?.have ?? 0, want: leftOf(a.type, pool(a.type)).length })
   for (const m of out.missing) { const k = memory[sigs.get(m.field.id)!]; m.asked ||= !!k && !k.ref && k.rev === rev }
