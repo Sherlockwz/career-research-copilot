@@ -125,7 +125,7 @@ try {
   await p.evaluate(() => window.draw())
   await until('外观重画后颜色还在', async () => (await frames()).every((x) => x.includes('2px')))
   if (shots) { await p.screenshot({ path: `${shots}/s-fill.png` }) }
-  await item('区县').getByRole('button', { name: /没问题/ }).click()
+  await item('区县').getByRole('button', { name: /接受/ }).click()
   await until('确认后变绿', async () => /solid/.test((await frames())[2]))
   assert.equal(await w.locator('.learn').count(), 0)
   step('颜色框：组件自己画的下拉框也有，重画后不丢，确认后变绿')
@@ -157,7 +157,7 @@ try {
   await w.locator('.learn-n').waitFor()
   await w.locator('.learn button.main').click()
   const t0 = Date.now()
-  await w.getByText(/已存进资料：.*WeChat/).waitFor()
+  await w.getByText(/^已存进「.*(WeChat|微信)/).waitFor()
   assert.ok(Date.now() - t0 < 8000)
   await z.close()
   step(`存进资料：框架加载不完、锁被占着也能存（${((Date.now() - t0) / 1000).toFixed(1)} 秒）`)

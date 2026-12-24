@@ -1,9 +1,9 @@
 // 模型给的答案能不能直接填：有依据、对得上才填，拿不准的交给用户选，凭空的丢掉
 import type { Answered } from './ai.ts'
 import { hasCjk, needsZh, toChinese, toEnglish, type Lang } from './lang.ts'
-import { accepts, adapt, translated, vague, type DocRef } from './match.ts'
+import { accepts, adapt, ASPECT, COUSIN, IDENT, translated, vague, type DocRef } from './match.ts'
 import { norm } from './text.ts'
-import type { Choice, FillPlan, PageField, Vault } from './types.ts'
+import type { Choice, FillPlan, GroupType, PageField, Vault } from './types.ts'
 import { basicOf, everyField, groupsOf, resolveRef, variant } from './vault.ts'
 
 /** 本地匹配的把握低于这个数就不直接填 */
@@ -54,6 +54,23 @@ function ground(f: PageField, a: Answered, { vault, known, note, lang }: Ground)
   if (own && f.kind !== 'long') return { value: adapt(f, own) ?? value, ref, sure: true }
   if (f.kind !== 'long' && hasCjk(source) !== hasCjk(value)) return { value, ref, sure: true, check: translated(source), from: source }
   return { value, ref, sure: false }
+}
+
+/** 这个字段说的是 slot 这一条：模型拿别的条目来答的不要，把名称填进「编号」「状态」这类字段的也不要 */
+export function keepTo(f: PageField, slot: string | undefined, a: Answered | undefined, v: Vault): Answered | undefined {
+  if (!slot || !a) return a
+  const type = slot.split('.')[0] as GroupType
+  const away = (ref: string) => { const [t, i, ...k] = ref.split('.'); return (t === type || t === COUSIN[type]) && `${t}.${i}` !== slot ? k.join('.') : '' }
+  const said = a.ref ?? a.text.match(/^@(\w+\.\d+\..+)$/)?.[1]
+  if (said) {
+    return away(said) || (!f.options.length && said === `${slot}.${IDENT[type]}` && ASPECT.test(f.label.toLowerCase())) ? undefined : a
+  }
+  if (f.options.length) return a
+  const at = findRef(v, a.text)
+  if (!at || !away(at)) return a
+  const g = groupsOf(v, type)[+slot.split('.')[1]]
+  const own = g && everyField(g).find(([, x]) => norm(x) === norm(a.text))
+  return own ? { text: a.text, ref: `${slot}.${own[0].replace(/^~/, '')}` } : undefined
 }
 
 /** 用户改成了资料里已有的另一个值：说明字段对应关系记错了，直接修正记忆，不打扰用户 */

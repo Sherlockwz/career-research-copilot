@@ -1,6 +1,7 @@
 // 用户资料的纯数据操作：取值、排序、合并、冲突检测
 import type { Conflict, Doubt, Edit, Extraction, From, Group, GroupType, Kind, Vault } from './types.ts'
-import { canonicalKey, CONCEPTS, QUALIFIED, isKnown, keyLabel, PAPER_NAMES, paperOf, TYPE_LABEL } from './concepts.ts'
+import { share } from './whole.ts'
+import { canonicalKey, CONCEPTS, examOf, QUALIFIED, isKnown, keyLabel, PAPER_NAMES, paperOf, TYPE_LABEL } from './concepts.ts'
 import { hasCjk, type Lang } from './lang.ts'
 import { norm, parseDate, placeOf, sameWord } from './text.ts'
 
@@ -243,6 +244,26 @@ export function ensureBasic(v: Vault): Group {
 }
 
 /** 写入一批用户改过的值，返回每条对应的引用 */
+/** 记下引用说的是哪一条：条目按时间排，补上日期、加了新的之后「第几条」会变 */
+export function pin(v: Vault, ref?: string): { ref?: string; gid?: string } {
+  const m = ref?.match(/^(\w+)\.(\d+)\./)
+  const g = m && groupsOf(v, m[1] as GroupType)[+m[2]]
+  return { ref, ...(g ? { gid: g.id } : {}) }
+}
+const entryOf = (e: Pick<Edit, 'ref' | 'gid'>) => e.gid ?? e.ref?.match(/^((?:paper|test)\.[^.]+)\./)?.[1]
+/** 是不是同一个框里、同一条上的改动。同一张表先后填两段经历的，各记各的 */
+export function sameEdit(a: Edit, b: Edit): boolean {
+  const [x, y] = [entryOf(a), entryOf(b)]
+  return a.sig === b.sig && a.host === b.host && a.vaultId === b.vaultId && (!x || !y || x === y)
+}
+/** 按记下的那一条重新算出现在是第几条；那一条已经删掉的，存成新的一条 */
+export const pinned = <T extends { ref?: string; gid?: string }>(v: Vault, es: T[]): T[] => es.map((e) => {
+  const m = e.gid && e.ref?.match(/^(\w+)\.\d+\.(.+)$/)
+  if (!m) return e
+  const i = groupsOf(v, m[1] as GroupType).findIndex((g) => g.id === e.gid)
+  return { ...e, ref: `${m[1]}.${i < 0 ? 90 : i}.${m[2]}` }
+})
+
 export function applyEdits(v: Vault, edits: Edit[]): string[] {
   // 先固定「第几条经历」指的是哪一条：写入日期会改变排序
   const slots = new Map<string, Group>()
@@ -263,7 +284,17 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
   const at = (g: Group, key: string) => made.push(() => `${g.type}.${groupsOf(v, g.type).indexOf(g)}.${key}`)
   for (const e of edits) {
     // 证件的有效期、签发日期存到那一份证件下面
-    const to = e.ref?.match(/^paper\.(.+)\.(\w+)$/)
+    // 考试的日期、编号存到那一场考试下面
+    const test = e.ref?.match(/^test\.([^.]+)\.(.+)$/)
+    if (test) {
+      let g = groupsOf(v, 'exam').find((x) => examOf(x.fields.title ?? '') === test[1])
+      if (!g) v.groups.push((g = { id: uid(), type: 'exam', fields: { title: test[1] }, from: [{ kind: 'page', name: e.host, at: Date.now() }] }))
+      g.fields[test[2]] = e.value
+      seen(g, test[2], e.host)
+      at(g, test[2])
+      continue
+    }
+    const to = e.ref?.match(/^paper\.([^.]+)\.(.+)$/)
     const num = e.ref?.match(/^basic\.(idNumber|passport)$/)?.[1] ?? (!e.ref && !e.long && v.kind !== 'org' ? canonicalKey('basic', e.label) : '')
     const spot = to ? { title: to[1], key: to[2] } : v.kind === 'org' ? null : (!e.ref && !e.long && paperSpot(e.label)) || (num in NUMBERS ? { title: NUMBERS[num as keyof typeof NUMBERS], key: 'number' } : null)
     if (spot) {
@@ -534,6 +565,8 @@ export function mergeExtraction(v: Vault, ex: Extraction, from: From): Conflict[
       const key = other ? `~${k}` : k
       const cur = readField(hit, key)
       if (!cur) { putField(hit, key, val); credit(hit) }
+      // 以前存的是概括过的，这次读到了更完整的原文；用户自己写的不动
+      else if (/^~?description$/.test(key) && norm(val).length > norm(cur).length * 1.1 && share(cur, val) >= 0.7 && !originOf(hit, key).some((x) => x.kind === 'say')) { putField(hit, key, val); hit.src = { ...hit.src, [key]: from }; credit(hit) }
       else if (LIST.test(k)) {
         const had = itemsOf(cur)
         const have = new Set(had.map(itemKey))

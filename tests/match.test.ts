@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { accepts, adapt, matchFields, pickDoc, signatures, fullLabel } from '../src/lib/match.ts'
+import { keepTo } from '../src/lib/judge.ts'
 import { applyEdits } from '../src/lib/vault.ts'
 import type { Edit, PageField, Vault } from '../src/lib/types.ts'
 
@@ -111,4 +112,57 @@ test('别人的信息：不拿本人的去填，存入时也不覆盖本人', ()
   const again = matchFields(other, v, {}, 'r')
   assert.equal(again.plans.find((p) => p.fieldId === other[0].id)?.value, '王芳')
   assert.equal(again.plans.find((p) => p.fieldId === other[2].id)?.value, '欧阳建国')
+})
+
+const papers: Vault = { ...vault, groups: [vault.groups[0],
+  { id: 'p1', type: 'publication', fields: { title: 'Paper A', authors: 'Zhang, S., Li, W.', venue: 'Example Chemistry: X, 41, 104943', date: '2027' } },
+  { id: 'p2', type: 'publication', fields: { title: 'Paper B', authors: 'Li, W., Zhang, S.', venue: 'Journal of Example Analysis, 149, 108837', date: '2026' } },
+  { id: 'p3', type: 'publication', fields: { title: 'Paper C', authors: 'Li, W.', venue: 'Example Letters', date: '2026-03-05' } },
+] }
+const paperForm = () => {
+  const s = { section: 'Add List of Publications(Optional)' }
+  return [f('Publication Type', { ...s, kind: 'select', options: ['Journal publications', 'Book'] }), f('Author(s) (in exact order as shown in the publication)', s), f('Title of Publication', s), f('Name of Journal/Conference/Publisher', s),
+    f('Publication Status', { ...s, kind: 'select', options: ['Published', 'In press'] }), f('Date of Publication', { ...s, kind: 'date' }), f('Peer-reviewed', { ...s, kind: 'radio', options: ['Yes', 'No'] }), f('Citation/Publication Information, Digital Object Identifier (DOI), etc.', { ...s, kind: 'long' }), f('Identifier of Publication', s), f('Publication URL', s)]
+}
+test('论文表单：一张表只填一篇，状态、类型、日期不当成题目', () => {
+  const fs = paperForm()
+  const go = (ids?: string[]) => { const r = matchFields(fs, papers, {}, 'r', [], [], ids ? [{ type: 'publication', ids }] : []); return { r, got: fs.map((x) => r.plans.find((p) => p.fieldId === x.id)?.value ?? null) } }
+  assert.deepEqual(go(['p2']).got, [null, 'Li, W., Zhang, S.', 'Paper B', 'Journal of Example Analysis', null, null, null, null, null, null])
+  assert.match(go(['p2']).r.missing.find((m) => m.field === fs[5])!.what, /只有年份「2026」/)
+  assert.equal(go(['p3']).got[5], '2026-03-05')
+  assert.deepEqual(go(['p1']).got.slice(1, 4), ['Zhang, S., Li, W.', 'Paper A', 'Example Chemistry: X'])
+  const { r } = go(['p2'])
+  assert.deepEqual([...new Set(fs.map((x) => r.slot.get(x.id)))], ['publication.2'])
+  assert.deepEqual(r.forms.get('publication'), { gaps: 1, blank: true })
+  // 以前模型记错的不再照用
+  const bad = Object.fromEntries([...signatures(fs).values()].map((s) => [s, { ref: 'publication.3.title', at: 1, by: 'ai' as const }]))
+  const again = matchFields(fs, papers, bad, 'r', [], [], [{ type: 'publication', ids: ['p2'] }])
+  assert.deepEqual(fs.slice(0, 6).map((x) => again.plans.find((p) => p.fieldId === x.id)?.value ?? null), [null, 'Li, W., Zhang, S.', 'Paper B', 'Journal of Example Analysis', null, null])
+})
+
+test('模型引用了别的条目时，只取这一条的', () => {
+  const t = f('Name of outlet')
+  assert.deepEqual(keepTo(t, 'publication.1', { text: '@publication.0.venue' }, papers), undefined)
+  assert.equal(keepTo(f('Identifier of Publication'), 'publication.1', { text: '@publication.1.title' }, papers), undefined)
+  assert.deepEqual(keepTo(t, 'publication.1', { text: '@publication.1.venue' }, papers), { text: '@publication.1.venue' })
+  assert.equal(keepTo(t, 'publication.1', { text: 'x', ref: 'publication.0.link' }, papers), undefined)
+  assert.equal(keepTo(t, 'publication.1', { text: 'Paper A' }, papers), undefined)
+  assert.deepEqual(keepTo(t, 'publication.1', { text: 'Paper C' }, papers), { text: 'Paper C' })
+  assert.deepEqual(keepTo(t, 'publication.1', { text: '@basic.name' }, papers), { text: '@basic.name' })
+})
+
+test('工作表单里公司性质、规模不填成公司名', () => {
+  const s = { section: '工作经历' }
+  const v = { ...vault, groups: [vault.groups[0], { id: 'w1', type: 'work' as const, fields: { organization: '甲公司', role: '工程师' } }, { id: 'w2', type: 'work' as const, fields: { organization: '乙公司', role: '主管' } }] }
+  const fs = [f('公司名称', s), f('公司性质', s), f('公司规模', s), f('职位', s)]
+  const r = matchFields(fs, v, {}, 'r')
+  assert.deepEqual(fs.map((x) => r.plans.find((p) => p.fieldId === x.id)?.value ?? null), ['甲公司', null, null, '工程师'])
+})
+
+test('模型推断选项时记下的对应关系，不会挤掉真正的那一栏', () => {
+  const fs = paperForm()
+  const sigs = signatures(fs)
+  const old = { [sigs.get(fs[0].id)!]: { ref: 'publication.0.venue', at: 1, by: 'ai' as const }, [sigs.get(fs[4].id)!]: { ref: 'publication.0.date', at: 1, by: 'ai' as const } }
+  const r = matchFields(fs, papers, old, 'r', [], [], [{ type: 'publication', ids: ['p2'] }])
+  assert.equal(r.plans.find((p) => p.fieldId === fs[3].id)?.value, 'Journal of Example Analysis')
 })

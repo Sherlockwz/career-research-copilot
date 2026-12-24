@@ -2,7 +2,7 @@
 import type { Adder, ApplyItem, ApplyResult, Mark, PageField, PageInfo, Track } from '../lib/types.ts'
 import { sectionType } from '../lib/concepts.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
-import { adders, collect, DATE_BOX, openDialog, isPlaceholderOption, langRules, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, type Control } from './dom.ts'
+import { adders, collect, DATE_BOX, openDialog, isPlaceholderOption, langRules, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, unseen, type Control } from './dom.ts'
 import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -142,6 +142,8 @@ function create() {
     const input = c.el.matches('input') ? c.el as HTMLInputElement : c.box.querySelector('input')
     const trigger = c.box.querySelector('[class*="selector"],[class*="__control"],[class*="selection"]') ?? input ?? c.box
     const before = new Set(optionsNow())
+    const was = shownValue(c, [])
+    const took = () => { const now = shownValue(c, []); return !!now && (now !== was || norm(now).includes(norm(path.split('/').at(-1)!)) || norm(path).includes(norm(now))) }
     const search = async (ms: number, value: string) => {
       for (let t = 0; t <= ms; t += 60) {
         const list = optionsNow().filter((o) => !before.has(o))
@@ -164,10 +166,13 @@ function create() {
       for (const next of deeper) {
         const more = await search(900, next)
         if (!more) break
+        for (const t of ['mouseover', 'mouseenter']) more.dispatchEvent(new MouseEvent(t, { bubbles: t === 'mouseover', view: window }))
         press(more)
         await sleep(80)
       }
-      return !!shownValue(c, []) || !deeper.length
+      // 点了不等于选上：以框里显示出来的为准
+      for (let t = 0; t < 400 && !took(); t += 50) await sleep(50)
+      return took()
     }
     const list = optionsNow().filter((o) => !before.has(o)).map((o) => squash(o.textContent ?? '')).filter((t) => t && t.length <= 60)
     if (list.length) seen.set(c.el, [...new Set(list)].slice(0, 300))
@@ -185,18 +190,24 @@ function create() {
         const i = value ? [...s.options].findIndex((o) => squash(o.text) === value) : 0
         if (i < 0) return false
         // layui 靠点击自己画的选项来联动下一级，只改原生下拉框不会生效
-        const own = c.skin && [...c.skin.querySelectorAll<HTMLElement>('[lay-value]')].find((d) => d.getAttribute('lay-value') === s.options[i].value && (!value || squash(d.textContent ?? '') === value))
-        if (own) {
+        // 每次联动都可能把画的那个换掉，要现找；点在换下来的旧的上面，原生的变了，画面上还是「请选择」
+        const face = () => { if (c.skin || !onScreen(s)) target(c); return c.skin }
+        const old = s.selectedIndex
+        const right = () => { face(); return s.selectedIndex === i && (!value || !unseen(c)) }
+        for (let t = 0; t < 3; t++) {
+          const own = [...(face()?.querySelectorAll<HTMLElement>('[lay-value]') ?? [])].find((d) => d.getAttribute('lay-value') === s.options[i]?.value && (!value || squash(d.textContent ?? '') === value))
+          if (!own) break
           own.click()
-          await sleep(20)
-          if (s.selectedIndex === i) return true
+          await sleep(20 + t * 80)
+          if (right()) return true
+          if (squash(s.options[i]?.text ?? '') !== value && value) return false
         }
         s.selectedIndex = i
         fire(s, 'input', 'change')
         await sleep(c.skin ? 40 : 0)
-        const face = c.skin && !own && value ? squash(c.skin.querySelector('input')?.value || c.skin.textContent || '') : value
-        if (c.skin && !face.includes(value)) {
-          press(c.skin.querySelector('[class*="current"],[class*="title"],[class*="selection"],button,a') ?? c.skin)
+        const skin = face()
+        if (skin && value && !right()) {
+          press(skin.querySelector('[class*="current"],[class*="title"],[class*="selection"],button,a') ?? skin)
           await sleep(120)
           const list = optionsNow()
           const o = list[list.findIndex((x) => squash(x.textContent ?? '') === value)]
@@ -204,7 +215,10 @@ function create() {
           await sleep(40)
           if (s.selectedIndex !== i) { s.selectedIndex = i; fire(s, 'input', 'change') }
         }
-        return s.selectedIndex === i
+        for (let t = 0; t < 300 && !right(); t += 60) await sleep(60)
+        // 画面上选不中的，底下的值也还原，不留一个看不见的
+        if (!right() && s.selectedIndex === i && old !== i) s.selectedIndex = Math.max(0, old)
+        return right()
       }
       case 'radio':
       case 'checkbox': {
@@ -222,7 +236,7 @@ function create() {
           else if (on && !should && m instanceof HTMLInputElement && !value) { m.checked = false; fire(m, 'input', 'change') }
         })
         await sleep(20)
-        return valueOf(c) !== '' || !value
+        return !value || (c.kind === 'radio' ? valueOf(c) === value : valueOf(c).split('|').some((x) => want.has(x)))
       }
       case 'combo':
         return value ? pickFromCombo(c, value) : false
@@ -456,6 +470,7 @@ function create() {
     const c = controls.get(id)
     if (c?.kind !== 'select' || !c.el.isConnected) return
     const s = c.el as HTMLSelectElement
+    target(c)
     const all = already.has(c.el) ? [...(c.skin?.querySelectorAll<HTMLElement>('[lay-value]') ?? [])] : []
     const own = all.find((d) => d.getAttribute('lay-value') === s.value)
     // layui 点已经选中的那一项没有反应，换一项再换回来

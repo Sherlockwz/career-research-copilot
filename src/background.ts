@@ -4,6 +4,7 @@ import { listVaults, migrateLegacy } from './lib/db.ts'
 import { refreshDue } from './lib/refresh.ts'
 import { changeEdits, getActiveVault, getMuted, getQueue, migrateSettings, setActiveVault, setMuted } from './lib/store.ts'
 import { chooseFile } from './content/choose.ts'
+import { sameEdit } from './lib/vault.ts'
 
 // API Key 存在 storage.local，禁止页面脚本读取
 void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
@@ -68,7 +69,7 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       case 'edit': {
         const e = m.edit
         return changeEdits((all) => {
-          const rest = all.filter((x) => !(x.sig === e.sig && x.host === e.host && x.vaultId === e.vaultId))
+          const rest = all.filter((x) => !sameEdit(x, e))
           return e.value.trim() ? [...rest, e] : rest
         })
       }

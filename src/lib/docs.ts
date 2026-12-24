@@ -6,7 +6,7 @@ export interface DocContent { text: string; images: ImagePart[]; note?: string }
 
 const MAX_SCAN_PAGES = 24
 /** 图片长边的像素。再大只会更慢，字已经看得清 */
-const SIDE = 1240
+const SIDE = 1680
 export interface Reader { signal?: AbortSignal; on?: (s: string) => void }
 const decode = (s: string) =>
   s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, '&')
@@ -39,10 +39,27 @@ async function shrink(source: CanvasImageSource, w: number, h: number): Promise<
   g.fillStyle = '#fff'
   g.fillRect(0, 0, c.width, c.height)
   g.drawImage(source, 0, 0, c.width, c.height)
-  const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg', quality: 0.82 })).arrayBuffer())
+  const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg', quality: 0.92 })).arrayBuffer())
   let s = ''
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
   return { mime: 'image/jpeg', data: btoa(s) }
+}
+
+/** 把 PDF 里一小块一小块的文字接起来。真有空隙才加空格，不把一个词拆成一个一个字 */
+export function joinItems(items: readonly object[]): string {
+  let out = ''
+  let end: { x: number; y: number; h: number } | undefined
+  for (const it of items as { str?: string; hasEOL?: boolean; width?: number; height?: number; transform?: number[] }[]) {
+    if (it.str === undefined) continue
+    const [x, y, h] = [it.transform?.[4] ?? 0, it.transform?.[5] ?? 0, it.height || 10]
+    if (it.str && end && !/\s$/.test(out) && !/^\s/.test(it.str) && (Math.abs(y - end.y) > h * 0.6 || x - end.x > h * 0.2 || x < end.x - h)) out += ' '
+    out += it.str
+    if (it.str) end = { x: x + (it.width ?? 0), y, h }
+    if (it.hasEOL) { out += '\n'; end = undefined }
+  }
+  // 两端对齐、加了字距的中文，字和字之间会被认成有空格
+  const cjk = '[\\u3400-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]'
+  return out.split('\n').map((l) => (new RegExp(`${cjk} ${cjk} ${cjk}`).test(l) && (l.match(new RegExp(`(?<=${cjk}) (?=${cjk})`, 'g'))?.length ?? 0) > (l.match(new RegExp(cjk, 'g'))?.length ?? 0) * 0.4 ? l.replace(new RegExp(`(?<=${cjk}) (?=${cjk})`, 'g'), '') : l)).join('\n')
 }
 
 /** 整页一个颜色的是空白页，不用看 */
@@ -69,7 +86,7 @@ async function readPdf(file: Blob, { signal, on }: Reader): Promise<DocContent> 
     for (let i = 1; i <= pdf.numPages; i++) {
       signal?.throwIfAborted()
       const { items } = await (await pdf.getPage(i)).getTextContent()
-      const t = items.map((it) => ('str' in it ? it.str + (it.hasEOL ? '\n' : ' ') : '')).join('')
+      const t = joinItems(items)
       parts.push(t)
       if (t.replace(/\s/g, '').length < 40) scans.push(i)
     }

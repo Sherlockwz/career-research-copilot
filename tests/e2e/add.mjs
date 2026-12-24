@@ -18,21 +18,24 @@ const LIST = () => page('Application', `<h1>Work Experience</h1><p style="displa
 const FORM = page('Application', `<h1>Work Experience</h1><form action="/save">${row('org', 'Name of Organisation')}${row('role', 'Position')}${row('loc', 'Location')}${row('d1', 'Start Date')}<button>Save</button></form>`)
 const PAPERS = page('Particulars', `<h1>Personal Particulars</h1>${row('px', 'Passport Expiry Date')}${row('ix', 'ID Card Expiry Date')}${row('ex', 'Expiry Date')}${row('nick', 'Preferred Nickname')}`)
 const MISC = page('Step 3', `<h1>Section C</h1><p style="display:block">Please provide the details of everything you have carried out in the laboratory of your institution. You may add several entries.</p><a href="#" id="plus">+ Add</a>`)
+const sel = (id, label, xs) => `<p><label for="${id}">${label}</label><select id="${id}"><option value="">Please select</option>${xs.map((x) => `<option>${x}</option>`).join('')}</select></p>`
+const PUB = page('Application', `<h2>Add List of Publications(Optional)</h2>${sel('pt', '* Publication Type：', ['Journal publications', 'Conference papers'])}${row('au', '* Author(s) (in exact order as shown in the publication)：')}${row('ti', '* Title of Publication：')}${row('ve', '* Name of Journal/Conference/Publisher：')}${sel('st', '* Publication Status：', ['Published', 'Submitted'])}${row('da', 'Date of Publication：')}${row('idn', 'Identifier of Publication：')}${row('url', 'Publication URL：')}`)
 const WORDS = { 云帆数据: 'Yunfan Data', 海星科技: 'Haixing Technology', 后端工程师: 'Backend Engineer', 测试工程师: 'Test Engineer' }
 let submits = 0
+const pubs = []
 const server = createServer(async (req, res) => {
   let b = ''
   for await (const x of req) b += x
   const u = new URL(req.url, 'http://x')
   if (u.pathname.endsWith('/chat/completions')) {
     const [{ content: sys }, { content: user }] = JSON.parse(b).messages
-    const out = sys.includes('翻译成指定的语言') ? { a: Object.fromEntries([...user.matchAll(/^(\d+)\|.*\|"(.*)"$/gm)].map((m) => [m[1], WORDS[m[2]] ?? ''])) } : user.includes('添加按钮：') ? { summary: '填写在实验室做过的课题', match: [], gap: [], advice: [], add: { 1: 'research' } } : { a: {}, q: {} }
+    const out = sys.includes('翻译成指定的语言') ? { a: Object.fromEntries([...user.matchAll(/^(\d+)\|.*\|"(.*)"$/gm)].map((m) => [m[1], WORDS[m[2]] ?? ''])) } : user.includes('添加按钮：') ? { summary: '填写在实验室做过的课题', match: [], gap: [], advice: [], add: { 1: 'research' } } : user.includes('Publication Status') && user.includes('资料：') ? (pubs.push(user), { a: Object.fromEntries([...user.matchAll(/^(\d+)\|(.+?)\|/gm)].flatMap(([, n, l]) => /Type/.test(l) ? [[n, ['Journal publications', '@publication.1.venue']]] : /Status/.test(l) ? [[n, ['Published', '@publication.1.date']]] : /Identifier/.test(l) ? [[n, '@publication.2.title']] : [])), q: {} }) : { a: {}, q: {} }
     res.writeHead(200, { 'content-type': 'application/json' })
     return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(out) } }], usage: {} }))
   }
   if (u.pathname === '/save') { submits++; saved.push(u.searchParams.get('org')); res.writeHead(302, { location: '/list' }); return res.end() }
   res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' })
-  res.end(u.pathname === '/new' ? FORM : u.pathname === '/misc' ? MISC : u.pathname === '/papers' ? PAPERS : LIST())
+  res.end(u.pathname === '/new' ? FORM : u.pathname === '/pub' ? PUB : u.pathname === '/misc' ? MISC : u.pathname === '/papers' ? PAPERS : LIST())
 })
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
@@ -49,6 +52,9 @@ const VAULT = { id: 'v1', name: '晓雨', kind: 'person', createdAt: 1, updatedA
   g('w1', 'work', { organization: '云帆数据', role: '后端工程师', startDate: '2024-06' }),
   g('w2', 'work', { organization: '海星科技', role: '测试工程师', startDate: '2023-06' }),
   g('r1', 'research', { title: '向量化执行的代价模型', role: '第一作者' }),
+  g('p1', 'publication', { title: 'Paper A on wheat', authors: 'Zhang, X., Li, W.', venue: 'Example Chemistry: X, 41, 104943', date: '2027' }),
+  g('p2', 'publication', { title: 'Paper B on oysters', authors: 'Li, W., Zhang, X.', venue: 'Journal of Example Analysis, 149, 108837', date: '2026' }),
+  g('p3', 'publication', { title: 'Paper C on coffee', authors: 'Li, W., Hao, G.', venue: 'Example Research, 26, 102689', date: '2026' }),
   g('x1', 'exam', { title: '雅思', score: '7.5', date: '2024-05' }),
   g('x2', 'exam', { title: '雅思', score: '6.5', date: '2023-05' }),
 ] }
@@ -109,7 +115,7 @@ try {
   await w.locator('.learn-to').getByText(/云帆数据/).waitFor()
   if (shots) await p.screenshot({ path: `${shots}/a-learn.png` })
   await w.getByRole('button', { name: /^存(进资料| \d)/ }).click()
-  await w.getByText(/已存进资料/).waitFor()
+  await w.getByText(/^已存进「/).waitFor()
   const v = await vault(m)
   const w1 = v.groups.find((x) => x.id === 'w1')
   assert.ok([w1.fields.city, w1.alt?.city].includes('Shanghai'), JSON.stringify(w1))
@@ -143,6 +149,27 @@ try {
   await until('选中的填进页面', async () => (await val('#ex')) === '2031-07-08')
   await until('填好就是绿的', async () => /solid/.test(await outline('#ex')))
   step('多份证件：写明是哪份的各填各的，没写明的给选项')
+  // 手动打开的论文表单：先问填哪一篇，整张表只用这一篇
+  await p.goto(`${base}/pub`)
+  await pill()
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.getByRole('heading', { name: '填哪一条' }).waitFor()
+  assert.equal(await w.locator('.which label').count(), 3)
+  assert.equal(await val('#ti'), '', '没选之前不填')
+  await p.waitForTimeout(350)
+  if (shots) await p.screenshot({ path: `${shots}/a-which.png` })
+  const paper = () => Promise.all(['#au', '#ti', '#ve', '#da'].map(val))
+  await w.locator('.which label', { hasText: 'Paper B' }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  assert.deepEqual(await paper(), ['Li, W., Zhang, X.', 'Paper B on oysters', 'Journal of Example Analysis', '2026'])
+  assert.equal(await val('#idn'), '', '不拿别的论文的内容')
+  assert.ok(pubs.length && pubs.every((x) => x.includes('Paper B') && !x.includes('Paper A') && !x.includes('Paper C')), '只把选中的一篇发给模型')
+  assert.equal(await val('#pt'), 'Journal publications')
+  if (shots) { await p.waitForTimeout(300); await p.screenshot({ path: `${shots}/a-pub.png` }) }
+  await w.getByRole('button', { name: '换一条' }).click()
+  await w.locator('.which label', { hasText: 'Paper A' }).click()
+  await until('整张换成另一篇', async () => (await paper()).join('|') === 'Zhang, X., Li, W.|Paper A on wheat|Example Chemistry: X|2027')
+  step('论文表单：先问填哪一篇，整张表只用这一篇，期刊名不带卷号页码，可以整张换掉')
   // 看不出要加什么的页面，分析后知道
   await p.goto(`${base}/misc`)
   await p.waitForTimeout(700)

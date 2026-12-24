@@ -119,7 +119,7 @@ try {
   await p.locator('#zz').pressSequentially('T2039')
   await w.getByRole('button', { name: /你补填了 2 项/ }).click()
   await w.getByRole('button', { name: /^存(进资料| \d)/ }).click()
-  await w.getByText(/已存进资料/).waitFor()
+  await w.getByText(/^已存进「/).waitFor()
   await show()
   await until('刷新后填上', async () => (await p.locator('#res').inputValue()) === 'Yes' && (await p.locator('#zz').inputValue()) === 'T2039')
   step('存进资料：刷新网页后直接填上')

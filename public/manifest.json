@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "顺手 · 网页填写与整理助手",
   "short_name": "顺手",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuFU9pnV7Y7ej8Y/YqPuhP93DIVoZatYjweR8U+crqHC93YNSMG+3X0jhJl5yAA1l6VJwGFJASV4WcKVsPHF0amGyeU/uhRwXEOi0pJCDy0mV1Pa2rTpKqHCdNpvcwk3fID9FlcanLNoq/Y4DDrxzRQ3e3imibok6/qCxs0L86uSFnEUFaSAU1HddFnoUFLdyTHohtMA0Bh+O+7Kjas5sNoQUwEJl/EcOXy8xjRs8Q1UyuR6VRIsWlG9f+4bzTya5esfGs2TofERsQNOBcx+Ps5b78AGw6zDryqVJowclQeU0EtuCJELaGhVLXYMyR0MfuLBBQYzTrj8X9z4i7ejPiQIDAQAB",
   "description": "为自己、家人、公司各存一份资料，在任意网页表单里一键填写；也能把网页整理进 Nootion、Notion 等连接器。",
   "minimum_chrome_version": "123",

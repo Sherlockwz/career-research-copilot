@@ -158,7 +158,7 @@ export interface Adder { id: string; type: GroupType; /** 看不出加的是哪�
 export type Mark = 'ok' | 'ask' | 'none'
 
 /** 随填写一并交给页面脚本，用户改动字段时原样带回 */
-export interface Track { fieldId: string; sig: string; label: string; ref?: string; /** 要求英文的字段 */ en?: boolean }
+export interface Track { fieldId: string; sig: string; label: string; ref?: string; /** ref 指的是哪一条。条目的先后会变，靠它认准 */ gid?: string; /** 要求英文的字段 */ en?: boolean }
 
 /** 填入指令。value 用于普通字段；docId 用于文件字段 */
 export interface FillPlan {
@@ -264,7 +264,7 @@ export interface IndexItem { id: string; title: string; parent?: string; space?:
 export interface SourceIndex { at: number; spaces: { id: string; name: string }[]; items: IndexItem[] }
 
 /** 页面上被用户改过的值，等待存入用户资料 */
-export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; en?: boolean; vaultId: string; /** 用户取消了勾选，不存 */ off?: boolean }
+export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; gid?: string; en?: boolean; vaultId: string; /** 用户取消了勾选，不存 */ off?: boolean }
 
 /** 网页里的填写窗口要做什么 */
 export interface WidgetRequest { mode: 'fill' | 'pick'; go?: boolean; field?: PageField; at: number }

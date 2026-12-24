@@ -6,6 +6,8 @@ import { createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, 
 import { readDoc, sha } from './docs.ts'
 import { docCategory } from './match.ts'
 import { JOIN } from './note.ts'
+import { norm } from './text.ts'
+import { keepWhole } from './whole.ts'
 import { getModels, modelReady, saveSource } from './store.ts'
 import { absorbInto, answerText, applyTracked, ask, settle, type Answer } from './review.ts'
 import { basicOf, identify, nameMismatch, uid } from './vault.ts'
@@ -60,11 +62,24 @@ async function parse(id: string, { signal, step }: Hand): Promise<string | undef
       return
     }
     const v = (await listVaults()).find((x) => x.id === d.vaultId)
-    const ex = await extract(d.name, c.text, c.images, remarkLine(d.remark ?? '') + (v ? pairLine(v, c.text) : ''), {
+    const got = await extract(d.name, c.text, c.images, remarkLine(d.remark ?? '') + (v ? pairLine(v, c.text) : ''), {
       signal,
       on: (r) => step([r.parts > 1 ? `第 ${r.part} / ${r.parts} 部分` : '', r.found ? `找到 ${r.found} 项` : '', r.last].filter(Boolean).join('，')),
     })
     signal.throwIfAborted()
+    // 模型爱概括，正文照原文抄回来
+    const first = keepWhole(got, c.text, d.name, false)
+    // 还有整段没收进来的，只把漏掉的原文再整理一次
+    if (norm(first.lost).length >= 30) {
+      step('正在补上漏掉的内容')
+      const more = await extract(d.name, first.lost, [], '这是同一份资料里上次漏掉的部分，只整理这里写着的，每一句都要收进去\n', { signal }).catch((e) => { if (signal.aborted) throw e; return null })
+      const basic = got.groups.find((g) => g.type === 'basic')?.fields ?? {}
+      if (more) got.groups.push(...more.groups.flatMap((g) => {
+        const fields = g.type === 'basic' ? Object.fromEntries(Object.entries(g.fields).filter(([k]) => !basic[k])) : g.fields
+        return Object.keys(fields).length ? [{ ...g, fields }] : []
+      }))
+    }
+    const { lost: _, ...ex } = keepWhole(got, c.text, d.name)
     await updateDoc(id, (x) => { x.category = ex.category === '其他' ? x.category : ex.category; x.title = ex.title; x.titleEn = ex.titleEn; x.error = [c.note, ex.note].filter(Boolean).join('；') || undefined })
     const n = await absorb(d, ex)
     return [n ? '' : '没有新的内容', c.note, ex.note].filter(Boolean).join('；')

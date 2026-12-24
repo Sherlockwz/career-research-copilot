@@ -2,7 +2,7 @@
 import type { FieldKind, GroupType, PageField } from '../lib/types.ts'
 import { QUALIFIED, sectionType } from '../lib/concepts.ts'
 import { LANG_RULE } from '../lib/lang.ts'
-import { squash } from '../lib/text.ts'
+import { norm, squash } from '../lib/text.ts'
 
 export interface Control {
   id: string
@@ -237,7 +237,22 @@ let next = 0
 const drawn = new WeakSet<Element>()
 const idOf = (el: Element) => ids.get(el) ?? (ids.set(el, String(next++)), String(next - 1))
 
-export function shownValue(c: Pick<Control, 'kind' | 'el' | 'box' | 'members'>, options: string[]): string {
+/** 画出来的下拉框上现在写着什么；看不出来返回 null */
+function faceOf(skin: HTMLElement): string | null {
+  const t = skin.querySelector('[class*="select-title"] input') ?? skin.querySelector('[class*="rendered"],[class*="chosen-single"],.current,[class*="filter-option"],[class*="selection-item"]') ?? skin.querySelector('input:not([type=hidden]):not([type=search]):not([class*="search"])')
+  return t instanceof HTMLInputElement ? squash(t.value) : t ? readable(t) : null
+}
+/** 原生下拉框选上了，画面上却还是「请选择」：用户看到的是没选，就当没选 */
+export function unseen(c: Pick<Control, 'el' | 'box' | 'members'> & { skin?: HTMLElement }): boolean {
+  const s = c.el as HTMLSelectElement
+  if (onScreen(s) && s.getBoundingClientRect().height > 8) return false
+  const skin = c.skin?.isConnected ? c.skin : skinOf(s)
+  const face = skin && faceOf(skin)
+  if (face === null) return false
+  const own = squash(s.selectedOptions[0]?.text ?? '')
+  return !norm(face) || (PLACEHOLDER.test(face) && face !== own) || [...s.options].some((o) => squash(o.text) === face && face !== own)
+}
+export function shownValue(c: Pick<Control, 'kind' | 'el' | 'box' | 'members'> & { skin?: HTMLElement }, options: string[]): string {
   const { el } = c
   switch (c.kind) {
     case 'radio':
@@ -248,7 +263,7 @@ export function shownValue(c: Pick<Control, 'kind' | 'el' | 'box' | 'members'>, 
     case 'select': {
       const s = el as HTMLSelectElement
       const o = s.selectedOptions[0]
-      return o && !isPlaceholderOption(o) ? squash(o.text) : ''
+      return o && !isPlaceholderOption(o) && !unseen(c) ? squash(o.text) : ''
     }
     case 'combo': {
       const picked = [...c.box.querySelectorAll('[class*="selection-item"],[class*="singleValue"],[class*="single-value"],[class*="selected-item"],[class*="view-value"]')]
@@ -274,6 +289,8 @@ function pickerKind(el: HTMLInputElement): 'date' | 'combo' | null {
   return CHOOSE.test(el.placeholder) ? 'combo' : null
 }
 
+/** 省市区后面跟着的那个框，写的是门牌街道 */
+const DETAIL = /地址|住址|address/i
 export function collect(): Control[] {
   const out: Control[] = []
   const used = new Set<Element>()
@@ -387,7 +404,7 @@ export function collect(): Control[] {
       if (kind === 'file') label = fileLabel(el, label, section, input?.accept ?? '')
       // 省、市、区几个下拉并排，只有一个标签
       const prev = out.at(-1)
-      if (!label && kind === 'select' && prev?.kind === 'select') {
+      if (!label && prev?.kind === 'select' && (kind === 'select' || (kind === 'text' && !placeholder && DETAIL.test(prev.field.label)))) {
         let row: Element | null = box
         for (let i = 0; row && i < 4 && !row.contains(prev.box); i++) row = parentOf(row)
         if (row?.contains(prev.box) && row !== document.body && row.localName !== 'form' && row.querySelectorAll('label').length <= 1) label = prev.field.label

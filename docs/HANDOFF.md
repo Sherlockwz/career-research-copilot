@@ -17,7 +17,8 @@ src/content/index.ts       ★ 填入、撤销、定位、监听用户改动
 src/lib/concepts.ts        ★ 字段概念表：标准键 ↔ 中英文写法
 src/lib/match.ts           ★ 本地匹配、多段经历编号、附件匹配
 src/lib/fill.ts            ★ 一键填写的完整流程
-src/lib/judge.ts           ★ 模型的答案能不能直接填（纯函数）
+src/lib/judge.ts           ★ 模型的答案能不能直接填（纯函数）；keepTo 保证答案只出自选中的那一条
+src/lib/whole.ts           ★ 读文件时照原文补齐正文，找出漏掉的内容（纯函数）
 src/lib/lang.ts            页面与字段的语言，姓名拆分，中文换英文
 src/lib/ai.ts              全部提示词
 src/lib/llm.ts             两种协议、参数兼容、用量记录

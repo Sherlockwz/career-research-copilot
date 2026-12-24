@@ -4,7 +4,7 @@ import type { PageField, Vault } from './types.ts'
 export type Lang = 'zh' | 'en'
 export const hasCjk = (s: string) => /[\u3400-\u9fff]/.test(s)
 // 括号里多半是举例或说明，如「Name in Chinese (eg. 张三)」
-const bare = (f: PageField) => (f.label || f.placeholder).replace(/[(（【[].*?([)）】\]]|$)/g, ' ')
+const bare = (f: PageField) => (f.label || f.placeholder || f.name.replace(/([a-z])([A-Z])/g, '$1 $2')).replace(/[(（【[].*?([)）】\]]|$)/g, ' ')
 
 /** 看多数字段用什么语言，不会因为一个标签里举了中文例子就当成中文页面 */
 export function pageLang(fields: PageField[]): Lang {
@@ -15,7 +15,7 @@ export function pageLang(fields: PageField[]): Lang {
 }
 /** 页面说明里专门提到这一类内容用什么语言填，例如「please fill in the address in Chinese」 */
 const TOPIC: [RegExp, RegExp][] = [[/address|地址|住址/i, /address|地址|住址/i], [/\bname\b|姓名/i, /\bname\b|姓名/i]]
-export const LANG_RULE = /(\b(fill|write|enter|provide|complete|input|answer)\w*\b[^.!?。]{0,60}\bin (chinese|english)\b)|(用|以|使用)(中文|英文|汉字)(填写|输入|作答|书写)|(填写|输入)(中文|英文)/i
+export const LANG_RULE = /(\b(fill|write|enter|provide|complete|input|answer)\w*\b[^.!?。]{0,60}\bin (chinese|english)\b)|(\bin (chinese|english)\b(?=,? (and |but )?not (in )?(pinyin|english|chinese)))|(用|以|使用)(中文|英文|汉字)(填写|输入|作答|书写)|(填写|输入)(中文|英文)/i
 /** 英文页面里单独要求中文的（中文姓名），中文页面里单独要求英文的（英文名、拼音） */
 export function fieldLang(f: PageField, page: Lang, rules: string[] = []): Lang {
   const l = bare(f)

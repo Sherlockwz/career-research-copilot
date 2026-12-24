@@ -464,7 +464,7 @@ try {
   // 填上了但要看一眼的，确认后变成已填好，框从橙色变绿色
   const outline = (s) => form.locator(s).evaluate((e) => e.style.outline)
   assert.match(await outline('#pp'), /dashed/)
-  await w.getByRole('button', { name: /护照.*没问题/ }).click()
+  await w.getByRole('button', { name: /接受.*护照/ }).click()
   await until('确认后变绿', async () => /solid/.test(await outline('#pp')))
   step(`填写：${Object.keys(got).length} 类控件全部正确；文件只推荐，拿不准的都在待确认里`)
   const skipped = { wx: await val('#wx'), en: await val('#en'), ep: await val('#ep'), code: await val('#code'), pw: await val('#pw'), hp: await val('#hp') }
@@ -576,7 +576,7 @@ try {
   // 打完字马上点「存进资料」
   await en.locator('#ad').pressSequentially('1 Wensan Road')
   await ew.getByRole('button', { name: /^存/ }).click()
-  await ew.getByText(/已存进资料：.*Detailed Address/).waitFor()
+  await ew.getByText(/^已存进「.*(Detailed Address|地址)/).waitFor()
   // 拖高拖宽，下次还是这个大小
   const [vw, vh] = await en.evaluate(() => [innerWidth, innerHeight])
   const wide = () => ew.evaluate(() => [innerWidth, innerHeight])

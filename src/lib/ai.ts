@@ -16,7 +16,7 @@ basic 的键，公司或机构：${ORG_KEYS}（name 是公司全称）
 条目的 type 及可用键：
 ${KEYS}
 放不进以上类型的用 type "other"，并加 "section" 写小标题，如“产品”“资质”“银行信息”
-只写明确出现的内容，保留原文语言，没有就省略；日期写成 YYYY-MM-DD 或 YYYY-MM，至今写“至今”；每段经历、每个奖项、每份证件各一条；description 用换行分隔要点并保留数字；学历写“本科/硕士/博士”等
+只写明确出现的内容，保留原文语言，没有就省略；日期写成 YYYY-MM-DD 或 YYYY-MM，至今写“至今”；每段经历、每个奖项、每份证件各一条；description 逐字照抄原文的每一句，一句一行，不概括、不删减、不改写、不合并；资料里的每一句话都要归到某一条里；学历写“本科/硕士/博士”等
 地址、电话、有效期、编号这类内容要归到它说的那个东西上，不能混在一起：
 - 每份证件用一条 document，title 写明是哪份（居民身份证、护照、港澳通行证…），有效期、签发日期、签发机关写在这一条里；身份证号、护照号另外也写进 basic 的 idNumber、passport
 - 雅思、托福、GRE、四六级这类考试每场一条 exam，title 写考试名，总分写 score，单项写 listening、reading、writing、speaking，同一种考试考了几次就写几条；language 只写会哪种语言、什么水平
@@ -204,7 +204,7 @@ export interface Answered { text: string; ref?: string }
 export interface FillAnswer { answers: Map<string, Answered>; options: Map<string, Answered[]>; searches: Map<string, string> }
 const LANG: Record<Lang, string> = { zh: '填写语言：中文', en: '填写语言：英文' }
 
-export async function askFill(info: PageInfo, fields: PageField[], vault: Vault, docs: DocRef[], note: string, lang: Lang, signal?: AbortSignal): Promise<FillAnswer> {
+export async function askFill(info: PageInfo, fields: PageField[], vault: Vault, docs: DocRef[], note: string, lang: Lang, signal?: AbortSignal, /** 这一批字段说的都是这一条，例如 publication.1 */ slot?: string): Promise<FillAnswer> {
   const long = !!note || fields.some((f) => f.kind === 'long')
   const onlyFiles = fields.every((f) => f.kind === 'file')
   const user = [
@@ -213,7 +213,8 @@ export async function askFill(info: PageInfo, fields: PageField[], vault: Vault,
     info.rules?.length ? `页面说明：${info.rules.join(' / ')}` : '',
     note ? `用户备注：${note}` : '',
     `字段：\n${fields.map((f, i) => fieldLine(f, i + 1)).join('\n')}`,
-    onlyFiles ? '' : `资料：\n${vaultContext(vault, long, { lang })}`,
+    slot ? `这张表只填一条：${slot}，每个字段说的都是它` : '',
+    onlyFiles ? '' : `资料：\n${vaultContext(vault, long, { lang, skip: (ref) => !!slot && ref.startsWith(`${slot.split('.')[0]}.`) && !ref.startsWith(`${slot}.`) })}`,
     fields.some((f) => f.kind === 'file') && docs.length ? `文件：\n${docs.map((d, i) => `#${i + 1} ${d.category} ${d.title || d.name}`).join('\n')}` : '',
   ].filter(Boolean).join('\n\n')
   const j = await askJson({ task: 'fill', target: info.host, system: FILL_SYSTEM, user, signal })

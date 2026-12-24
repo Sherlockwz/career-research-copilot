@@ -98,7 +98,9 @@ export const CONCEPTS: Concept[] = [
   c('exam', 'reading', '阅读', /阅读(?!并)|reading/),
   c('exam', 'writing', '写作', /写作|writing/),
   c('exam', 'speaking', '口语', /口语|speaking/),
-  c('exam', 'score', '总分', /总分|考试成绩|分数|(overall|total|test|exam) (score|band|result)|band score|^scores?$/),
+  c('exam', 'score', '总分', /总分|考试成绩|分数|(overall|total|test|exam|toefl|ielts|gre|gmat|pte|cet-?[46]) (score|band|result)|(托福|雅思|四级|六级).{0,3}(总分|分数|成绩)|band score|^scores?$/),
+  c('exam', 'resultDate', '出分日期', /(results?|scores?)( (release|report|issue)d?)? date|date of (the )?(results?|scores?)|出分(日期|时间)?|成绩(公布|发布|出具)(日期|时间)?/),
+  c('exam', 'appointment', '预约号', /appointment (no\b|number|id\b)|预约(编?号|号码)/),
   c('exam', 'date', '考试日期', /考试(日期|时间)|(test|exam\w*) date|date of (the )?(test|exam\w*)/),
   c('exam', 'number', '准考证号/成绩单编号', /准考证|成绩单编号|(test report form|trf|registration|candidate|test|exam\w*) (no\b|number|id\b)/),
 
@@ -107,9 +109,9 @@ export const CONCEPTS: Concept[] = [
   c('award', 'date', '获奖时间', /获奖(时间|日期)|date awarded/),
   c('award', 'level', '奖项级别', /(获奖|奖项|奖励)?(级别|等级)|award level/),
   c('certificate', 'title', '证书名称', /证书(名|$)|资格证|certificat|licen[sc]e/),
-  c('certificate', 'number', '证书编号', /证书(编号|号)/),
-  c('publication', 'title', '论文题目', /论文|发表|publication|paper title/),
-  c('publication', 'venue', '期刊/会议', /期刊|会议名|journal|conference|venue/),
+  c('certificate', 'number', '证书编号', /证书(编号|号)|(certificate|licen[sc]e) (no\b|number|id\b)/),
+  c('publication', 'title', '论文题目', /论文(题目|标题|名称)|title of (the )?(publication|paper|article|work)|(paper|article|publication) title|论文|发表|publication/),
+  c('publication', 'venue', '期刊/会议', /(发表|出版|期刊|会议|刊物|论文).{0,2}(刊物|期刊|会议|名称)|期刊|会议名|刊物|刊名|出版社|出版商|journal|conference|venue|publisher/),
   c('publication', 'authors', '作者', /作者|author/),
   c('language', 'language', '语种', /语种|外语|语言(名称|种类|$)|^languages?$/),
   c('language', 'level', '语言水平', /(语言|外语|英语)(水平|能力|等级|成绩)|四六级|cet|toefl|ielts|雅思|托福|proficiency/),
@@ -184,7 +186,7 @@ export function sectionType(s: string): GroupType | null {
   const t = s.toLowerCase()
   // 「实习生申请表」是整张表的标题，不代表区块
   if (/申请|登记|报名|招聘|投递|application|registration|\bapply\b/.test(t)) return null
-  return SECTION_RE.find(([, re]) => re.test(t))?.[0] ?? null
+  return SECTION_RE.find(([, re]) => re.test(t))?.[0] ?? (examOf(s) ? 'exam' : null)
 }
 
 /** 界面与提示词里给键取中文名；自定义标签原样返回 */
@@ -210,7 +212,7 @@ export const TEMPLATE: Record<GroupType, string[]> = {
   award: ['title', 'level', 'date', 'issuer'],
   certificate: ['title', 'number', 'date', 'issuer'],
   publication: ['title', 'authors', 'venue', 'date', 'link'],
-  exam: ['title', 'score', 'listening', 'reading', 'writing', 'speaking', 'date', 'number', 'expiryDate'],
+  exam: ['title', 'score', 'listening', 'reading', 'writing', 'speaking', 'date', 'resultDate', 'number', 'appointment', 'expiryDate'],
   language: ['language', 'level'],
   skill: ['items'],
   family: ['name', 'relation', 'phone', 'organization'],
@@ -253,6 +255,15 @@ export const QUALIFIED =
 
 /** 公司填表时，只有这些才算「别人」 */
 export const QUALIFIED_ORG = /紧急|父|母|配偶|家长|推荐人|证明人|emergency|referee|referr/i
+
+/** 说的是哪一种考试。托福的成绩不能填到雅思的框里 */
+const EXAMS: [string, RegExp][] = [
+  ['托福', /托福|toefl/i], ['雅思', /雅思|ielts/i], ['GRE', /\bgre\b/i], ['GMAT', /\bgmat\b/i], ['PTE', /\bpte\b|pearson test/i], ['多邻国', /多邻国|duolingo/i],
+  ['大学英语六级', /(大学)?英语六级|六级|cet[-\s]?6|college english test.{0,8}(6|six)/i], ['大学英语四级', /(大学)?英语四级|四级|cet[-\s]?4|college english test.{0,8}(4|four)/i],
+  ['剑桥英语', /剑桥(英语|商务)|cambridge english|\b(cae|cpe|fce)\b/i], ['SAT', /\bsat\b/i], ['日语能力考', /日语能力|\bjlpt\b/i], ['普通话水平测试', /普通话/],
+]
+/** 同时说了两种的（托福/雅思成绩）不算说清楚 */
+export const examOf = (s: string): string | null => { const xs = EXAMS.filter(([, re]) => re.test(s)); return xs.length === 1 ? xs[0][0] : null }
 
 /** 说的是哪一份证件。有效期、签发日期只有知道是哪份的才有用 */
 const PAPERS: [string, RegExp][] = [
