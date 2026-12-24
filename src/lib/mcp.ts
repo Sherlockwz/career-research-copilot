@@ -2,6 +2,7 @@
 import type { IndexItem, Source, SourceIndex, WriteTool } from './types.ts'
 import { getIndex, getSources, saveIndex, saveSource } from './store.ts'
 import { uid } from './vault.ts'
+import { exclusive } from './wait.ts'
 
 interface Tool { name: string; description?: string; inputSchema?: { properties?: Record<string, { type?: unknown; items?: unknown }>; required?: string[] }; annotations?: { readOnlyHint?: boolean } }
 
@@ -317,7 +318,7 @@ async function exchange(tokenEndpoint: string, clientId: string, params: Record<
 }
 
 // 刷新令牌通常只能用一次，多个页面同时刷新要排队，并先看别人是否已经刷新过
-const refresh = (s: Source) => navigator.locks.request(`zhitian-oauth-${s.id}`, async () => {
+const refresh = (s: Source) => exclusive(`zhitian-oauth-${s.id}`, async () => {
   const cur = (await getSources()).find((x) => x.id === s.id) ?? s
   if (cur.token !== s.token || !cur.oauth?.refreshToken) return cur
   const t = await exchange(cur.oauth.tokenEndpoint, cur.oauth.clientId, { grant_type: 'refresh_token', refresh_token: cur.oauth.refreshToken })
@@ -325,7 +326,7 @@ const refresh = (s: Source) => navigator.locks.request(`zhitian-oauth-${s.id}`, 
   const next = { ...cur, ...t }
   await saveSource(next)
   return next
-})
+}, 15_000, 30_000)
 async function fresh(s: Source): Promise<Source> {
   const cur = (await getSources()).find((x) => x.id === s.id) ?? s
   if (cur.offline) throw new Error(`「${s.name}」还没有授权，请到连接器里重新连接`)

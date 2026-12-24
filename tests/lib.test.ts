@@ -58,7 +58,7 @@ test('发给模型的资料默认截断长文本，并可排除敏感项', () =>
   const v = newVault('a')
   v.groups[0].fields = { name: '张三', summary: '长'.repeat(500), phone: '1' }
   assert.ok(vaultContext(v, false).length < 120)
-  assert.ok(!vaultContext(v, true, (r) => r === 'basic.phone').includes('phone'))
+  assert.ok(!vaultContext(v, true, { skip: (r) => r === 'basic.phone' }).includes('phone'))
 })
 
 test('长资料分批而不丢内容', () => {

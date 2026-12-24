@@ -1,9 +1,9 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
 import type { FillPlan, GroupType, PageField, Vault } from './types.ts'
 import { conceptsFor, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
-import { fieldLang, hasCjk, pageLang, toEnglish } from './lang.ts'
+import { fieldLang, hasCjk, needsZh, pageLang, toChinese, toEnglish, unread } from './lang.ts'
 import { datePart, formatDate, matchOption, norm, regions } from './text.ts'
-import { basicOf, groupsOf, resolveRef } from './vault.ts'
+import { basicOf, groupsOf, resolveRef, variant } from './vault.ts'
 
 export interface MemoryItem { ref: string; at: number; by: 'user' | 'ai'; rev?: string }
 export type SiteMemory = Record<string, MemoryItem>
@@ -13,7 +13,7 @@ export interface MatchResult {
   /** 本地判断不了，值得问模型 */
   unresolved: PageField[]
   /** 认得这个字段，但用户资料里没有对应内容 */
-  missing: { field: PageField; what: string; ref?: string; /** 模型已经看过，资料没变就不再问 */ asked?: boolean }[]
+  missing: { field: PageField; what: string; ref?: string; /** 模型已经看过，资料没变就不再问 */ asked?: boolean; /** 不够好、但可以让用户决定要不要用的内容 */ maybe?: string }[]
   /** 资料里有，但要先翻译成页面的语言 */
   foreign: { field: PageField; ref: string; value: string }[]
 }
@@ -50,11 +50,16 @@ const AUTOCOMPLETE: Record<string, string> = {
 
 /** 要的是详细地址，而资料只写到国家、省市：不算有 */
 export function vague(f: PageField, value: string): boolean {
-  if (!/详细|具体|门牌|街道|detail|street|address line/i.test(f.label || f.placeholder) || !/地址|住址|门牌|街道|address|street/i.test(f.label || f.placeholder) || f.options.length) return false
+  const label = f.label || f.placeholder || f.name
+  if (f.options.length || !/地址|住址|门牌|街道|address|street/i.test(label) || /e-?mail|邮箱|ip|网址|web/i.test(label)) return false
+  // 只写着「地址」的单行框，填个省市也说得过去；和省市下拉框排在一起、或标明详细的，就必须是门牌街道
+  if (!/详细|具体|门牌|街道|detail|street|address line/i.test(label) && !/^\s*(address|地址)\s*$/i.test(label)) return false
   if (/\d/.test(value)) return false
   if (!hasCjk(value)) return value.split(/[\s,]+/).filter(Boolean).length <= 3
   return value.replace(/^(中国|中华人民共和国)/, '').replace(regions(value).join(''), '').replace(/[\s,，/]/g, '').length < 4
 }
+
+export const translated = (from: string) => `由「${from.replace(/\s+/g, ' ').slice(0, 24)}」翻译`
 
 const LONG_OK = new Set(['summary', 'scope', 'description', 'address', 'courses', 'hobbies', 'items', 'authors', 'title'])
 const QUESTION = /[?？]|是否|吗$|请(说明|描述|简述|谈|阐述|举例|列)|为什么|如何|怎么|why |how |describe|tell us|explain/i
@@ -120,9 +125,28 @@ export function adapt(f: PageField, value: string): string | null {
   return value
 }
 
-export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string): MatchResult {
+/** 省、市、区县这样逐级选的几个下拉框，各是哪一级 */
+export type Level = 'country' | 'province' | 'city' | '区县' | '街道'
+const LEVELS: Level[] = ['country', 'province', 'city', '区县', '街道']
+export const LEVEL_NAME: Record<Level, string> = { country: '国家', province: '省', city: '市', 区县: '区县', 街道: '街道' }
+const PROVINCE = /^(北京|上海|天津|重庆)市?$|省$|(自治区|特别行政区)$/
+export function levels(fields: PageField[]): Map<string, Level> {
+  const out = new Map<string, Level>()
+  for (let i = 0; i < fields.length;) {
+    let j = i
+    while (j < fields.length && (fields[j].kind === 'select' || fields[j].kind === 'combo') && fields[j].label === fields[i].label && fields[j].section === fields[i].section) j++
+    const row = fields.slice(i, j)
+    const p = row.length > 1 ? row.findIndex((f) => f.options.filter((o) => PROVINCE.test(o.trim())).length >= 3 || PROVINCE.test(f.value)) : -1
+    if (p >= 0) row.forEach((f, k) => { const l = LEVELS[k - p + 1]; if (l) out.set(f.id, l) })
+    i = Math.max(j, i + 1)
+  }
+  return out
+}
+
+export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[] = []): MatchResult {
   const out: MatchResult = { plans: [], unresolved: [], missing: [], foreign: [] }
   const lang = pageLang(fields)
+  const steps = levels(fields)
   const sigs = signatures(fields)
   const org = vault.kind === 'org'
   const concepts = conceptsFor(vault.kind)
@@ -147,8 +171,10 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
 
   /** 省市区下拉：几个框常共用「详细地址」一个标签，看选项里有哪一级 */
   const region = (f: PageField, ref: string): boolean => {
-    if (org || (f.kind !== 'select' && f.kind !== 'combo') || !/^basic\.(address|province|city|nativePlace|hukou|country)$/.test(ref)) return false
-    const own = /nativePlace|hukou/.test(ref) ? regions(basic[ref.slice(6)] ?? '') : [...regions(basic.address ?? ''), basic.province, basic.city].filter((x): x is string => !!x?.trim())
+    if (org || (f.kind !== 'select' && f.kind !== 'combo') || !/^basic\.(address|province|city|nativePlace|hukou|country|区县)$/.test(ref)) return false
+    const born = /nativePlace|hukou/.test(ref)
+    const own = born ? regions(basic[ref.slice(6)] ?? '') : [...regions(basic.address ?? ''), basic.province, basic.city, basic.区县].filter((x): x is string => !!x?.trim())
+    const step = steps.get(f.id)
     if (!own.length) return false
     if (!f.options.length) {
       if (f.kind !== 'combo') return false
@@ -158,11 +184,13 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
       return true
     }
     // 地址写到了中国的省市，国家才能填中国
-    const home = regions([basic.address, basic.province, basic.city].filter(Boolean).join('')).length ? '中国' : ''
-    for (const x of [...own, basic.country, home]) {
+    const home = born || regions([basic.address, basic.province, basic.city].filter(Boolean).join('')).length ? '中国' : ''
+    // 直辖市的省、市同名，由小到大找会选错级，所以按级别各找各的
+    for (const x of step === 'city' ? [...own.slice(1), ...own.slice(0, 1)] : [...own, ...(!step || step === 'country' ? [basic.country, home] : [])]) {
       const i = x ? matchOption(f.options, x) : -1
-      if (i >= 0) { out.plans.push({ fieldId: f.id, value: f.options[i], confidence: 0.85, by: 'rule', ...(x === home ? { check: '按地址里的省市判断' } : {}) }); return true }
+      if (i >= 0) { out.plans.push({ fieldId: f.id, value: f.options[i], confidence: 0.85, by: 'rule', ...(step && !born ? { ref: `basic.${step}` } : {}) }); return true }
     }
+    if (step && step !== 'country') { out.missing.push({ field: f, what: `资料：资料里的地址是「${own.join('')}」，没有写到${LEVEL_NAME[step]}这一级`, asked: true }); return true }
     return false
   }
 
@@ -172,16 +200,25 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     const found = resolveRef(vault, ref)
     if (!found) return void out.missing.push({ field: f, what, ref })
     let value = found
-    // 选项靠含义匹配，不用翻译；写字的框要和页面同一种语言
-    if (!f.options.length && f.kind !== 'date' && fieldLang(f, lang) === 'en') {
-      const en = toEnglish(vault, ref, found)
-      if (!en) return void out.foreign.push({ field: f, ref, value: found })
-      value = en
+    let from: string | undefined
+    // 选项靠含义匹配，不用翻译；写字的框要和页面同一种语言。先用资料里现成的那种语言，没有才翻译
+    if (!f.options.length && f.kind !== 'date') {
+      const want = fieldLang(f, lang, rules)
+      const own = variant(vault, ref, want)
+      if (own) value = own
+      else if (want === 'en' || needsZh(ref, found)) {
+        // 不够详细的不必翻译了
+        const got = vague(f, found) ? found : want === 'en' ? toEnglish(vault, ref, found) : toChinese(vault, found)
+        if (!got) return void out.foreign.push({ field: f, ref, value: found })
+        if (got !== found && unread(vault, found)) from = found
+        value = got
+      }
     }
-    if (vague(f, value)) return void out.missing.push({ field: f, what: `资料：资料里只有「${value.slice(0, 20)}」，不够详细`, ref, asked: true })
-    const v = adapt(f, value)
+    if (vague(f, value)) return void out.missing.push({ field: f, what: `资料：资料里只有「${value.slice(0, 20)}」，不够详细`, ref, asked: true, ...(hasCjk(value) === (fieldLang(f, lang, rules) === 'zh') ? { maybe: value } : {}) })
+    // 选项对不上时，再拿另一种语言的写法试一次
+    const v = adapt(f, value) ?? (f.options.length ? [variant(vault, ref, 'en'), variant(vault, ref, 'zh'), vault.en?.[found]].map((x) => (x ? adapt(f, x) : null)).find((x) => x !== null) ?? null : null)
     if (v === null) return void (f.options.length ? out.unresolved.push(f) : out.missing.push({ field: f, what: `${what}（库中为「${value.slice(0, 20)}」，格式或精度不符）`, ref }))
-    out.plans.push({ fieldId: f.id, value: v, ref, confidence, by })
+    out.plans.push({ fieldId: f.id, value: v, ref, confidence, by, ...(from ? { from, check: translated(from) } : {}) })
   }
 
   for (let i = 0; i < fields.length; i++) {

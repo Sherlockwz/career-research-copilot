@@ -22,11 +22,18 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 iframe { display: block; width: 100%; height: 100%; border: 0; border-radius: 16px; background: transparent; color-scheme: normal; }
 .box.drag iframe { pointer-events: none; }
 .grip { position: absolute; touch-action: none; }
-.grip.n { inset: -5px 14px auto; height: 11px; cursor: ns-resize; }
-.grip.w { inset: 14px auto 14px -5px; width: 11px; cursor: ew-resize; }
-.grip.nw { left: -5px; top: -5px; width: 20px; height: 20px; cursor: nwse-resize; }
-.grip.n::after { content: ''; position: absolute; left: 50%; top: 9px; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: rgba(120,128,155,.45); transition: background .12s; }
-.grip.n:hover::after, .drag .grip.n::after { background: #2743b8; }
+.grip.n, .grip.s { left: 14px; right: 14px; height: 10px; cursor: ns-resize; }
+.grip.w, .grip.e { top: 14px; bottom: 14px; width: 10px; cursor: ew-resize; }
+.grip.n { top: -6px; } .grip.s { bottom: -6px; } .grip.w { left: -6px; } .grip.e { right: -6px; }
+.grip.nw, .grip.se { width: 20px; height: 20px; cursor: nwse-resize; }
+.grip.ne, .grip.sw { width: 20px; height: 20px; cursor: nesw-resize; }
+.grip.nw { left: -6px; top: -6px; } .grip.ne { right: -6px; top: -6px; } .grip.sw { left: -6px; bottom: -6px; } .grip.se { right: -6px; bottom: -6px; }
+.move { position: absolute; left: 6px; right: 92px; top: 4px; height: 46px; cursor: grab; touch-action: none; }
+.move.back { left: 48px; }
+.drag .move { cursor: grabbing; }
+.move::after { content: ''; position: absolute; left: calc(50% + 43px); top: 3px; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: rgba(120,128,155,.45); transition: background .12s; }
+.move.back::after { left: calc(50% + 22px); }
+.move:hover::after, .drag .move::after { background: #2743b8; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: no-preference) { .pill { animation: in .28s cubic-bezier(.2,.8,.2,1); } @keyframes in { from { transform: translateY(14px); opacity: 0; } } }
 `
@@ -58,6 +65,8 @@ const send = async (m: object): Promise<any> => { try { return await chrome.runt
 
 export function startOverlay(): void {
   const top = window === window.top
+  // 扩展更新之前留下的按钮和窗口已经失灵，还会占着存储不放
+  for (const el of document.querySelectorAll('[data-zhitian]')) el.remove()
   const host = document.createElement('div')
   host.dataset.zhitian = ''
   host.style.cssText = 'position:fixed;inset:auto;width:0;height:0;z-index:2147483647'
@@ -205,47 +214,69 @@ export function startOverlay(): void {
 
   // ---- 填写窗口 ----
   let near: { left: number; top: number; bottom: number } | undefined
-  /** 用户拖过的大小；没拖过时尽量高一些 */
-  let size = { w: 384, h: 780 }
+  /** 用户拖过的大小和位置；没拖过时靠右下角，尽量高一些 */
+  const HOME = { w: 384, h: 780 }
+  let size: { w: number; h: number; x?: number; y?: number } = HOME
   const box = document.createElement('div')
   box.className = 'box'
   box.hidden = true
-  const fit = () => ({ w: Math.max(320, Math.min(size.w, innerWidth - 16)), h: Math.max(320, Math.min(size.h, innerHeight - 24)) })
+  const between = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(x, Math.max(lo, hi)))
+  /** 现在应该在哪、多大：窗口变小了也不会跑到外面去 */
+  function area(): { x: number; y: number; w: number; h: number } {
+    const w = between(size.w, 320, innerWidth - 16)
+    const full = between(size.h, 320, innerHeight - 24)
+    const h = near ? Math.min(full, 420) : full
+    if (near) return { w, h, x: between(near.left, 8, innerWidth - w - 8), y: near.bottom + 6 + h < innerHeight ? near.bottom + 6 : Math.max(8, near.top - h - 6) }
+    return { w, h, x: between(size.x ?? innerWidth, 8, innerWidth - w - 12), y: between(size.y ?? innerHeight, 8, innerHeight - h - 12) }
+  }
+  let put: { x: number; y: number; w: number; h: number } | undefined
   function dock() {
     if (!frame) return
-    const { w, h: full } = fit()
-    const h = near ? Math.min(full, 420) : full
-    box.style.width = `${w}px`
-    box.style.height = `${h}px`
-    if (near) {
-      const below = near.bottom + 6 + h < innerHeight
-      box.style.cssText += `;right:auto;bottom:auto;left:${Math.max(8, Math.min(near.left, innerWidth - w - 8))}px;top:${below ? near.bottom + 6 : Math.max(8, near.top - h - 6)}px`
-    } else box.style.cssText += ';left:auto;top:auto;right:12px;bottom:12px'
+    const a = put ?? area()
+    Object.assign(box.style, { left: `${a.x}px`, top: `${a.y}px`, width: `${a.w}px`, height: `${a.h}px` })
     for (const g of grips) g.hidden = !!near
   }
-  // 拖上边、左边和左上角改大小，双击还原
-  const grips = (['n', 'w', 'nw'] as const).map((side) => {
+  /** 拖动：起点的位置和大小，加上鼠标走过的距离，算出新的 */
+  function drags(el: HTMLElement, to: (a: { x: number; y: number; w: number; h: number }, dx: number, dy: number) => { x: number; y: number; w: number; h: number }) {
+    el.addEventListener('pointerdown', (e) => {
+      if (!e.isTrusted || e.button) return
+      e.preventDefault()
+      const from = area()
+      const [x0, y0] = [e.clientX, e.clientY]
+      el.setPointerCapture(e.pointerId)
+      box.classList.add('drag')
+      const move = (m: PointerEvent) => { put = to(from, m.clientX - x0, m.clientY - y0); dock() }
+      el.addEventListener('pointermove', move)
+      el.addEventListener('lostpointercapture', () => {
+        el.removeEventListener('pointermove', move)
+        box.classList.remove('drag')
+        if (!put) return
+        // 为上传框弹出的小窗只挪这一次，不改平时的位置
+        if (near) { near = { left: put.x, top: put.y - 6, bottom: put.y - 6 }; put = undefined; dock(); return }
+        size = put
+        put = undefined
+        dock()
+        void send({ type: 'size', ...size })
+      }, { once: true })
+    })
+    el.addEventListener('dblclick', (e) => { if (e.isTrusted && !near) { size = HOME; dock(); void send({ type: 'size', ...size }) } })
+  }
+  const grips = (['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const).map((side) => {
     const g = document.createElement('i')
     g.className = `grip ${side}`
-    g.title = '拖动调整大小，双击还原'
-    g.addEventListener('pointerdown', (e) => {
-      if (!e.isTrusted) return
-      e.preventDefault()
-      const from = { x: e.clientX, y: e.clientY, ...fit() }
-      g.setPointerCapture(e.pointerId)
-      box.classList.add('drag')
-      const move = (m: PointerEvent) => {
-        size = { w: side === 'n' ? size.w : from.w + from.x - m.clientX, h: side === 'w' ? size.h : from.h + from.y - m.clientY }
-        size = fit()
-        dock()
-      }
-      const up = () => { g.removeEventListener('pointermove', move); box.classList.remove('drag'); void send({ type: 'size', ...size }) }
-      g.addEventListener('pointermove', move)
-      g.addEventListener('lostpointercapture', up, { once: true })
+    drags(g, (a, dx, dy) => {
+      const [right, bottom] = [a.x + a.w, a.y + a.h]
+      const w = side.includes('w') ? between(a.w - dx, 320, right - 8) : side.includes('e') ? between(a.w + dx, 320, innerWidth - a.x - 8) : a.w
+      const h = side.includes('n') ? between(a.h - dy, 320, bottom - 8) : side.includes('s') ? between(a.h + dy, 320, innerHeight - a.y - 8) : a.h
+      return { x: side.includes('w') ? right - w : a.x, y: side.includes('n') ? bottom - h : a.y, w, h }
     })
-    g.addEventListener('dblclick', (e) => { if (e.isTrusted) { size = { w: 384, h: 780 }; dock(); void send({ type: 'size', ...size }) } })
     return g
   })
+  // 拖标题栏挪位置，双击回到右下角
+  const bar = document.createElement('i')
+  bar.className = 'move'
+  bar.title = '拖动，双击回到原位'
+  drags(bar, (a, dx, dy) => ({ ...a, x: between(a.x + dx, 8, innerWidth - a.w - 8), y: between(a.y + dy, 8, innerHeight - a.h - 8) }))
   const close = () => { box.hidden = true; void paint() }
   opened = () => !box.hidden
   addEventListener('resize', dock)
@@ -263,18 +294,20 @@ export function startOverlay(): void {
           frame.src = chrome.runtime.getURL('widget.html')
           // 内容准备好再显示
           box.style.opacity = '0'
-          box.append(frame, ...grips)
+          box.append(frame, bar, ...grips)
           root.append(box)
         }
         pill.hidden = true
         box.hidden = false
         dock()
-        void send({ type: 'boot' }).then((x) => { if (x?.size) { size = x.size; dock() } })
+        void send({ type: 'boot' }).then((x) => { size = x?.size ?? HOME; dock() })
         reply(alive)
         return
       }
       case 'ready': box.style.opacity = '1'; return
       case 'close': close(); return
+      // 左上角有返回按钮时让开
+      case 'bar': bar.classList.toggle('back', !!m.back); return
       case 'status': status = m.text; void paint(); return
       case 'count': counts.set(m.frameId, m.count); void paint(); return
     }

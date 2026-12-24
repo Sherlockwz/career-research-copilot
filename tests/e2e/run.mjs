@@ -77,6 +77,8 @@ const server = createServer(async (req, res) => {
     // 模拟不支持 response_format 的中转站
     if (j.response_format) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Unknown parameter: response_format"}}') }
     const u = j.messages[1].content
+    // 小模型头一次常常只说一句话，不给 JSON
+    if (/简历最终版/.test(JSON.stringify(u)) && !calls.garbled) { calls.garbled = true; return send({ choices: [{ finish_reason: 'stop', message: { content: '好的，我先看一下这份简历的内容……' } }], usage: {} }) }
     return send({ choices: [{ finish_reason: 'stop', message: { content: '```json\n' + JSON.stringify(answer(j.messages[0].content, typeof u === 'string' ? u : u.at(-1).text)) + '\n```' } }], usage: { prompt_tokens: 900, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 300 } } })
   }
   if (path === '/v1/messages') {
@@ -131,7 +133,8 @@ await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
 
 // ---- 浏览器 ----
-const ctx = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'zt-')), { channel: 'chromium', headless: true, viewport: null, args: ['--window-size=1440,900', ...(shots ? ['--force-device-scale-factor=2'] : []), `--disable-extensions-except=${dist}`, `--load-extension=${dist}`] })
+const launch = (profile, dir) => chromium.launchPersistentContext(profile, { channel: 'chromium', headless: true, viewport: null, args: ['--window-size=1440,900', ...(shots ? ['--force-device-scale-factor=2'] : []), `--disable-extensions-except=${dir}`, `--load-extension=${dir}`] })
+const ctx = await launch(mkdtempSync(join(tmpdir(), 'zt-')), dist)
 const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'))
 const ext = `chrome-extension://${new URL(sw.url()).host}`
 ctx.setDefaultTimeout(8000)
@@ -155,17 +158,16 @@ try {
     const d = m.locator('form.form')
     await d.getByLabel('地址').fill(address)
     await d.getByLabel('API Key').fill(key)
-    await d.getByLabel('常用模型').fill('small')
-    await d.locator('.tags').getByRole('button', { name: 'mock-small' }).click()
     if (button) await shot(m, 'model-form')
     await d.getByRole('button', { name: '连接', exact: true }).click()
     await d.waitFor({ state: 'detached' })
   }
   await connectModel('', base, 'sk-test')
   await connectModel('添加另一个接口', `${base}/v1/messages`, 'ak')
-  assert.equal(await m.getByRole('radio').count(), 2)
+  assert.equal(await m.getByRole('radio').count(), 4)
+  assert.equal(await m.getByText('常用模型').count(), 0)
   await shot(m, 'model')
-  step('模型：在页面里直接填接口，挑常用的')
+  step('模型：填地址和 Key 就连上，列表自动取回')
 
   await m.goto(`${ext}/manage.html`)
   await m.reload()
@@ -173,13 +175,13 @@ try {
   await dock.getByLabel('添加资料').waitFor()
   await shot(m, 'empty')
   // 面板、输入框、标签栏的位置和大小在整个过程中都不能变
-  const still = () => m.evaluate(() => ['.dock', '.intake', '.intake textarea', '.dock-state', '.feed', '.page .tabs', '.head'].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [q, r.x, r.y, r.width, r.height].map((x) => (typeof x === 'number' ? Math.round(x) : x)).join(' ') }))
+  const still = () => m.evaluate(() => ['.dock', '.write', '.write textarea', '.dock-bar', '.feed', '.page .tabs', '.head'].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [q, r.x, r.y, r.width, r.height].map((x) => (typeof x === 'number' ? Math.round(x) : x)).join(' ') }))
   const frame = await still()
   const steady = async (when) => assert.deepEqual(await still(), frame, `布局动了：${when}`)
   const chooseModel = async (root, q) => { await root.getByRole('button', { name: '模型' }).click(); await root.getByRole('combobox', { name: '搜索模型' }).fill(q); await root.getByRole('option', { name: q }).first().click() }
   const file = (name, text) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(text) })
-  const drop = (...fs) => m.setInputFiles('.intake input[type=file]', fs)
-  const go = () => dock.locator('.intake .btn.main').click()
+  const drop = (...fs) => m.setInputFiles('.write input[type=file]', fs)
+  const go = () => dock.locator('.write .btn.main').click()
 
   await drop(file('简历最终版(3).txt', '张晓雨 复旦大学'), file('只看一眼.txt', '张晓雨 换了号码 名片'))
   await dock.getByRole('button', { name: '整理 2 份' }).waitFor()
@@ -195,14 +197,15 @@ try {
   await chooseModel(dock, 'mock-small')
   await m.getByText('复旦大学').first().waitFor()
   await steady('读完文件')
+  assert.ok(calls.garbled, '第一次返回的不是 JSON 时应自动重来')
   assert.equal(await m.getByRole('textbox', { name: '用户名' }).inputValue(), '张晓雨')
-  await dock.getByRole('button', { name: /教育经历 \/ 复旦大学/ }).click()
+  await dock.getByRole('button', { name: /^教育经历 \/ 复旦大学/ }).click()
   await m.locator('.slip.flash').waitFor()
   await shot(m, 'review')
   const tall = () => m.locator('.facts').evaluate((e) => e.offsetHeight)
   const h = await tall()
   await dock.getByRole('button', { name: '全部接受' }).click()
-  await dock.getByRole('heading', { name: /处改动/ }).waitFor({ state: 'detached' })
+  await dock.locator('.tray').waitFor({ state: 'detached' })
   assert.equal(await tall(), h)
   assert.equal(await m.locator('.page .new').count(), 0)
   await steady('全部接受')
@@ -219,7 +222,7 @@ try {
   await dock.getByLabel('名片.txt 的备注').fill('去年印的名片')
   await dock.getByRole('checkbox').nth(1).uncheck()
   await go()
-  await dock.getByText('这份文件上的名字是「李四」').waitFor()
+  await dock.getByText('文件上的名字是「李四」').waitFor()
   await dock.getByText('手机号，「名片.txt」里写的和现有资料不一样').waitFor()
   await dock.getByText('名片背面的英文名是你的吗').waitFor()
   assert.ok(calls.some((c) => c.user.includes('去年印的名片')))
@@ -230,9 +233,11 @@ try {
   await dock.getByLabel('换成新的：139-9999-0000').check()
   await dock.getByLabel('是我的', { exact: true }).check()
   await steady('回答问题')
-  await dock.getByRole('button', { name: '提交回答' }).click()
+  assert.equal(await dock.locator('.tray').count(), 2, '一份文件一张卡片')
+  await dock.getByRole('button', { name: '提交回答' }).nth(1).click()
   await until('冲突按选择改', async () => (await m.getByRole('textbox', { name: '手机号', exact: true }).inputValue()) === '139-9999-0000')
   await until('模型按回答改', async () => (await m.getByRole('textbox', { name: '英文名', exact: true }).inputValue()) === 'Rain Zhang')
+  await dock.getByRole('button', { name: '提交回答' }).click()
   await dock.getByRole('button', { name: '全部拒绝' }).click()
   await m.getByRole('dialog').getByRole('button', { name: '全部拒绝' }).click()
   await until('还原', async () => (await m.getByRole('textbox', { name: '英文名', exact: true }).inputValue()) === 'Zhang Xiaoyu')
@@ -249,8 +254,8 @@ try {
   const say = async (t) => { await m.getByRole('textbox', { name: '添加资料' }).fill(t); await go() }
   await say('手机号换成 13911112222，刚拿了软考高级')
   await dock.getByText('139-9999-0000').waitFor()
-  await dock.locator('article', { hasText: '软考高级' }).getByRole('button', { name: '接受' }).click()
-  await dock.locator('article', { hasText: '13911112222' }).getByRole('button', { name: '拒绝', exact: true }).click()
+  await dock.locator('.diff', { hasText: '软考高级' }).getByRole('button', { name: /^接受/ }).click()
+  await dock.locator('.diff', { hasText: '13911112222' }).getByRole('button', { name: /^拒绝/ }).click()
   await until('拒绝后还原', async () => (await m.getByRole('textbox', { name: '手机号', exact: true }).inputValue()) === '139-9999-0000')
   await m.locator('.page').getByText('软考高级').waitFor()
   await say('专业写错了')
@@ -376,14 +381,22 @@ try {
     n: await val('#n'), phone: await val('#phone'), mail: await val('#mail'), bd: await val('#bd'), np: await val('#np'), pol: await val('#pol'), ctl: await val('#ctl'), pp: await val('#pp'),
     s1: await val('#s1'), d1: await val('#d1'), a1: await val('#a1'), b1: await val('#b1'), s2: await val('#s2'), d2: await val('#d2'), a2: await val('#a2'), b2: await val('#b2'),
     gender: await form.locator('input[name=g]').nth(1).isChecked(), combo: await form.locator('#combo span').textContent(), why: await val('#why'),
-    gh: await form.locator('#gh').inputValue(), major: await form.frameLocator('iframe').first().locator('#m').inputValue(), cv: await form.locator('#cv').evaluate((e) => e.files[0]?.name),
+    gh: await form.locator('#gh').inputValue(), major: await form.frameLocator('iframe').first().locator('#m').inputValue(), cv: await form.locator('#cv').evaluate((e) => e.files[0]?.name ?? ''),
   }
   assert.deepEqual(got, {
     n: '张晓雨', phone: '13800001234', mail: 'xiaoyu@example.com', bd: '2001-03-09', np: '浙江杭州', pol: '共青团员', ctl: 'https://xiaoyu.dev', pp: 'E12345678',
     s1: '复旦大学', d1: '硕士研究生', a1: '2023-09', b1: '2026-06', s2: '浙江大学', d2: '大学本科', a2: '2019-09', b2: '2023-06',
-    gender: true, combo: '上海', why: '我在云帆数据实习时重构过查询服务，希望继续做后端。', gh: 'https://github.com/xiaoyu', major: '计算机科学', cv: '张晓雨_简历.pdf',
+    gender: true, combo: '上海', why: '我在云帆数据实习时重构过查询服务，希望继续做后端。', gh: 'https://github.com/xiaoyu', major: '计算机科学', cv: '',
   })
-  step(`填写：${Object.keys(got).length} 类控件全部正确，附件自动改名为 ${got.cv}`)
+  // 上传框只推荐，不自动放
+  await w.locator('.choice', { hasText: '张晓雨_简历.pdf' }).click()
+  await until('点了推荐才上传', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === '张晓雨_简历.pdf'))
+  // 填上了但要看一眼的，确认后变成已填好，框从橙色变绿色
+  const outline = (s) => form.locator(s).evaluate((e) => e.style.outline)
+  assert.match(await outline('#pp'), /dashed/)
+  await w.getByRole('button', { name: /护照.*没问题/ }).click()
+  await until('确认后变绿', async () => /solid/.test(await outline('#pp')))
+  step(`填写：${Object.keys(got).length} 类控件全部正确；文件只推荐，拿不准的都在待确认里`)
   const skipped = { wx: await val('#wx'), en: await val('#en'), ep: await val('#ep'), code: await val('#code'), pw: await val('#pw'), hp: await val('#hp') }
   assert.deepEqual(Object.values(skipped), ['', '', '', '', '', ''])
   assert.equal(await form.locator('#agree').isChecked(), false)
@@ -552,18 +565,18 @@ try {
   const scan = await paper.pdf()
   await paper.close()
   const sent = async (mark, act) => { const k = calls.length; await act(); await dock.getByRole('button', { name: /^整理 \d/ }).waitFor(); await go(); await until(mark, () => calls.slice(k).some((c) => c.user.includes(mark))) }
-  await sent('PDF-7788', () => m.setInputFiles('.intake input[type=file]', [{ name: '成绩单.pdf', mimeType: 'application/pdf', buffer: pdf }]))
+  await sent('PDF-7788', () => m.setInputFiles('.write input[type=file]', [{ name: '成绩单.pdf', mimeType: 'application/pdf', buffer: pdf }]))
   assert.ok(calls.some((c) => c.user.includes('PDF-7788') && c.user.includes('data:image/')))
-  await sent('LONG9911', () => m.setInputFiles('.intake input[type=file]', [{ name: '在读证明.pdf', mimeType: 'application/pdf', buffer: long }]))
+  await sent('LONG9911', () => m.setInputFiles('.write input[type=file]', [{ name: '在读证明.pdf', mimeType: 'application/pdf', buffer: long }]))
   assert.ok(!calls.some((c) => c.user.includes('LONG9911') && c.user.includes('data:image/')), '有文字层的 PDF 不应发图片')
-  await sent('data:image/', () => m.setInputFiles('.intake input[type=file]', [{ name: '扫描件.pdf', mimeType: 'application/pdf', buffer: scan }]))
-  await sent('data:image/', () => m.setInputFiles('.intake input[type=file]', [{ name: '奖状.png', mimeType: 'image/png', buffer: png }]))
+  await sent('data:image/', () => m.setInputFiles('.write input[type=file]', [{ name: '扫描件.pdf', mimeType: 'application/pdf', buffer: scan }]))
+  await sent('data:image/', () => m.setInputFiles('.write input[type=file]', [{ name: '奖状.png', mimeType: 'image/png', buffer: png }]))
   step('解析：PDF 文字、扫描件、图片都能送到模型')
 
   // 公司
   await m.getByRole('button', { name: '新建用户' }).click()
   await m.getByText('还没有内容').waitFor()
-  await m.setInputFiles('.intake input[type=file]', [{ name: 'IMG_0231.txt', mimeType: 'text/plain', buffer: Buffer.from('营业执照 杭州云帆数据有限公司') }])
+  await m.setInputFiles('.write input[type=file]', [{ name: 'IMG_0231.txt', mimeType: 'text/plain', buffer: Buffer.from('营业执照 杭州云帆数据有限公司') }])
   await go()
   await m.getByText('公司或机构').waitFor()
   await m.getByLabel('分区标题').nth(1).waitFor()
@@ -576,7 +589,8 @@ try {
   await w.getByRole('button', { name: '填写', exact: true }).click()
   await w.getByRole('heading', { name: /^已填/ }).waitFor()
   assert.deepEqual(await Promise.all([0, 1, 2, 3, 4, 5, 6].map((i) => val(`#f${i}`))), ['杭州云帆数据有限公司', '91330100MA2XXXXX0X', '陈立', '1000 万元', '2018-05-21', '杭州市西湖区文三路 1 号', '0571-88880000'])
-  assert.equal(await form.locator('#lic').evaluate((e) => e.files[0]?.name), '杭州云帆数据有限公司_营业执照.txt')
+  assert.equal(await form.locator('#lic').evaluate((e) => e.files.length), 0)
+  await w.locator('.choice', { hasText: '杭州云帆数据有限公司_营业执照.txt' }).waitFor()
   assert.equal(calls.length, free)
   if (shots) await form.screenshot({ path: `${shots}/widget-org.png` })
   step('公司：自动识别为机构，供应商登记表全部本地填好，没有消耗 token')
@@ -630,6 +644,9 @@ try {
   const data = strFromU8(unzipSync(new Uint8Array(zip))['data.json'])
   assert.ok(!/nt_ok|sk-test|"r1"/.test(data), '导出文件里不能有授权和 Key')
   await m.setInputFiles('input[type=file]', [{ name: 'a.zip', mimeType: 'application/zip', buffer: zip }])
+  await m.getByRole('dialog').getByText('已经有「晓雨-求职」').waitFor()
+  await shot(m, 'same')
+  await m.getByRole('button', { name: '另存一份' }).click()
   await m.getByText('已导入「晓雨-求职 2」').waitFor()
   await shot(m, 'backup')
   await m.locator('.rail').getByText('晓雨-求职 2').click()
@@ -638,7 +655,33 @@ try {
   await m.getByText('原名 简历最终版').waitFor()
   await m.getByRole('tab', { name: /连接器/ }).click()
   await m.getByRole('button', { name: '重新连接' }).waitFor()
-  step('导出导入：带文件、连接器目录和记忆，不带 Key 和授权')
+  step('导出单个用户：带文件、连接器目录和记忆，不带 Key 和授权；重名时先问')
+
+  // 整个插件一起导出，换一个全新的浏览器导入，什么都不用重新填
+  await m.goto(`${ext}/manage.html#backup`)
+  const save2 = m.waitForEvent('download')
+  await m.getByRole('button', { name: '全部导出' }).click()
+  const whole = readFileSync(await (await save2).path())
+  const all = JSON.parse(strFromU8(unzipSync(new Uint8Array(whole))['data.json']))
+  assert.ok(all.settings.models.providers.some((p) => p.apiKey === 'sk-test') && all.users.some((u) => u.sources.some((x) => x.token === 'nt_ok')))
+  const names = all.users.map((u) => u.vault.name).sort()
+  const ctx2 = await launch(mkdtempSync(join(tmpdir(), 'zt-')), dist)
+  const sw2 = ctx2.serviceWorkers()[0] ?? (await ctx2.waitForEvent('serviceworker'))
+  assert.equal(new URL(sw2.url()).host, new URL(ext).host, '扩展编号固定')
+  const m2 = await ctx2.newPage()
+  await m2.goto(`${ext}/manage.html#backup`)
+  const load = (b) => m2.setInputFiles('input[type=file]', [{ name: 'a.zip', mimeType: 'application/zip', buffer: b }])
+  await load(whole)
+  await m2.getByText(/已导入.*和模型设置/).waitFor()
+  assert.deepEqual((await m2.locator('.rail-list .clip').allTextContents()).sort(), names)
+  // 再导入一次：替换，不会多出一份
+  await load(whole)
+  await m2.getByRole('dialog').getByRole('button', { name: '替换', exact: true }).click()
+  await m2.waitForTimeout(900)
+  assert.deepEqual((await m2.locator('.rail-list .clip').allTextContents()).sort(), names)
+  assert.deepEqual(await sw2.evaluate(async () => { const { models, sources } = await chrome.storage.local.get(); return [models.providers.length, !!models.active, sources.filter((s) => s.token).length > 0] }), [2, true, true])
+  await ctx2.close()
+  step('整个插件一起导出导入：用户、文件、模型和 Key、连接器授权都在，重复导入是更新')
   assert.deepEqual(errors, [])
   console.log('全部通过')
 } catch (e) {

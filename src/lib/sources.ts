@@ -1,6 +1,6 @@
 // 连接器：MCP 服务（Nootion、Notion……）与普通网页（个人主页、GitHub……）。每个用户各自接入。
 import type { From, Source, SourceIndex, Vault } from './types.ts'
-import { choosePages, clip, extract, remarkLine } from './ai.ts'
+import { choosePages, clip, extract, pairLine, remarkLine } from './ai.ts'
 import { listVaults, updateVault } from './db.ts'
 import { addFiles } from './ingest.ts'
 import { docCategory } from './match.ts'
@@ -171,7 +171,7 @@ export async function absorbSource(vault: Vault, s: Source, note: string, step: 
   if (!text) return '没有读到内容'
   step('正在整理')
   const hint = `${!owner(vault).name ? '' : `资料的主人是「${owner(vault).name}」，只整理属于这个主人的内容\n`}${remarkLine(note)}${s.kind === 'mcp' ? '另外给每个“## 标题”写一句 30 字内的内容概括，放在 "notes":{"标题":"概括"}\n' : ''}`
-  const ex = await extract(s.name, text, [], hint, notes)
+  const ex = await extract(s.name, text, [], hint + pairLine(vault, text), notes)
   if (idx) {
     const sums = new Map(read_.map((h) => [h.id, notes[h.title]]))
     await saveIndex(s.id, { ...idx, items: idx.items.map((x) => (sums.get(x.id) ? { ...x, sum: sums.get(x.id) } : x)) })

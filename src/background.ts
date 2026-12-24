@@ -14,9 +14,9 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
     await chrome.storage.local.set({ migrated: true })
   }
   await migrateSettings(await listVaults())
-  if (reason === 'install') {
-    await chrome.runtime.openOptionsPage()
-    // 安装前就打开的网页也能直接用
+  if (reason === 'install') await chrome.runtime.openOptionsPage()
+  // 安装或更新前就打开的网页也能直接用
+  if (reason === 'install' || reason === 'update') {
     for (const t of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) void inject(t.id!).catch(() => {})
   }
 })
@@ -53,7 +53,7 @@ type Msg =
   | { type: 'boot' }
   | { type: 'mute' }
   | { type: 'hello' }
-  | { type: 'size'; w: number; h: number }
+  | { type: 'size'; w: number; h: number; x?: number; y?: number }
 
 chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
   const tabId = sender.tab?.id
@@ -75,7 +75,7 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       case 'boot':
         return { muted: (await getMuted()).includes(host), size: (await chrome.storage.local.get('size')).size }
       case 'size':
-        return chrome.storage.local.set({ size: { w: m.w, h: m.h } })
+        return chrome.storage.local.set({ size: { w: m.w, h: m.h, x: m.x, y: m.y } })
       case 'mute':
         return setMuted(host, true)
       case 'hello': {

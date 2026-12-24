@@ -1,7 +1,8 @@
 // AI 的改动先写进资料并记下来，由用户逐条接受或拒绝；拿不准和有冲突的不写，变成提问。
+import { norm } from './text.ts'
 import type { Ask, Change, Conflict, Extraction, From, Group, Vault } from './types.ts'
-import { keyLabel, TYPE_LABEL } from './concepts.ts'
-import { applyOps, groupTitle, mergeExtraction, sectionTitle, uid, type Ops } from './vault.ts'
+import { TYPE_LABEL } from './concepts.ts'
+import { applyOps, everyField, fieldName, groupTitle, itemize, LIST, mergeExtraction, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
 
 const same = (a: From, b: From) => a.kind === b.kind && (a.id ?? a.name) === (b.id ?? b.name)
 
@@ -16,11 +17,16 @@ export function track(v: Vault, from: From, fn: () => void): Change[] {
     const b = before.get(g.id)
     if (!b) { made.push({ ...base, id: uid(), kind: 'add', group: g.id }); continue }
     const prior = { ...g.src }
-    for (const [k, x] of Object.entries(g.fields)) if (x.trim() && x.trim() !== (b.fields[k]?.trim() ?? '')) g.src = { ...g.src, [k]: from }
+    for (const [k, x] of everyField(g)) {
+      const was = readField(b, k)
+      if (x.trim() === was) continue
+      if (LIST.test(k) && was) itemize(g, k, was, originOf(b, k), from)
+      else g.src = { ...g.src, [k]: from }
+    }
     // 整条都是这轮新增、还没确认的，不再逐字段记
     if (old.some((c) => c.group === g.id && c.kind === 'add')) continue
-    for (const key of new Set([...Object.keys(b.fields), ...Object.keys(g.fields)])) {
-      const [was, now] = [b.fields[key]?.trim() ?? '', g.fields[key]?.trim() ?? '']
+    for (const key of new Set([...everyField(b), ...everyField(g)].map(([k]) => k))) {
+      const [was, now] = [readField(b, key), readField(g, key)]
       if (was === now) continue
       const prev = old.find((c) => c.group === g.id && c.key === key)
       if (prev) old.splice(old.indexOf(prev), 1)
@@ -44,7 +50,7 @@ export function live(v: Vault): Change[] {
   return (v.changes ?? []).filter((c) => {
     const g = v.groups.find((x) => x.id === c.group)
     if (c.kind === 'del') return !g
-    return !!g && (c.kind === 'add' || (g.fields[c.key!]?.trim() ?? '') === c.now)
+    return !!g && (c.kind === 'add' || readField(g, c.key!) === c.now)
   })
 }
 
@@ -66,8 +72,7 @@ export function reject(v: Vault, ids: string[]): void {
     else if (c.kind === 'del') v.groups.push(c.snap!)
     else {
       const g = v.groups.find((x) => x.id === c.group)!
-      if (c.old) g.fields[c.key!] = c.old
-      else delete g.fields[c.key!]
+      putField(g, c.key!, c.old)
       const { [c.key!]: _, ...src } = g.src ?? {}
       g.src = c.wasSrc ? { ...src, [c.key!]: c.wasSrc } : src
       if (c.was && !rest.some((x) => x.group === c.group && same(x.from, c.from))) g.from = c.was.length ? c.was : undefined
@@ -84,14 +89,14 @@ export function blocks(v: Vault): Block[] {
     const g = (c.snap ?? v.groups.find((x) => x.id === c.group)) as Group
     const b = by.get(c.group) ?? { id: c.group, section: sectionTitle(v, g), title: g.type === 'basic' ? '' : groupTitle(g), kind: c.kind, from: c.from, changes: [], fields: [] }
     b.changes.push(c)
-    if (c.kind !== 'set') b.fields = Object.entries(g.fields).filter(([, x]) => x.trim()).map(([k, x]) => [keyLabel(g.type, k, v.kind), x])
+    if (c.kind !== 'set') b.fields = everyField(g).map(([k, x]) => [fieldName(g, k, x, v.kind), x])
     by.set(c.group, b)
   }
   return [...by.values()]
 }
 
 // ---- 提问 ----
-const LONG = /^(description|answer|courses|items|summary)$/
+const LONG = /^~?(description|answer|courses|items|summary)$/
 /** 两处说法对不上：不替用户决定，问一句 */
 function clash(v: Vault, c: Conflict, from: From): Ask {
   const g = v.groups.find((x) => x.id === c.group)
@@ -99,7 +104,7 @@ function clash(v: Vault, c: Conflict, from: From): Ask {
   const where = g && type !== 'basic' ? `「${groupTitle(g)}」的` : ''
   const long = LONG.test(c.key)
   return {
-    id: uid(), from, at: Date.now(), q: `${where}${keyLabel(type, c.key, v.kind) || TYPE_LABEL[type]}，「${from.name}」里写的和现有资料不一样，用哪个？`,
+    id: uid(), from, at: Date.now(), q: `${where}${fieldName({ type }, c.key, c.incoming, v.kind) || TYPE_LABEL[type]}，「${from.name}」里写的和现有资料不一样，用哪个？`,
     options: [`保留现在的：${c.current}`, `换成新的：${c.incoming}`, ...(long ? ['两段都留'] : [])], fix: { group: c.group, key: c.key, current: c.current, incoming: c.incoming },
   }
 }
@@ -124,7 +129,14 @@ export function settle(v: Vault, answers: Answer[]): { ask: Ask; answer: Answer 
     if (!text && !answer.picks.length) continue
     const g = v.groups.find((x) => x.id === a.fix!.group)
     const value = text || [undefined, a.fix.incoming, `${a.fix.current}\n${a.fix.incoming}`][answer.picks[0]]
-    if (g && value) { g.fields[a.fix.key] = value; g.src = { ...g.src, [a.fix.key]: text ? { kind: 'say', name: '你', at: Date.now() } : a.from } }
+    if (g && value) {
+      const both = !text && answer.picks[0] === 2
+      const prior = originOf(g, a.fix.key)
+      putField(g, a.fix.key, value)
+      // 两段都留：每一行还能看出是哪份文件写的
+      if (both) g.parts = { ...g.parts, [a.fix.key]: { ...Object.fromEntries(a.fix.current.split('\n').map((x) => [norm(x), g.parts?.[a.fix!.key]?.[norm(x)] ?? prior])), ...Object.fromEntries(a.fix.incoming.split('\n').map((x) => [norm(x), [a.from]])) } }
+      else g.src = { ...g.src, [a.fix.key]: text ? { kind: 'say', name: '你', at: Date.now() } : a.from }
+    }
     v.asks = v.asks!.filter((x) => x !== a)
   }
   return rest

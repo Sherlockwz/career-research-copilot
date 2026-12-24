@@ -1,6 +1,6 @@
 // 文件入库：先保存原件，再解析合并。解析失败不影响文件保存与后续作为附件上传。
 import type { Ask, Doc, DocMeta, Extraction, From, Vault } from './types.ts'
-import { edit, extract, remarkLine } from './ai.ts'
+import { edit, extract, pairLine, remarkLine } from './ai.ts'
 import { createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, updateVault } from './db.ts'
 import { readDoc, sha } from './docs.ts'
 import { docCategory } from './match.ts'
@@ -51,7 +51,8 @@ async function parse(id: string): Promise<void> {
       await updateDoc(id, (x) => { x.status = 'stored'; x.error = '这种格式只保存原件，不解析内容' })
       return
     }
-    const ex = await extract(d.name, c.text, c.images, remarkLine(d.remark ?? ''))
+    const v = (await listVaults()).find((x) => x.id === d.vaultId)
+    const ex = await extract(d.name, c.text, c.images, remarkLine(d.remark ?? '') + (v ? pairLine(v, c.text) : ''))
     await updateDoc(id, (x) => { x.category = ex.category === '其他' ? x.category : ex.category; x.title = ex.title; x.titleEn = ex.titleEn; x.error = c.note })
     await absorb(d, ex)
   } catch (e) {

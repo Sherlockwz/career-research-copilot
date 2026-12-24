@@ -1,17 +1,18 @@
 // 网页里的填写窗口：选用户、选模型、写备注，点一下填写。运行在扩展自己的 iframe 中，网页读不到里面的内容。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Choice, Edit, FillResult, Outcome, Vault, WidgetRequest } from '../lib/types.ts'
+import type { Choice, Edit, FillResult, Outcome, PageField, Vault, WidgetRequest } from '../lib/types.ts'
 import { analyze, type Analysis } from '../lib/ai.ts'
 import { docsOf, listVaults, updateDoc } from '../lib/db.ts'
-import { attachDoc, choose, preview, runFill, saveEdits, unsave, type FillReport, type Preview } from '../lib/fill.ts'
+import { approve, attachDoc, choose, nameOf, preview, runFill, saveEdits, unsave, type FillReport, type Preview } from '../lib/fill.ts'
 import { findRef } from '../lib/judge.ts'
 import { hasCjk } from '../lib/lang.ts'
-import { accepts, cleanName, docCategory, extOf, fileName, fullLabel } from '../lib/match.ts'
+import { accepts, cleanName, docCategory, extOf, fileName, levels } from '../lib/match.ts'
 import * as page from '../lib/page.ts'
 import { clipPage, places, refreshTools, writable } from '../lib/sources.ts'
 import { changeEdits, getActiveVault, getClipTo, getIndex, getModels, getSources, getUsage, modelReady, remember, setActiveVault, setClipTo, sourcesOf } from '../lib/store.ts'
 import { live } from '../lib/review.ts'
 import { owner, resolveRef, vaultSize } from '../lib/vault.ts'
+import { within } from '../lib/wait.ts'
 import { Avatar, Combobox, Flow, fmt, Icon, msg, openManage, useLive, type Option } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 
@@ -50,7 +51,7 @@ export function Widget() {
       {!vault || !vaults.some((v) => vaultSize(v) || linked(v)) ? (
         <><Top title="还没有资料" close={close} /><div className="w-body"><button className="btn main big" onClick={() => openManage()}>去添加资料</button></div></>
       ) : at.req.mode === 'pick' && at.req.field ? (
-        <Pick key={at.req.at} tabId={at.tabId} req={at.req} vaults={users} vault={vault} close={close} />
+        <Pick key={at.req.at} tabId={at.tabId} field={at.req.field} vaults={users} vault={vault} close={close} />
       ) : (
         <Fill tabId={at.tabId} req={at.req} vaults={users} vault={vault} close={close} />
       )}
@@ -68,8 +69,7 @@ const UserLine = ({ vaults, vault }: { vaults: Vault[]; vault: Vault }) => (
 )
 
 // ---- 上传框：先选文件，再定上传时用什么名字 ----
-function Pick({ tabId, req, vaults, vault, close }: { tabId: number; req: WidgetRequest; vaults: Vault[]; vault: Vault; close: () => void }) {
-  const f = req.field!
+function Pick({ tabId, field: f, vaults, vault, close, back }: { tabId: number; field: PageField; vaults: Vault[]; vault: Vault; close: () => void; /** 从填写结果里进来的，传完回到结果 */ back?: () => void }) {
   const docs = useLive(() => docsOf(vault.id), [vault.id])
   const [id, setId] = useState('')
   const [way, setWay] = useState<'zh' | 'en'>(hasCjk(f.label) || !f.label ? 'zh' : 'en')
@@ -90,7 +90,7 @@ function Pick({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
     try {
       // 改过的名字记在文件上，下次还用它
       if (names.zh !== undefined || names.en !== undefined) await updateDoc(d.id, (x) => { if (names.zh !== undefined) x.file = cleanName(names.zh); if (names.en !== undefined) x.fileEn = cleanName(names.en) })
-      if (await attachDoc(tabId, vault, f, d.id, name + ext)) close()
+      if (await attachDoc(tabId, vault, f, d.id, name + ext)) (back ?? close)()
       else setNote('网页没有接受这个文件，请手动上传')
     } catch (e) { setNote(msg(e)) } finally { setBusy(false) }
   }
@@ -100,7 +100,7 @@ function Pick({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   )
   return (
     <>
-      <Top title={f.label ? `选文件：${f.label.slice(0, 14)}` : '选择文件'} close={close} />
+      <Top title={f.label ? `选文件：${f.label.slice(0, 14)}` : '选择文件'} close={close} back={back} />
       <div className="w-body">
         <div className="lines"><UserLine vaults={vaults} vault={vault} />
           {d && <div className="line"><span>文件</span><Combobox inline label="文件" value={d.id} onChange={setId} search="搜索文件" options={ok.map((x) => ({ id: x.id, label: x.title || x.name, hint: `${x.category === cat ? '符合要求，' : ''}${x.name}` }))} /></div>}</div>
@@ -128,6 +128,8 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const [error, setError] = useState('')
   const [cost, setCost] = useState(0)
   const [view, setView] = useState<'fill' | 'read' | 'clip'>('fill')
+  /** 正在为哪个上传框另选文件 */
+  const [pick, setPick] = useState<PageField>()
   // 分析结果留着，切走再回来不用重新分析；换了用户或页面才作废
   const [read, setRead] = useState<{ key: string; a: Analysis }>()
   const abort = useRef<AbortController>(null)
@@ -163,7 +165,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   }, [look, tabId])
 
   const total = pre?.fields.length ?? 0
-  const done = pre ? sorted(pre, report).list.filter((x) => x.outcome === 'filled' || x.outcome === 'review').length : 0
+  const done = pre ? sorted(pre, report).list.filter((x) => x.outcome === 'filled').length : 0
   useEffect(() => { if (report && pre) toPage(tabId, { type: 'status', text: `已填 ${done} / ${total}` }) }, [!!report, done, total])
 
   const fill = useCallback(async () => {
@@ -183,8 +185,10 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   useEffect(() => { if (req.go && Date.now() - req.at < 10_000) void fill() }, [req.at])
   useEffect(() => () => abort.current?.abort(), [])
 
+  useEffect(() => toPage(tabId, { type: 'bar', back: view !== 'fill' || !!pick }), [tabId, view, !!pick])
+
   if (!models) return null
-  const n = pre?.open.length ?? 0
+  const n = pre ? sorted(pre, report).list.filter((x) => x.outcome === 'empty' || (x.outcome === 'ask' && !x.value)).length : 0
   const title = !pre ? '正在识别' : report ? `已填 ${done} / ${total}` : n ? `${n} 项可填` : total ? '都填好了' : '这个页面没有表单'
   const ready = modelReady(models)
   // 说明都在按钮下面固定的一行里，不会把下面的内容顶下去
@@ -201,6 +205,14 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const got = read?.key === key ? read.a : undefined
   const acts = <><button className="btn" aria-pressed={view === 'read'} disabled={!pre || !ready} title={ready ? undefined : '先选一个模型'} onClick={() => setView('read')}>分析这个页面</button>
     <button className="btn" aria-pressed={view === 'clip'} disabled={!pre} onClick={() => setView('clip')}>整理到连接器</button></>
+  if (pick) return <Pick tabId={tabId} field={pick} vaults={vaults} vault={vault} close={close} back={() => { setPick(undefined); void look() }} />
+  /** 改掉几项的结果，再看一眼页面 */
+  const settle = async (xs: FillResult[]) => {
+    const by = new Map(xs.map((x) => [x.field.id, x]))
+    setError('')
+    setReport((r) => (r ? { ...r, results: [...r.results.filter((x) => !by.has(x.field.id)), ...xs] } : r))
+    await look()
+  }
   return (
     <>
       <Top title={view === 'read' ? '分析这个页面' : view === 'clip' ? '整理到连接器' : title} close={close} back={view === 'fill' ? undefined : () => setView('fill')} />
@@ -219,11 +231,11 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
           try {
             const value = await choose(tabId, vault, pre!, f, c)
             if (value === null) { setError(`页面没有接受「${c.value.slice(0, 24)}」，请手动填写`); return }
-            setError('')
-            setReport((r) => r && { ...r, results: r.results.map((x) => (x.field.id === f.id ? { field: x.field, outcome: 'filled', value, note: '你选的', ref: c.ref } : x)) })
-            await look()
+            await settle([{ field: f, outcome: 'filled', value, note: c.doc ? '' : '你选的', ref: c.ref }])
           } catch (e) { setError(msg(e)) }
-        }} onUndo={async () => { await page.undo(tabId); setReport(undefined); toPage(tabId, { type: 'status', text: '' }); await look() }} />
+        }} onApprove={async (xs) => {
+          try { await approve(tabId, vault, pre!, xs); await settle(xs.map((x) => ({ ...x, outcome: 'filled', note: '', choices: undefined }))) } catch (e) { setError(msg(e)) }
+        }} onPick={setPick} onUndo={async () => { await page.undo(tabId); setReport(undefined); toPage(tabId, { type: 'status', text: '' }); await look() }} />
       </div>
       {view === 'fill' && !bare && <Learn tabId={tabId} vault={vault} host={pre?.info.host ?? ''} />}
       {!(bare && view === 'fill') && <footer className="w-foot">{acts}</footer>}
@@ -231,43 +243,61 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   )
 }
 
-/** 以页面当前的样子为准：用户自己补上的，立刻算作已填 */
+/** 以页面当前的样子为准：用户自己补上的，立刻算作已填；网页自己选上的，等用户看过才算 */
 function sorted(pre: Preview, r?: FillReport) {
   const last = new Map(r?.results.map((x) => [x.field.id, x]))
   const open = new Set(pre.open.map((f) => f.id))
   const list = pre.fields.map((field): FillResult => {
     const x = last.get(field.id)
-    if (open.has(field.id) && x?.outcome === 'ask') return { ...x, field }
+    const value = field.value
+    if (field.auto && (r || field.auto === 'linked')) {
+      if (x?.outcome === 'ask') return { ...x, field, value }
+      return { field, outcome: 'ask', value, note: field.auto === 'first' ? '网页的默认值' : '网页自动选的' }
+    }
+    if (open.has(field.id) && x?.outcome === 'ask' && x.choices?.length) return { ...x, field, value: undefined }
     // 换了用户后没清掉的旧内容，也算没填上
-    if (open.has(field.id) || (field.ours && x?.outcome === 'empty')) return { field, outcome: 'empty', note: x?.outcome === 'empty' ? x.note : '' }
-    return { field, outcome: x?.outcome === 'review' && field.ours ? 'review' : 'filled', value: field.value, note: field.ours && x?.outcome !== 'empty' ? x?.note : '' }
+    if (open.has(field.id) || (field.ours && x?.outcome === 'empty')) return { field, outcome: 'empty', note: x?.outcome === 'empty' ? x.note : x?.outcome === 'filled' && x.value ? `填过「${x.value.slice(0, 20)}」，被网页清空了` : '' }
+    if (x?.outcome === 'ask' && x.value && field.ours) return { ...x, field, value }
+    return { field, outcome: 'filled', value, note: field.ours && x?.outcome === 'filled' ? x.note : '' }
   })
   return { list, of: (o: Outcome) => list.filter((x) => x.outcome === o) }
 }
-const SEG: Record<Outcome, string> = { ask: '待确认', empty: '没填上', review: '请核对', filled: '已填好' }
+const SEG: Record<Outcome, string> = { ask: '待确认', empty: '没填上', filled: '已填好' }
 const SEGS = Object.keys(SEG) as Outcome[]
-/** 四类结果共用一块固定的区域，切换着看 */
-function Results({ pre, r, vault, onLocate, onChoose, onUndo }: { pre?: Preview; r?: FillReport; vault: Vault; onLocate: (id: string) => void; onChoose: (f: FillResult['field'], c: Choice) => Promise<void>; onUndo: () => void }) {
+interface ResultActs { onLocate: (id: string) => void; onChoose: (f: PageField, c: Choice) => Promise<void>; onApprove: (xs: FillResult[]) => Promise<void>; onPick: (f: PageField) => void; onUndo: () => void }
+/** 三类结果共用一块固定的区域，切换着看 */
+function Results({ pre, r, vault, onLocate, onChoose, onApprove, onPick, onUndo }: { pre?: Preview; r?: FillReport; vault: Vault } & ResultActs) {
   const [seg, setSeg] = useState<Outcome>('empty')
-  const [busy, setBusy] = useState('')
+  const [busy, setBusy] = useState(false)
   const by = useMemo(() => { const s = pre && sorted(pre, r); return Object.fromEntries(SEGS.map((k) => [k, s?.of(k) ?? []])) as Record<Outcome, FillResult[]> }, [pre, r])
+  const steps = useMemo(() => levels(pre?.fields ?? []), [pre])
   // 填完一轮后先看需要动手的
   const round = r?.info && r.docs
   useEffect(() => { if (r) setSeg(SEGS.find((k) => by[k].length) ?? 'filled') }, [round])
   const xs = by[seg]
   const ours = !!pre?.fields.some((f) => f.ours)
   const name = (k: Outcome) => (k === 'empty' && !r && !ours ? '可填' : SEG[k])
-  const why = (c: Choice, long: boolean) => { const from = c.ref && resolveRef(vault, c.ref); return !from ? long ? '模型写的草稿' : '模型推断，资料里没有原文' : from === c.value ? '' : `资料里是「${from.slice(0, 40)}」` }
+  const why = (c: Choice, long: boolean) => {
+    if (c.doc) return r?.docs.find((d) => d.id === c.doc)?.title ?? ''
+    const from = c.ref && resolveRef(vault, c.ref)
+    return !from ? long ? '模型写的草稿' : '模型推断，资料里没有原文' : from === c.value ? '' : `资料里是「${from.slice(0, 40)}」`
+  }
+  const run = async (f: () => Promise<void>) => { setBusy(true); try { await f() } finally { setBusy(false) } }
+  const put = by.ask.filter((x) => x.value)
   return (
     <section className="res">
       <div className="segs" role="tablist">{SEGS.map((k) => <button key={k} role="tab" aria-selected={seg === k} onClick={() => setSeg(k)}>{name(k)}<b>{by[k].length}</b></button>)}<span className="grow" /><button className="link small" title="撤销填写" style={{ visibility: ours ? 'visible' : 'hidden' }} onClick={onUndo}>撤销</button></div>
       <div className="res-list" key={seg}>
         {xs.length ? <Flow items={xs} id={(x) => x.field.id}>{(x) => (
-          x.outcome === 'ask' ? <div className="pickone"><button className="where" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{fullLabel(x.field)}</button>
-            {x.choices?.map((c) => <button key={c.value} className="choice" disabled={!!busy} title={c.value} onClick={async () => { setBusy(x.field.id); await onChoose(x.field, c); setBusy('') }}><span>{c.value.replace(/\|/g, '、')}</span>{why(c, x.field.kind === 'long') && <small>{why(c, x.field.kind === 'long')}</small>}</button>)}</div>
-          : <button onClick={() => onLocate(x.field.id)} title="在页面中定位"><span>{fullLabel(x.field)}</span><span>{x.outcome !== 'empty' && <b title={x.value}>{x.value}</b>}{(x.note || (x.outcome === 'empty' && r)) && <small>{x.note || '还空着'}</small>}</span></button>
+          x.outcome === 'ask' ? <div className="pickone"><button className="where" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{nameOf(x.field, steps)}</button>
+            {x.value && <div className="now"><button className="grow" title={x.value} onClick={() => onLocate(x.field.id)}><b>{x.value}</b></button><button className="btn slim" disabled={busy} aria-label={`${nameOf(x.field, steps)}没问题`} onClick={() => void run(() => onApprove([x]))}>没问题</button></div>}
+            {x.note && (x.value || !x.choices?.length || /不够详细/.test(x.note)) && <small className="why">{x.note}</small>}
+            {x.choices?.filter((c) => c.value !== x.value).map((c) => <button key={c.value} className="choice" disabled={busy} title={c.value} onClick={() => void run(() => onChoose(x.field, c))}>{c.doc && <Icon n="file" />}<span className="grow"><span>{c.value.replace(/\|/g, '、')}</span>{why(c, x.field.kind === 'long') && <small>{why(c, x.field.kind === 'long')}</small>}</span>{c.doc && <em>上传</em>}</button>)}
+            {x.field.kind === 'file' && <button className="link small" onClick={() => onPick(x.field)}>换一个文件</button>}</div>
+          : <button onClick={() => (x.field.kind === 'file' && x.outcome === 'empty' ? onPick(x.field) : onLocate(x.field.id))} title={x.field.kind === 'file' && x.outcome === 'empty' ? '选文件' : '在页面中定位'}><span>{nameOf(x.field, steps)}</span><span>{x.outcome !== 'empty' && <b title={x.value}>{x.value}</b>}{(x.note || (x.outcome === 'empty' && r)) && <small>{x.note || (r!.results.some((y) => y.field.id === x.field.id) ? '还空着' : '刚出现，点继续填写')}</small>}</span></button>
         )}</Flow> : <p className="none">{pre ? '没有' : ''}</p>}
       </div>
+      <div className="res-foot">{seg === 'ask' && put.length > 1 && <button className="link small" disabled={busy} onClick={() => void run(() => onApprove(put))}>填上的 {put.length} 项都没问题</button>}</div>
     </section>
   )
 }
@@ -314,12 +344,11 @@ function Learn({ tabId, vault, host }: { tabId: number; vault: Vault; host: stri
     setSaid(undefined)
     try {
       // 刚打完字就点过来的，也要算上
-      await page.flush(tabId).catch(() => {})
+      await page.flush(tabId)
       const { edits = [] } = (await chrome.storage.session.get('edits')) as { edits?: Edit[] }
       const chosen = edits.filter((e) => !e.off && e.vaultId === vault.id && e.host === host && !findRef(vault, e.value))
       if (!chosen.length) { setOpen(true); return }
-      await saveEdits(vault.id, chosen)
-      await drop(chosen)
+      await within((async () => { await saveEdits(vault.id, chosen); await drop(chosen) })(), 9000, '浏览器存储没有响应，再点一次试试')
       setOpen(false)
       setSaid({ text: `已存进资料：${chosen.map((e) => e.label).join('、')}` })
     } catch (e) { setSaid({ text: `没有存上：${msg(e)}`, bad: true }) } finally { setBusy(false) }

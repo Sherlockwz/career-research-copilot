@@ -1,6 +1,7 @@
 // 在任意网页上找出可填写的控件，并推断它们的标签与所属区块
 import type { FieldKind, PageField } from '../lib/types.ts'
 import { QUALIFIED, sectionType } from '../lib/concepts.ts'
+import { LANG_RULE } from '../lib/lang.ts'
 import { squash } from '../lib/text.ts'
 
 export interface Control {
@@ -134,6 +135,8 @@ function labelOf(el: HTMLElement, box: HTMLElement, group: boolean): string {
     const t = readable(wrap)
     if (t && !UPLOAD_TEXT.test(t)) return t
   }
+  // 画出来的下拉框紧跟在原生的后面时，从原生的那个往前找，免得把它当成别的控件
+  if (el instanceof HTMLSelectElement && box !== el && el.parentElement === box.parentElement && el.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING) box = el
   const near = nearbyLabel(wrap && el.matches('[type=file]') ? wrap : box)
   if (near) return near
   const aria = el.getAttribute('aria-label') ?? ''
@@ -163,7 +166,7 @@ function sectionOf(el: HTMLElement, label: string): string {
 }
 
 /** layui、select2、chosen、bootstrap-select 等把原生下拉框藏起来，另画一个。找出看得见的那个 */
-function skinOf(sel: HTMLSelectElement): HTMLElement | null {
+export function skinOf(sel: HTMLSelectElement): HTMLElement | null {
   const drawn = (el: Element | null): el is HTMLElement =>
     el instanceof HTMLElement && onScreen(el) && !el.matches('label,select') && !el.querySelector('select') &&
     (/select|dropdown|combo|chosen|picker|choice/i.test(el.className) || !!el.querySelector('input[readonly],[role=combobox],[aria-haspopup]'))
@@ -195,7 +198,7 @@ function hintedFormats(el: HTMLElement): string {
   return ''
 }
 
-const isPlaceholderOption = (o: HTMLOptionElement) => o.disabled || (!o.value && (!o.text.trim() || PLACEHOLDER.test(o.text.trim())))
+export const isPlaceholderOption = (o: HTMLOptionElement) => o.disabled || (!o.value && (!o.text.trim() || PLACEHOLDER.test(o.text.trim())))
 
 function optionText(el: HTMLElement): string {
   const aria = byIds(el, 'aria-labelledby') || el.getAttribute('aria-label')
@@ -373,7 +376,7 @@ export function collect(): Control[] {
       if (!label && kind === 'select' && prev?.kind === 'select') {
         let row: Element | null = box
         for (let i = 0; row && i < 4 && !row.contains(prev.box); i++) row = parentOf(row)
-        if (row?.contains(prev.box) && row.localName !== 'form') label = prev.field.label
+        if (row?.contains(prev.box) && row !== document.body && row.localName !== 'form' && row.querySelectorAll('label').length <= 1) label = prev.field.label
       }
       if (!label && !placeholder && !name) continue
 
@@ -391,6 +394,19 @@ export function collect(): Control[] {
     }
   }
   return out
+}
+
+/** 页面上专门说明用什么语言填写的句子 */
+export function langRules(): string[] {
+  const out = new Set<string>()
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+  for (let n = walk.nextNode(); n && out.size < 4; n = walk.nextNode()) {
+    if (!/chinese|english|中文|英文|汉字/i.test(n.textContent ?? '')) continue
+    const p = n.parentElement
+    if (!p || SKIP_TAG.has(p.tagName) || p.closest('label,[data-zhitian]') || !onScreen(p)) continue
+    for (const s of squash(p.innerText).split(/(?<=[.!?。！？；;])\s*/)) if (s.length < 240 && LANG_RULE.test(s)) out.add(s)
+  }
+  return [...out].slice(0, 4)
 }
 
 /** 分析页面时用的正文：去掉导航与控件 */

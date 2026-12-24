@@ -17,6 +17,10 @@ export interface Group {
   from?: From[]
   /** 逐个字段的来源；没有时看 from */
   src?: Record<string, From>
+  /** 同一条内容的另一种语言，和 fields 一一对应。来源和改动里用「~键」指它 */
+  alt?: Record<string, string>
+  /** 技能、课程这类一项一项的内容，每一项分别来自哪里：键 → 项 → 来源 */
+  parts?: Record<string, Record<string, From[]>>
   /** 1.1 及以前的来源，只有名字 */
   source?: string
 }
@@ -40,8 +44,10 @@ export interface Vault {
   nameEn?: string
   /** 头像底色 */
   color?: string
-  /** 翻译过的内容：中文原值 → 英文，英文表单直接用 */
+  /** 用户核对过的翻译：原文 → 另一种语言 */
   en?: Record<string, string>
+  /** 模型翻译的、用户还没核对的，先记着免得重复花 token */
+  draft?: Record<string, string>
   /** 名称还没定，等第一份资料来命名 */
   unnamed?: boolean
   /** 用户改过的分区标题：类型 → 标题 */
@@ -97,7 +103,7 @@ export interface Extraction {
   title: string
   titleEn: string
   nameEn: string
-  groups: Omit<Group, 'id' | 'source' | 'from'>[]
+  groups: (Omit<Group, 'id' | 'source' | 'from'> & { /** 和现有的哪一条是同一件事，如 education.0 */ same?: string })[]
   asks?: Doubt[]
 }
 
@@ -123,6 +129,8 @@ export interface PageField {
   /** 当前值；为空或由本扩展填入时才会被覆盖 */
   value: string
   ours: boolean
+  /** 这个值是网页自己放进去的：linked 为选了上一级后自动带出，first 为下拉框默认停在第一项 */
+  auto?: 'linked' | 'first'
 }
 
 export interface PageInfo {
@@ -132,6 +140,8 @@ export interface PageInfo {
   path: string
   title: string
   heading: string
+  /** 页面上关于用什么语言填写的说明 */
+  rules?: string[]
 }
 
 /** 随填写一并交给页面脚本，用户改动字段时原样带回 */
@@ -148,16 +158,18 @@ export interface FillPlan {
   by: 'memory' | 'rule' | 'ai' | 'mcp'
   /** 已经填上，但请用户看一眼的原因 */
   check?: string
+  /** 由资料里的这句话翻译而来 */
+  from?: string
 }
 /** 拿不准时给用户选的一项。ref 为它在资料里的依据 */
-export interface Choice { value: string; ref?: string }
+export interface Choice { value: string; ref?: string; /** 上传框推荐的文件 */ doc?: string }
 
 export interface ApplyItem { fieldId: string; value?: string; file?: { name: string; mime: string; data: string }; review: boolean; /** 上传框被页面换掉时，按标签找回来 */ like?: string }
 /** options：点开自定义下拉框后看到的选项，没选中时用来再匹配一次 */
 export interface ApplyResult { fieldId: string; ok: boolean; shown: string; options?: string[] }
 
-/** ask 为拿不准、没有填，等用户选 */
-export type Outcome = 'filled' | 'review' | 'ask' | 'empty'
+/** ask 为拿不准：有 value 的已经填上、等用户看一眼，没有的等用户从 choices 里选 */
+export type Outcome = 'filled' | 'ask' | 'empty'
 export interface FillResult {
   field: PageField
   outcome: Outcome
@@ -165,12 +177,14 @@ export interface FillResult {
   note?: string
   ref?: string
   choices?: Choice[]
+  /** 由资料里的这句话翻译而来 */
+  from?: string
 }
 
 // ---- 设置 ----
 export type Protocol = 'openai' | 'anthropic'
-/** 一个接口地址。models 是从接口取回的列表，加上用户手动输入过的；at 为取回时间 */
-export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[]; /** 常用的，排在最前面 */ picked?: string[]; at?: number }
+/** 一个接口地址。models 是从接口取回的列表，at 为取回时间。本机的模型服务可以没有 apiKey */
+export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[]; /** 列表里没有、用户手动输入过的 */ typed?: string[]; at?: number }
 /** active 是上一次使用的模型，写作 `${providerId}|${model}` */
 export interface ModelSettings { active: string; providers: Provider[] }
 

@@ -30,8 +30,8 @@ export const hostOf = (u: string) => { try { return new URL(endpointUrl('openai'
 
 const headers = (p: Protocol, key: string): Record<string, string> =>
   p === 'openai'
-    ? { 'content-type': 'application/json', authorization: `Bearer ${key}` }
-    : { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
+    ? { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) }
+    : { 'content-type': 'application/json', ...(key ? { 'x-api-key': key } : {}), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
 
 async function explain(r: Response, url: string): Promise<Error> {
   const raw = await r.text()
@@ -52,7 +52,9 @@ async function post(url: string, init: RequestInit): Promise<Response> {
 const unsupported = new Map<string, Set<string>>()
 
 type Body = Record<string, unknown>
-const OPTIONAL = ['response_format', 'reasoning_effort', 'output_config', 'max_tokens'] as const
+const OPTIONAL = ['response_format', 'reasoning_effort', 'output_config', 'chat_template_kwargs', 'max_tokens'] as const
+/** 抽取和匹配不需要长篇思考；自己部署的这几类模型默认会先想一大段，又慢又容易把输出挤断 */
+const THINKS = /qwen|qwq|glm|deepseek|hunyuan|minimax/i
 
 function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
   const max = a.maxTokens ?? 8000
@@ -61,10 +63,11 @@ function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
     const content = a.images?.length
       ? [...a.images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.data}` } })), { type: 'text', text: a.user }]
       : a.user
-    const b: Body = { model: e.model, messages: [{ role: 'system', content: a.system }, { role: 'user', content }] }
+    const b: Body = { model: e.model, messages: [{ role: 'system', content: a.system }, { role: 'user', content }], stream: false }
     b[official || off.has('max_tokens') ? 'max_completion_tokens' : 'max_tokens'] = max
     if (!off.has('response_format')) b.response_format = { type: 'json_object' }
     if (official && !off.has('reasoning_effort')) b.reasoning_effort = 'low'
+    if (!official && THINKS.test(e.model) && !off.has('chat_template_kwargs')) b.chat_template_kwargs = { enable_thinking: false }
     return b
   }
   const content = a.images?.length
@@ -75,6 +78,21 @@ function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
   if (e.model.startsWith('claude-') && !off.has('output_config')) b.output_config = { effort: 'low' }
   return b
 }
+
+/** 有的服务不管要不要都按流式返回，把一段一段拼回来 */
+function unstream(raw: string): any {
+  const parts = raw.split('\n').filter((l) => l.startsWith('data:')).flatMap((l) => { try { return [JSON.parse(l.slice(5))] } catch { return [] } })
+  if (!parts.length) return null
+  const pick = (k: 'content' | 'reasoning_content') => parts.map((p) => p.choices?.[0]?.delta?.[k] ?? p.choices?.[0]?.message?.[k] ?? '').join('')
+  const text = pick('content') || parts.map((p) => p.delta?.text ?? '').join('')
+  const usage = parts.findLast((p) => p.usage)?.usage
+  return { usage, stop_reason: parts.findLast((p) => p.delta?.stop_reason)?.delta.stop_reason, content: [{ type: 'text', text }], choices: [{ finish_reason: parts.findLast((p) => p.choices?.[0]?.finish_reason)?.choices[0].finish_reason, message: { content: text, reasoning_content: pick('reasoning_content') } }] }
+}
+
+/** 输出写到一半被截断 */
+export class Cut extends Error {}
+/** 返回的内容不成形，重试多半能好 */
+export class Garbled extends Error {}
 
 export async function ask(a: Ask): Promise<{ text: string; input: number; output: number }> {
   const e = a.using ?? activeModel(await getModels())
@@ -89,7 +107,11 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
   for (let tries = 0; ; tries++) {
     const r = await post(url, { method: 'POST', headers: headers(p, e.apiKey), body: JSON.stringify(buildBody(p, e, a, off)), signal: a.signal })
     if (r.ok) {
-      j = await r.json().catch(() => { throw new Error('接口返回的不是 JSON，请检查地址是否正确') })
+      const raw = await r.text()
+      try { j = JSON.parse(raw) } catch { j = unstream(raw) }
+      if (!j) throw /^\s*</.test(raw) ? new Error(`这个地址返回的是网页，不是模型接口（${url}）`) : new Garbled('模型服务返回的内容不完整')
+      // 有的服务出错也回 200
+      if (j.error && !j.choices && !j.content) throw new Error(`模型服务报错：${String(j.error.message ?? j.error).slice(0, 240)}`)
       break
     }
     const err = await explain(r, url) as Error & { status: number; detail: string }
@@ -106,22 +128,68 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
 
   const stop = p === 'openai' ? j.choices?.[0]?.finish_reason : j.stop_reason
   const text: string = p === 'openai'
-    ? j.choices?.[0]?.message?.content ?? ''
+    ? flat(j.choices?.[0]?.message?.content) || j.choices?.[0]?.message?.reasoning_content || ''
     : (j.content ?? []).filter((b: { type: string }) => b.type === 'text').map((b: { text: string }) => b.text).join('')
   if (stop === 'refusal' || stop === 'content_filter') throw new Error('模型拒绝处理这份内容')
-  if (stop === 'length' || stop === 'max_tokens') throw new Error('模型输出超出长度上限，内容不完整')
-  if (!text) throw new Error('模型没有返回内容')
+  if (stop === 'length' || stop === 'max_tokens') throw new Cut('模型输出超出长度上限，内容不完整')
+  if (!text.trim()) throw new Garbled('模型没有返回内容')
   return { text, input, output }
 }
 
+const flat = (c: unknown): string => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => x?.text ?? '').join('') : '')
+
+/** 小模型写的 JSON 常有小毛病：说明文字、尾逗号、字符串里直接换行、全角引号。能修的修好，缺了内容的不猜 */
 export function parseJson(text: string): any {
-  const t = text.replace(/<think>[\s\S]*?<\/think>/g, '')
-  const a = t.indexOf('{')
-  const b = t.lastIndexOf('}')
-  try { return JSON.parse(t.slice(a, b + 1)) } catch { throw new Error('模型返回的格式无法识别，请重试或换一个模型') }
+  const t = text.replace(/<think(ing)?>[\s\S]*?<\/think(ing)?>/gi, '').replace(/^[\s\S]*<\/think(ing)?>/i, '')
+  let empty: object | undefined
+  for (let a = t.indexOf('{'); a >= 0;) {
+    const { value, end } = readObject(t, a)
+    if (value && Object.keys(value).length) return value
+    empty ??= value
+    // 前面的说明文字里可能也有花括号，跳过它再找；没写完的不往里层找，免得把一小块当成全部
+    a = end ? t.indexOf('{', end) : -1
+  }
+  if (empty) return empty
+  throw new Garbled('模型返回的格式无法识别')
+}
+function readObject(t: string, from: number): { value?: any; end?: number } {
+  let out = ''
+  let str = false
+  const open: string[] = []
+  for (let i = from; i < t.length; i++) {
+    const c = t[i]
+    if (str) {
+      if (c === '\\') {
+        // \ 后面跟着不合法的字符时，当成普通反斜杠
+        if (/["\\/bfnrtu]/.test(t[i + 1] ?? '')) { out += c + t[++i] } else out += '\\\\'
+      } else if (c === '"') {
+        // 正文里没转义的引号：后面不是逗号、冒号或括号，就不是结尾
+        if (/^\s*([,:}\]]|$)/.test(t.slice(i + 1, i + 12))) { str = false; out += c } else out += '\\"'
+      } else out += c === '\n' ? '\\n' : c === '\r' ? '' : c === '\t' ? '\\t' : c < ' ' ? ' ' : c
+      continue
+    }
+    if (c === '"') { str = true; out += c; continue }
+    if (c === '/' && t[i + 1] === '/') { while (i < t.length && t[i] !== '\n') i++; continue }
+    if (c === '{' || c === '[') open.push(c === '{' ? '}' : ']')
+    if (c === '}' || c === ']') { if (open.pop() !== c) return {}; out = out.replace(/,\s*$/, '') }
+    out += c
+    if (!open.length) { try { return { value: JSON.parse(out), end: i + 1 } } catch { return { end: i + 1 } } }
+  }
+  return {}
 }
 
-export const askJson = async (a: Ask) => parseJson((await ask(a)).text)
+const wait = (ms: number) => new Promise((ok) => setTimeout(ok, ms))
+/** 要 JSON。格式不对、服务刚启动没准备好时自动再要一次，用户不必手动重试 */
+export async function askJson(a: Ask): Promise<any> {
+  try { return parseJson((await ask(a)).text) } catch (e) {
+    const status = (e as { status?: number }).status ?? 0
+    if (a.signal?.aborted || !(e instanceof Garbled || status >= 500)) throw e
+    if (status) await wait(2000)
+    try { return parseJson((await ask({ ...a, user: `${a.user}\n\n（只输出一个完整的 JSON 对象，不要解释，不要代码块）` })).text) } catch (e2) {
+      throw e2 instanceof Garbled ? new Error('模型连续两次没有按格式返回，换一个模型再试') : e2
+    }
+  }
+}
 
 export async function listModels({ protocol: p, ...e }: Pick<Provider, 'protocol' | 'baseUrl' | 'apiKey'>): Promise<string[]> {
   const url = endpointUrl(p, e.baseUrl, 'models') + (p === 'anthropic' ? '?limit=1000' : '')
@@ -131,11 +199,22 @@ export async function listModels({ protocol: p, ...e }: Pick<Provider, 'protocol
   return (Array.isArray(j.data) ? j.data : []).map((m: { id: string }) => m.id).filter(Boolean)
 }
 
-/** 模型列表一天取一次，存起来供选择 */
+/** 重新取一次某个接口的模型列表。正在用的模型不在列表里时也留着 */
+export async function reloadModels(id: string): Promise<number> {
+  const p = (await getModels()).providers.find((x) => x.id === id)
+  if (!p) return 0
+  const list = await listModels(p)
+  await changeModels((m) => {
+    const x = m.providers.find((y) => y.id === id)
+    if (!x) return
+    x.at = Date.now()
+    if (list.length) x.models = list
+    const on = m.active.startsWith(`${id}|`) ? m.active.slice(id.length + 1) : ''
+    x.typed = [...new Set([...(x.typed ?? []), on])].filter((y) => y && !x.models.includes(y))
+  })
+  return list.length
+}
+/** 一天自动取一次 */
 export async function refreshModels(): Promise<void> {
-  for (const p of (await getModels()).providers) {
-    if (Date.now() - (p.at ?? 0) < 86_400_000) continue
-    const list = await listModels(p).catch(() => [])
-    await changeModels((m) => { const x = m.providers.find((y) => y.id === p.id); if (x) { x.at = Date.now(); x.models = [...new Set([...x.models, ...list])] } })
-  }
+  for (const p of (await getModels()).providers) if (Date.now() - (p.at ?? 0) > 86_400_000) await reloadModels(p.id).catch(() => {})
 }

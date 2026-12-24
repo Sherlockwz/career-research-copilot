@@ -1,16 +1,18 @@
 // 一个用户的档案：左边是整理好的资料，右边是固定的 AI 面板。不需要选类别或字段。
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Change, Doc, Group, GroupType, Source, SourceIndex, Vault } from '../lib/types.ts'
-import { keyLabel, TYPE_LABEL } from '../lib/concepts.ts'
+import { TYPE_LABEL } from '../lib/concepts.ts'
 import { deleteDoc, deleteVault, docsOf, updateDoc, updateVault } from '../lib/db.ts'
 import { adoptConflicts, parseDoc } from '../lib/ingest.ts'
 import { cleanName, extOf, fileName } from '../lib/match.ts'
 import { pathOf } from '../lib/mcp.ts'
 import { EVERY, everyOf, refresh, refreshDue } from '../lib/refresh.ts'
+import { hasCjk } from '../lib/lang.ts'
 import { live } from '../lib/review.ts'
 import { absorbSource, addSource, indexSource, reconnect, writable } from '../lib/sources.ts'
 import { forget, getIndex, getModels, memoryOf, modelReady, patchSource, removeSource, sourcesOf } from '../lib/store.ts'
-import { groupsOf, groupTitle, originOf, owner, renameSection, sectionTitle, setField, vaultSize } from '../lib/vault.ts'
+import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, originOf, owner, renameSection, sectionTitle, setField, vaultSize } from '../lib/vault.ts'
+import { norm } from '../lib/text.ts'
 import { Avatar, Cite, Combobox, day, HUES, hueOf, Icon, Modal, msg, Pop, sure, useLive, type Origin } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 import { Dock, Mark, size } from './Dock.tsx'
@@ -116,6 +118,8 @@ function Text({ value, save, label, hint, className = '' }: { value: string; sav
 }
 
 // ---- 资料 ----
+/** 同一项的两种语言挨着放 */
+const inOrder = (g: Group) => { const all = everyField(g); const main = all.filter(([k]) => k[0] !== '~'); return [...main.flatMap((x) => [x, ...all.filter(([k]) => k === `~${x[0]}`)]), ...all.filter(([k]) => k[0] === '~' && !main.some(([m]) => `~${m}` === k))] }
 const Row = ({ title, children }: { title: ReactNode; children: ReactNode }) => <section className="sec"><h2>{title}</h2><div>{children}</div></section>
 const Title = ({ vault, g }: { vault: Vault; g: Pick<Group, 'type' | 'section'> }) => <Text label="分区标题" value={sectionTitle(vault, g)} save={(x) => void updateVault(vault.id, (v) => renameSection(v, g, x))} />
 
@@ -135,8 +139,10 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
   const pending = live(vault)
   // 同一个来源在整页里用同一个编号
   const nums = new Map<string, number>()
-  const cite = (g: Group, key?: string): Origin[] => {
-    const all = key ? originOf(g, key) : [...originOf(g), ...Object.keys(g.fields).flatMap((k) => (g.src?.[k] ? [g.src[k]] : []))]
+  const cite = (g: Group, key?: string, item?: string): Origin[] => {
+    const parts = (k: string) => Object.values(g.parts?.[k] ?? {}).flat()
+    const all = item !== undefined ? g.parts?.[key!]?.[item] ?? originOf(g, key)
+      : key ? (g.parts?.[key] ? parts(key) : originOf(g, key)) : [...originOf(g), ...everyField(g).flatMap(([k]) => [...(g.src?.[k] ? [g.src[k]] : []), ...parts(k)])]
     const out = new Map<number, Origin>()
     for (const f of all) {
       const d = f.kind === 'doc' ? docs.find((x) => (f.id ? x.id === f.id : x.name === f.name || x.title === f.name) && !x.gone) : undefined
@@ -148,7 +154,7 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
     return [...out.values()]
   }
   const basic = vault.groups.find((g) => g.type === 'basic')
-  const facts = Object.entries(basic?.fields ?? {}).filter(([, x]) => x.trim())
+  const facts = basic ? inOrder(basic) : []
   const kinds = (Object.keys(TYPE_LABEL) as GroupType[]).filter((t) => t !== 'basic')
   const rows = kinds.flatMap((t): Group[][] => {
     const gs = groupsOf(vault, t)
@@ -158,7 +164,7 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
   return (
     <div className="facts" ref={box}>
       {basic && facts.length > 0 && <Row title={<Title vault={vault} g={basic} />}><dl className="kv" data-g={basic.id}>{facts.map(([k, x]) => { const c = pending.find((y) => y.group === basic.id && y.key === k); return (
-        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><dt>{keyLabel('basic', k, vault.kind)}</dt><dd><Text label={keyLabel('basic', k, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /><Cite list={cite(basic, k)} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={keyLabel('basic', k, vault.kind)} /></span>}</dd></div>
+        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><dt>{fieldName(basic, k, x, vault.kind)}</dt><dd><Text label={fieldName(basic, k, x, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /><Cite list={cite(basic, k)} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={fieldName(basic, k, x, vault.kind)} /></span>}</dd></div>
       ) })}</dl></Row>}
       {rows.map((gs) => <Row key={gs[0].type + (gs[0].section ?? '')} title={<Title vault={vault} g={gs[0]} />}>{gs.map((g) => <Entry key={g.id} vault={vault} g={g} cite={cite} pending={pending.filter((c) => c.group === g.id)} />)}</Row>)}
     </div>
@@ -166,8 +172,26 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
 }
 
 const LONG = ['description', 'answer', 'courses', 'items', 'summary']
+type CiteOf = (g: Group, key?: string, item?: string) => Origin[]
+/** 长内容：几份来源拼起来的，每一项后面标明是哪来的 */
+function Body({ g, k, text, cite }: { g: Group; k: string; text: string; cite: CiteOf }) {
+  if (!g.parts?.[k]) return <p>{text}</p>
+  if (!LIST.test(k)) return <p>{text.split('\n').map((x, i) => <span key={i}>{i > 0 && '\n'}{x}<Cite list={cite(g, k, norm(x))} /></span>)}</p>
+  return <p>{runs(g, k, text, cite).map((r, i) => <span key={i}>{r.text}<Cite list={r.by} /></span>)}</p>
+}
+/** 一项一项的内容，相邻几项来源相同的连成一段，只在末尾标一次 */
+function runs(g: Group, k: string, text: string, cite: CiteOf): { text: string; by: Origin[] }[] {
+  const out: { text: string; by: Origin[]; id: string }[] = []
+  for (const x of itemsOf(text)) {
+    const by = cite(g, k, itemKey(x))
+    const id = by.map((o) => o.n).sort().join()
+    if (out.at(-1)?.id === id) out.at(-1)!.text += `、${x}`
+    else out.push({ text: `${out.length ? '、' : ''}${x}`, by, id })
+  }
+  return out
+}
 /** 平时像简历里的一条，点开就能改，点别处收起 */
-function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: (g: Group, key?: string) => Origin[]; pending: Change[] }) {
+function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: CiteOf; pending: Change[] }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -183,16 +207,21 @@ function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: (g: 
   const f = g.fields
   const title = groupTitle(g)
   const when = f.date || [f.startDate, f.endDate].filter(Boolean).join(' 至 ')
-  const body = LONG.map((k) => f[k]).filter((x) => x && x !== title).join('\n')
+  const body = LONG.filter((k) => f[k] && f[k] !== title)
+  // 技能这类只有一串内容的，标题就是内容本身
+  const list = LONG.find((k) => LIST.test(k) && f[k] === title && g.parts?.[k])
+  // 另一种语言的版本：给一行名称，点开看全部
+  const alt = Object.entries(g.alt ?? {}).filter(([k, x]) => x.trim() && !/date$/i.test(k))
+  const other = [...alt.filter(([k]) => !LONG.includes(k)), ...alt.filter(([k]) => LONG.includes(k))].map(([, x]) => x).join('，')
   const sub = Object.entries(f).filter(([k, x]) => x && !title.includes(x) && !/date$/i.test(k) && !LONG.includes(k)).map(([, x]) => x).join('，')
   if (!open) return (
-    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><b><button title="点击修改">{title}</button><Cite list={cite(g)} /></b>{when && <time>{when}</time>}{sub && <span>{sub}</span>}{body && <p>{body}</p>}</div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
+    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><b>{list ? runs(g, list, title, cite).map((r, i) => <span key={i}><button title="点击修改">{r.text}</button><Cite list={r.by} /></span>) : <><button title="点击修改">{title}</button>{!body.some((k) => g.parts?.[k]) && <Cite list={cite(g)} />}</>}</b>{when && <time>{when}</time>}{sub && <span>{sub}</span>}{other && <span className="alt clip" title={other}><em>{hasCjk(other) ? '中' : 'EN'}</em>{other}</span>}{body.map((k) => <Body key={k} g={g} k={k} text={f[k]} cite={cite} />)}</div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
   )
   // 名称和分区标题一样时不重复显示
-  const shown = Object.entries(f).filter(([k, x]) => x.trim() && !(k === 'title' && x === sectionTitle(vault, g)))
+  const shown = inOrder(g).filter(([k, x]) => !(k === 'title' && x === sectionTitle(vault, g)))
   return (
     <div className="entry open" ref={box} data-g={g.id}>
-      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><dt>{keyLabel(g.type, k)}</dt><dd><Text label={keyLabel(g.type, k)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) setField(y, k, n) })} /><Cite list={cite(g, k)} /></dd></div>)}</dl>
+      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><dt>{fieldName(g, k, x)}</dt><dd><Text label={fieldName(g, k, x)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) setField(y, k, n) })} /><Cite list={cite(g, k)} /></dd></div>)}</dl>
       <div className="row"><span className="grow" /><button className="link danger" onClick={async () => { if (await sure({ title: `删除「${title.slice(0, 40)}」？`, body: '删除后不能恢复。', action: '删除' })) await updateVault(vault.id, (v) => { v.groups = v.groups.filter((x) => x.id !== g.id) }) }}>删除这条</button></div>
     </div>
   )

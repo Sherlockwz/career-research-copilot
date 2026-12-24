@@ -1,10 +1,10 @@
 // 一键填写的完整流程：识别 → 本地匹配 → 模型补全 → 连接器查找 → 填入
-import type { ApplyItem, Conflict, Choice, Edit, FillPlan, From, FillResult, Outcome, PageField, PageInfo, Track, Vault } from './types.ts'
+import type { ApplyItem, Conflict, Choice, Edit, FillPlan, From, FillResult, GroupType, Outcome, PageField, PageInfo, Track, Vault } from './types.ts'
 import { askFill, askLookup } from './ai.ts'
-import { docsOf, getDoc, keepEnglish, listVaults, toBase64, updateVault } from './db.ts'
-import { fieldLang, hasCjk, pageLang } from './lang.ts'
+import { docsOf, getDoc, keepWords, listVaults, toBase64, updateVault } from './db.ts'
+import { fieldLang, hasCjk, needsZh, pageLang } from './lang.ts'
 import { judge, SURE } from './judge.ts'
-import { accepts, adapt, fileName, fullLabel, matchFields, pickDoc, vague, signatures, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
+import { accepts, adapt, fileName, fullLabel, LEVEL_NAME, levels, matchFields, pickDoc, vague, signatures, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
 import * as page from './page.ts'
 import { refreshDue } from './refresh.ts'
 import { gather, named } from './sources.ts'
@@ -12,7 +12,7 @@ import { addFillStat, changeEdits, getModels, modelReady, remember, siteMemory, 
 import { canonicalKey } from './concepts.ts'
 import { norm } from './text.ts'
 import { ask, track } from './review.ts'
-import { applyEdits, owner, ensureBasic, resolveRef, vaultContext, writeRef } from './vault.ts'
+import { applyEdits, owner, ensureBasic, groupsOf, putField, resolveRef, vaultContext, writeRef } from './vault.ts'
 
 const revOf = (v: Vault, sources: string[]) => `${v.updatedAt}:${sources.join()}`
 
@@ -35,11 +35,13 @@ export async function preview(tabId: number, vault: Vault): Promise<Preview> {
   // 上一位资料填的内容视同空白，切换后可以直接改填
   const last = await filledBy(tabId)
   const others = !!last && last !== vault.id
-  const open = fields.filter((f) => !f.value.trim() || (others && f.ours))
   const docs = await docRefs(vault.id)
   const memory = await siteMemory(vault.id, info.host)
   // 用全部字段匹配以保证「第几段经历」的编号正确，再只保留空字段
-  const m = matchFields(fields, vault, memory, revOf(vault, (await sourcesOf(vault.id)).map((s) => s.id)))
+  const m = matchFields(fields, vault, memory, revOf(vault, (await sourcesOf(vault.id)).map((s) => s.id)), info.rules)
+  // 网页自动带出来的值不算填好；停在第一项的下拉框，资料里有才去改
+  const known = new Set(m.plans.map((p) => p.fieldId))
+  const open = fields.filter((f) => !f.value.trim() || (others && f.ours) || f.auto === 'linked' || (f.auto === 'first' && known.has(f.id)))
   const blank = new Set(open.map((f) => f.id))
   const files = open.filter((f) => f.kind === 'file').flatMap((field) => { const doc = pickDoc(field, docs); return doc ? [{ field, doc }] : [] })
   return {
@@ -64,9 +66,13 @@ export interface FillReport {
 }
 
 const optionKey = (f: PageField) => `${f.options.length}|${f.options.slice(0, 4).join('|')}`
+/** 上传框里推荐哪个文件、叫什么名字。只推荐，不替用户传 */
+const suggest = (vault: Vault, f: PageField, d: DocRef, fields: PageField[]): Choice => ({ value: fileName(owner(vault), d, hasCjk(f.label) ? 'zh' : pageLang(fields)), doc: d.id })
+/** 页面上显示的字段名。几个下拉框共用一个标签时，写明是哪一级 */
+export function nameOf(f: PageField, steps: ReturnType<typeof levels>): string { const l = steps.get(f.id); return l ? `${fullLabel(f)}（${LEVEL_NAME[l]}）` : fullLabel(f) }
 const PICKS = new Set(['select', 'combo', 'radio', 'checkbox'])
 /** 选了省才有市、点开过才知道有哪些选项：页面变了就再来一轮 */
-const ROUNDS = 5
+const ROUNDS = 8
 
 export async function runFill(tabId: number, vault: Vault, remark: string, step: (s: string) => void, signal: AbortSignal): Promise<FillReport> {
   step('正在识别页面')
@@ -79,14 +85,17 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
   void refreshDue(sources, true)
   const ready = modelReady(await getModels())
   const rev = revOf(vault, sources.map((s) => s.id))
-  const known = norm(vaultContext(vault, true))
+  const known = norm(vaultContext(vault, true, { both: true }))
   const plans = new Map<string, FillPlan>()
   const notes = new Map<string, string>()
   const refs = new Map<string, string>()
   const keep = new Set<string>()
   /** 拿不准的：不填，列出来让用户选 */
   const choices = new Map<string, Choice[]>()
-  const english: Record<string, string> = {}
+  const words: Record<string, string> = {}
+  /** 填上之后又被网页冲掉的，原样再填，不再问模型。最多两次 */
+  const lost = new Map<string, FillPlan>()
+  const again = new Map<string, number>()
   const results = new Map<string, FillResult>()
   /** 每个字段上一次处理时的选项，选项没变就不重复处理 */
   const tried = new Map<string, string>()
@@ -107,31 +116,34 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     const weak = new Map<string, FillPlan>()
     for (const p of pre.match.plans) if (now.has(p.fieldId)) { if (p.confidence < SURE) { weak.set(p.fieldId, p); choices.set(p.fieldId, [{ value: p.value!, ref: p.ref }]) } else plans.set(p.fieldId, p) }
     const foreign = pre.match.foreign.filter((x) => now.has(x.field.id))
-    for (const x of foreign) { refs.set(x.field.id, x.ref); notes.set(x.field.id, `资料里是中文「${x.value.slice(0, 16)}」，需要翻译`) }
-    for (const { field, doc } of pre.files) if (now.has(field.id)) plans.set(field.id, { fieldId: field.id, docId: doc.id, confidence: 0.9, by: 'rule' })
+    for (const x of foreign) { refs.set(x.field.id, x.ref); notes.set(x.field.id, `资料里是「${x.value.slice(0, 24)}」，要翻译成${fieldLang(x.field, lang, info.rules) === 'en' ? '英文' : '中文'}`) }
+    for (const { field, doc } of pre.files) if (now.has(field.id)) choices.set(field.id, [suggest(vault, field, doc, pre.fields)])
     const missing = pre.match.missing.filter((m) => now.has(m.field.id))
     for (const m of missing) {
       notes.set(m.field.id, m.what === m.field.label ? '资料里没有这一项' : m.what.startsWith('资料') ? m.what.replace(/^资料：/, '') : `资料里没有「${m.what}」`)
       if (m.ref) refs.set(m.field.id, m.ref)
+      if (m.maybe) choices.set(m.field.id, [{ value: m.maybe, ref: m.ref }])
     }
+    for (const [id, p] of lost) if (now.has(id)) { plans.set(id, p); choices.delete(id) }
     local += todo.filter((f) => plans.has(f.id)).length
 
     // ---- 本地认不出的交给模型 ----
     const memory = await siteMemory(vault.id, info.host)
     const searches = new Map<string, string>()
     // 有备注时，本地能填的也交给模型按备注重新判断，模型没给答案的仍用本地结果
-    const asks = note ? todo : [
+    const asks = (note ? todo : [
       ...pre.match.unresolved.filter((f) => now.has(f.id)),
       ...foreign.map((x) => x.field),
       ...todo.filter((f) => weak.has(f.id)),
       // 有选项的题，资料里没有直接写明也常能推出来，例如称谓、是否本国居民
       ...missing.filter((m) => PICKS.has(m.field.kind) && m.field.options.length && (!m.asked || round > 0)).map((m) => m.field),
       // 本地认不出用途的上传框，有同格式文件时才值得问
-      ...todo.filter((f) => f.kind === 'file' && !plans.has(f.id) && memory[sigs.get(f.id)!]?.rev !== rev && docs.some((d) => accepts(f.accept, d.name, d.mime))),
-    ]
+      ...todo.filter((f) => f.kind === 'file' && !choices.has(f.id) && memory[sigs.get(f.id)!]?.rev !== rev && docs.some((d) => accepts(f.accept, d.name, d.mime))),
+    ]).filter((f) => !lost.has(f.id))
+    lost.clear()
     if (asks.length && !ready) {
       warning = '选一个模型，可以识别更多字段'
-      asks.forEach((f) => plans.has(f.id) || notes.set(f.id, notes.get(f.id) ?? '需要模型识别'))
+      asks.forEach((f) => plans.has(f.id) || choices.has(f.id) || notes.set(f.id, notes.get(f.id) ?? '需要模型识别'))
     } else if (asks.length) {
       step(`模型正在匹配 ${asks.length} 个字段`)
       try {
@@ -142,14 +154,16 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
           const got = await askFill(info, batch, vault, docs, note, lang, signal)
           got.searches.forEach((q, id) => searches.set(id, q))
           for (const f of batch) {
-            const j = judge(f, got.answers.get(f.id), got.options.get(f.id) ?? [], { vault, docs, known, note, lang: fieldLang(f, lang) })
+            const j = judge(f, got.answers.get(f.id), got.options.get(f.id) ?? [], { vault, docs, known, note, lang: fieldLang(f, lang, info.rules) })
             if (j.choices.length) choices.set(f.id, j.choices)
             const p = j.plan
-            if (p) {
+            if (p?.docId) {
+              const d = docs.find((x) => x.id === p.docId)
+              if (d) choices.set(f.id, [suggest(vault, f, d, pre.fields)])
+            } else if (p) {
               plans.set(f.id, p)
               choices.delete(f.id)
-              const from = p.ref && resolveRef(vault, p.ref)
-              if (from && f.kind !== 'long' && !f.options.length && from.length <= 80 && hasCjk(from) && !hasCjk(p.value!)) english[from] = p.value!
+              if (p.from && p.from.length <= 200) words[p.from] = p.value!
               if (p.ref && !note) learned[sigs.get(f.id)!] = { ref: p.ref, at: Date.now(), by: 'ai' }
             } else if (!plans.has(f.id) && !choices.has(f.id)) {
               notes.set(f.id, notes.get(f.id) ?? '资料里没有相关内容')
@@ -180,7 +194,7 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
             for (const f of targets) {
               const raw = got.answers.get(f.id)
               const value = raw && adapt(f, raw)
-              if (!value || vague(f, value)) continue
+              if (!value || vague(f, value) || (!f.options.length && f.kind !== 'date' && fieldLang(f, lang, info.rules) === 'en' && hasCjk(value))) continue
               // 能在片段里找到原文才直接填，其余的（归纳、翻译、对应到选项）让用户选
               if (!snippets.some((s) => norm(s).includes(norm(raw)))) choices.set(f.id, [{ value }])
               else {
@@ -204,12 +218,12 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     for (const f of todo) {
       const p = plans.get(f.id)
       if (!p) continue
-      if (p.docId) {
-        const d = await getDoc(p.docId)
-        if (d) items.push({ fieldId: f.id, review: false, file: { name: fileName(owner(vault), { ...d, titleEn: d.titleEn ?? '' }, pageLang(pre.fields)), mime: d.mime, data: await toBase64(d.blob) } })
-      } else items.push({ fieldId: f.id, value: p.value, review: !!p.check })
+      items.push({ fieldId: f.id, value: p.value, review: !!p.check })
     }
-    const tracks: Track[] = pre.fields.filter((f) => f.kind !== 'file').map((f) => ({ fieldId: f.id, sig: sigs.get(f.id)!, label: fullLabel(f), ref: plans.get(f.id)?.ref ?? refs.get(f.id), ...(fieldLang(f, lang) === 'en' ? { en: true } : {}) }))
+    const steps = levels(pre.fields)
+    /** 省、市各存各的；籍贯、户口的不和现住址混在一起 */
+    const place = (f: PageField) => (steps.has(f.id) && !/籍贯|户|出生|native|hukou|birth/i.test(f.label) ? `basic.${steps.get(f.id)}` : undefined)
+    const tracks: Track[] = pre.fields.filter((f) => f.kind !== 'file').map((f) => ({ fieldId: f.id, sig: sigs.get(f.id)!, label: nameOf(f, steps), ref: place(f) ?? plans.get(f.id)?.ref ?? refs.get(f.id), ...(fieldLang(f, lang, info.rules) === 'en' ? { en: true } : {}) }))
     await markFilled(tabId, vault.id)
     const applied = new Map((await page.apply(tabId, items, tracks, vault.id, info.host)).map((r) => [r.fieldId, r]))
 
@@ -217,11 +231,13 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
       const p = plans.get(field.id)
       const a = applied.get(field.id)
       const out = (outcome: Outcome, note: string, value?: string) => results.set(field.id, { field, outcome, value, ref: p?.ref, note })
-      if (!p && choices.has(field.id)) results.set(field.id, { field, outcome: 'ask', note: '', choices: choices.get(field.id) })
+      if (!p && choices.has(field.id)) results.set(field.id, { field, outcome: 'ask', note: notes.get(field.id) ?? '', choices: choices.get(field.id) })
+      // 选了上一级之后网页自己带出来的，多半不对，不能当成填好了
+      else if (!p && field.auto) out('ask', `网页自动选的${notes.get(field.id) ? `，${notes.get(field.id)}` : '，资料里没有依据'}`, field.value)
       else if (!p || !a) out('empty', field.value.trim() ? '这里还是上一位的内容，请手动清除' : notes.get(field.id) ?? '没有匹配到内容')
-      else if (!a.ok) out('empty', p.value ? `页面没有接受「${p.value.slice(0, 24)}」，请手动填写` : '附件没有加上', p.value)
+      else if (!a.ok) out('empty', `页面没有接受「${p.value!.slice(0, 24)}」，请手动填写`, p.value)
       else {
-        out(p.check ? 'review' : 'filled', p.by === 'mcp' && keep.has(p.fieldId) ? '来自连接器，已存进资料' : p.check ?? '', a.shown || p.value)
+        results.set(field.id, { field, outcome: p.check ? 'ask' : 'filled', value: a.shown || p.value, ref: p.ref, note: p.by === 'mcp' && keep.has(p.fieldId) ? '来自连接器，已存进资料' : p.check ?? '', ...(p.from ? { from: p.from } : {}) })
       }
     }
 
@@ -229,38 +245,60 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     const linked = items.some((i) => PICKS.has(todo.find((f) => f.id === i.fieldId)!.kind)) || [...applied.values()].some((a) => a.options)
     if (!linked) break
     let next: Preview | null = null
-    for (let i = 0; i < 5 && !next; i++) {
+    // 逐级选的下拉框，下一级常要等网页去取，多等一会儿
+    const slow = levels(pre.fields).size > 0 || pre.open.some((f) => f.kind === 'select' && !f.options.length)
+    for (let i = 0; i < (slow ? 9 : 5) && !next; i++) {
       await new Promise((ok) => setTimeout(ok, 260))
       signal.throwIfAborted()
       const p = await preview(tabId, vault)
       if (p.info.load !== info.load) break
+      for (const f of p.fields) {
+        const was = plans.get(f.id)
+        const got = applied.get(f.id)
+        if (!was || !got?.ok || f.ours || (f.value && f.auto !== 'linked') || norm(f.value) === norm(got.shown) || (again.get(f.id) ?? 0) >= 2) continue
+        again.set(f.id, (again.get(f.id) ?? 0) + 1)
+        if (f.options.length && !f.options.includes(was.value!)) { tried.delete(f.id); continue }
+        lost.set(f.id, was)
+        tried.delete(f.id)
+      }
       if (p.open.some((f) => tried.get(f.id) !== optionKey(f))) next = p
     }
     if (!next) break
     pre = next
   }
-  if (Object.keys(english).length) await keepEnglish(vault.id, english)
+  if (Object.keys(words).length) await keepWords(vault.id, words, false)
   await addFillStat({ at: Date.now(), local, ai: Math.max(0, plans.size - local) })
 
   // 连接器找到的长期事实直接存进资料，下次不用再找；界面上可以撤回
   const sigs = signatures(first.fields)
   const found = [...plans.values()].filter((p) => p.by === 'mcp' && keep.has(p.fieldId) && results.get(p.fieldId)?.outcome !== 'empty')
-  const saved = found.length ? await saveEdits(vault.id, found.map((p): Edit => { const f = results.get(p.fieldId)!.field; return { host: first.info.host, sig: sigs.get(f.id)!, label: fullLabel(f), long: false, value: p.value!, ref: p.ref, vaultId: vault.id } }), { kind: 'conn', name: sources.map((s) => s.name).join('、').slice(0, 40), at: Date.now() }) : []
+  const saved = found.length ? await saveEdits(vault.id, found.map((p): Edit => { const f = results.get(p.fieldId)!.field; return { host: first.info.host, sig: sigs.get(f.id)!, label: nameOf(f, levels(first.fields)), long: false, value: p.value!, ref: p.ref, vaultId: vault.id } }), { kind: 'conn', name: sources.map((s) => s.name).join('、').slice(0, 40), at: Date.now() }) : []
   return { info: pre.info, results: [...results.values()], docs: pre.docs, warning, saved }
 }
 /** 用户从选项里挑了一个：填进页面，记住对应关系；资料里没有的，列为可以存进资料的内容 */
 export async function choose(tabId: number, vault: Vault, pre: Preview, field: PageField, c: Choice): Promise<string | null> {
+  if (c.doc) return (await attachDoc(tabId, vault, field, c.doc, c.value)) ? c.value : null
   const sig = signatures(pre.fields).get(field.id)!
-  const en = fieldLang(field, pageLang(pre.fields)) === 'en'
-  const [r] = await page.apply(tabId, [{ fieldId: field.id, value: c.value, review: false }], [{ fieldId: field.id, sig, label: fullLabel(field), ref: c.ref, ...(en ? { en } : {}) }], vault.id, pre.info.host)
+  const en = fieldLang(field, pageLang(pre.fields), pre.info.rules) === 'en'
+  const label = nameOf(field, levels(pre.fields))
+  const [r] = await page.apply(tabId, [{ fieldId: field.id, value: c.value, review: false }], [{ fieldId: field.id, sig, label, ref: c.ref, ...(en ? { en } : {}) }], vault.id, pre.info.host)
   if (!r?.ok) return null
   const source = c.ref && resolveRef(vault, c.ref)
-  const translated = !!source && en && hasCjk(source) && !hasCjk(c.value) && !field.options.length
+  const translated = !!source && hasCjk(source) !== hasCjk(c.value) && !field.options.length && field.kind !== 'date'
   if (source && (translated || field.options.length || adapt(field, source) === c.value)) {
     await remember(vault.id, pre.info.host, { [sig]: { ref: c.ref!, at: Date.now(), by: 'user' } })
-    if (translated && source.length <= 80) await keepEnglish(vault.id, { [source]: c.value })
-  } else await changeEdits((all) => [...all.filter((x) => !(x.sig === sig && x.host === pre.info.host && x.vaultId === vault.id)), { host: pre.info.host, sig, label: fullLabel(field), long: field.kind === 'long', value: c.value, vaultId: vault.id, /** 模型写的草稿多半只适合这一次，默认不勾 */ ...(field.kind === 'long' ? { off: true } : {}) }])
+    if (translated && source.length <= 200) await keepWords(vault.id, { [source]: c.value }, true)
+  } else await changeEdits((all) => [...all.filter((x) => !(x.sig === sig && x.host === pre.info.host && x.vaultId === vault.id)), { host: pre.info.host, sig, label, long: field.kind === 'long', value: c.value, vaultId: vault.id, /** 模型写的草稿多半只适合这一次，默认不勾 */ ...(field.kind === 'long' ? { off: true } : {}) }])
   return r.shown || c.value
+}
+
+/** 用户看过已经填上的内容，说没问题：页面上的框变成绿色，对应关系和译法以后直接用 */
+export async function approve(tabId: number, vault: Vault, pre: Preview, xs: FillResult[]): Promise<void> {
+  await page.confirm(tabId, xs.map((x) => x.field.id))
+  const sigs = signatures(pre.fields)
+  const words = Object.fromEntries(xs.flatMap((x) => (x.from && x.value ? [[x.from, x.value]] : [])))
+  if (Object.keys(words).length) await keepWords(vault.id, words, true)
+  await remember(vault.id, pre.info.host, Object.fromEntries(xs.flatMap((x) => (x.ref && sigs.has(x.field.id) ? [[sigs.get(x.field.id)!, { ref: x.ref, at: Date.now(), by: 'user' as const }]] : []))))
 }
 
 /** 用户指定文件和文件名，附加到某个上传框 */
@@ -274,16 +312,28 @@ export async function attachDoc(tabId: number, vault: Vault, field: PageField, d
 
 /** 把用户在页面上改过的值写进资料，并记住这个字段以后用哪一项。auto 为程序从连接器找到的：记为待确认，和已有内容对不上的只提问 */
 export async function saveEdits(vaultId: string, edits: Edit[], auto?: From): Promise<FillReport['saved']> {
-  // 把英文页面上的中文改成了英文写法：记成翻译，不覆盖中文资料
-  const en: Record<string, string> = {}
+  // 英文页面上把中文改成了英文写法（或反过来）：存成同一条内容的另一种语言，不覆盖原来的
   if (!auto) {
     const v = (await listVaults()).find((x) => x.id === vaultId)
-    for (const e of edits) {
-      const old = v && e.en && e.ref && !e.long && resolveRef(v, e.ref)
-      if (old && hasCjk(old) && /[a-z]/i.test(e.value) && !hasCjk(e.value)) en[old] = e.value
-    }
-    if (Object.keys(en).length) await keepEnglish(vaultId, en)
-    edits = edits.filter((e) => !Object.values(en).includes(e.value))
+    const words: Record<string, string> = {}
+    const other: { ref: string; value: string; host: string }[] = []
+    edits = edits.filter((e) => {
+      const old = v && e.ref && !e.long && resolveRef(v, e.ref)
+      if (!old || hasCjk(old) === hasCjk(e.value) || hasCjk(e.value) === !!e.en || ![old, e.value].every((x) => hasCjk(x) || /[a-z]{2}/i.test(x)) || (!e.en && !needsZh(e.ref!, old))) return true
+      if (/^basic\.\w*name$/i.test(e.ref!)) words[old] = e.value
+      else other.push({ ref: e.ref!, value: e.value, host: e.host })
+      return false
+    })
+    if (Object.keys(words).length) await keepWords(vaultId, words, true)
+    if (other.length) await updateVault(vaultId, (x) => {
+      for (const { ref, value, host } of other) {
+        const m = ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/)!
+        const g = m[1] === 'basic' ? ensureBasic(x) : groupsOf(x, m[1] as GroupType)[+(m[2] ?? 0)]
+        if (!g) continue
+        putField(g, `~${m[3]}`, value)
+        g.src = { ...g.src, [`~${m[3]}`]: { kind: 'page', name: host, at: Date.now() } }
+      }
+    })
     if (!edits.length) return []
   }
   let refs: (string | undefined)[] = []

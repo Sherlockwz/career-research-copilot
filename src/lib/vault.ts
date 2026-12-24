@@ -1,7 +1,8 @@
 // 用户资料的纯数据操作：取值、排序、合并、冲突检测
 import type { Conflict, Doubt, Edit, Extraction, From, Group, GroupType, Kind, Vault } from './types.ts'
 import { canonicalKey, keyLabel, TYPE_LABEL } from './concepts.ts'
-import { norm, parseDate, regions } from './text.ts'
+import { hasCjk, type Lang } from './lang.ts'
+import { norm, parseDate, regions, sameWord } from './text.ts'
 
 export const uid = () => crypto.randomUUID().slice(0, 8)
 
@@ -65,7 +66,28 @@ export function resolveRef(v: Vault, ref: string): string | undefined {
     const b = basicOf(v)
     return b[key]?.trim() || derive(v, key)
   }
-  return groupsOf(v, type as GroupType)[+(idx ?? 0)]?.fields[key]?.trim() || undefined
+  const g = groupsOf(v, type as GroupType)[+(idx ?? 0)]
+  return g?.fields[key]?.trim() || g?.alt?.[key]?.trim() || undefined
+}
+
+// ---- 同一条内容的两种语言：fields 是先有的那种，alt 是另一种，键写作「~school」 ----
+export const readField = (g: Group, key: string) => (key[0] === '~' ? g.alt?.[key.slice(1)] : g.fields[key])?.trim() ?? ''
+export function putField(g: Group, key: string, value: string | undefined): void {
+  if (key[0] !== '~') { if (value) g.fields[key] = value; else delete g.fields[key]; return }
+  const { [key.slice(1)]: _, ...rest } = g.alt ?? {}
+  g.alt = value ? { ...g.alt, [key.slice(1)]: value } : rest
+  if (!Object.keys(g.alt).length) delete g.alt
+}
+export const everyField = (g: Pick<Group, 'fields' | 'alt'>): [string, string][] => [...Object.entries(g.fields), ...Object.entries(g.alt ?? {}).map(([k, x]): [string, string] => [`~${k}`, x])].filter(([, x]) => x.trim())
+export const fieldName = (g: Pick<Group, 'type'>, key: string, value: string, kind?: Kind) => (key[0] === '~' ? `${keyLabel(g.type, key.slice(1), kind)}（${hasCjk(value) ? '中文' : '英文'}）` : keyLabel(g.type, key, kind))
+/** 这句话是不是这种语言。没有文字的（数字、日期）两种都算 */
+const speaks = (s: string, lang: Lang) => (lang === 'zh' ? hasCjk(s) || !/[a-z]{3}/i.test(s) : !hasCjk(s))
+/** 资料里现成的、这种语言的写法；没有就要翻译 */
+export function variant(v: Vault, ref: string, lang: Lang): string | undefined {
+  const m = ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/)
+  if (!m) return undefined
+  const g = m[1] === 'basic' ? v.groups.find((x) => x.type === 'basic') : groupsOf(v, m[1] as GroupType)[+(m[2] ?? 0)]
+  return [resolveRef(v, ref), g?.alt?.[m[3]]?.trim()].find((x): x is string => !!x && speaks(x, lang))
 }
 
 /** 按引用写回，用于「把我改过的值存进用户资料」 */
@@ -129,15 +151,33 @@ export const originOf = (g: Group, key?: string): From[] =>
   (key && g.src?.[key] ? [g.src[key]] : g.from ?? (g.source ? [{ kind: 'doc', name: g.source, at: 0 }] : []))
 /** 用户自己在资料页改的一个字段 */
 export function setField(g: Group, key: string, value: string): void {
-  if (!value) { delete g.fields[key]; if (g.src) delete g.src[key]; return }
-  g.fields[key] = value
-  g.src = { ...g.src, [key]: { kind: 'say', name: '你', at: Date.now() } }
+  if (!value) { putField(g, key, undefined); if (g.src) delete g.src[key]; return }
+  const was = readField(g, key)
+  const you: From = { kind: 'say', name: '你', at: Date.now() }
+  const prior = originOf(g, key)
+  putField(g, key, value)
+  // 一项一项的内容只把新加的那几项记成自己写的
+  if (LIST.test(key) && was) itemize(g, key, was, prior, you)
+  else g.src = { ...g.src, [key]: you }
 }
 
-export const vaultSize = (v: Vault) => v.groups.reduce((n, g) => n + Object.values(g.fields).filter((x) => x.trim()).length, 0)
+/** 一项一项列出来的内容：技能、课程、爱好 */
+export const LIST = /^~?(items|courses|hobbies)$/
+export const itemsOf = (s: string) => s.split(/[,，、;；\n]/).map((x) => x.trim()).filter(Boolean)
+export const itemKey = (s: string) => norm(s) || s
+/** 原有的每一项记下原来的来源，新出现的记成 from */
+export function itemize(g: Group, key: string, was: string, prior: From[], from: From): void {
+  const now: Record<string, From[]> = { ...g.parts?.[key] }
+  const had = new Set(itemsOf(was).map(itemKey))
+  for (const x of itemsOf(readField(g, key)).map(itemKey)) now[x] ??= had.has(x) ? prior : [from]
+  g.parts = { ...g.parts, [key]: now }
+}
+
+export const vaultSize = (v: Vault) => v.groups.reduce((n, g) => n + everyField(g).length, 0)
 
 /** 给模型看的紧凑文本。长文本默认截断，只有需要撰写长答案时才给全 */
-export function vaultContext(v: Vault, full: boolean, skip: (ref: string) => boolean = () => false): string {
+/** lang：有这种语言的版本时只给这一种；both：两种语言都给，键前面带 ~ 的是另一种 */
+export function vaultContext(v: Vault, full: boolean, { skip = () => false, lang, both }: { skip?: (ref: string) => boolean; lang?: Lang; both?: boolean } = {}): string {
   const lines: string[] = []
   const cut = full ? 600 : 48
   const types = [...new Set(v.groups.map((g) => g.type))]
@@ -145,8 +185,9 @@ export function vaultContext(v: Vault, full: boolean, skip: (ref: string) => boo
     const gs = type === 'basic' ? [ensureBasic(v)] : groupsOf(v, type)
     gs.forEach((g, i) => {
       const pre = type === 'basic' ? 'basic' : `${type}.${i}`
-      const kv = Object.entries(g.fields)
+      const kv = (both ? everyField(g) : Object.entries({ ...g.alt, ...g.fields }))
         .filter(([k, val]) => val.trim() && !skip(`${pre}.${k}`))
+        .map(([k, val]): [string, string] => [k, (lang && variant(v, `${pre}.${k}`, lang)) || val])
         .map(([k, val]) => `${k}=${val.trim().replace(/\s*\n\s*/g, '；').slice(0, cut)}`)
       if (kv.length) lines.push(`[${pre}] ${kv.join(' | ')}`)
     })
@@ -174,13 +215,29 @@ const compatible = (key: string, a?: string, b?: string) => {
     const x = parseDate(a), y = parseDate(b)
     return !!x && !!y ? x.y === y.y && (!x.m || !y.m || x.m === y.m) : a === b
   }
-  return alike(a, b) || norm(a) === norm(b)
+  return alike(a, b) || norm(a) === norm(b) || sameWord(a, b)
 }
 
 function sameEntry(type: GroupType, a: Record<string, string>, b: Record<string, string>) {
   const ids = IDENTITY[type]
   if (!ids) return false
   return ids.every((k) => alike(a[k], b[k])) && (SECOND[type] ?? []).every((k) => compatible(k, a[k], b[k]))
+}
+
+/** 两句话是不是可能互为翻译：一句中文一句外文，而且不是账号、网址、号码这类 */
+const LOCAL = /^(wechat|qq|github|linkedin|homepage|email|phone|idNumber|passport|link|gpa|postcode|creditCode)$/
+const crossed = (key: string, a: string, b: string) => !LOCAL.test(key) && hasCjk(a) !== hasCjk(b) && [a, b].every((x) => hasCjk(x) || /[a-z]{2}/i.test(x))
+/** 另一种语言写的同一条：名称对不上，但时间对得上 */
+function twin(type: GroupType, g: Group, b: Record<string, string>): boolean {
+  const id = IDENTITY[type]?.[0]
+  if (!id || type === 'qa') return false
+  const [x, y] = [g.fields[id], b[id]]
+  if (!x || !y || !crossed(id, x, y)) return false
+  if (g.alt?.[id]) return alike(g.alt[id], y)
+  if (type === 'language') return sameWord(x, y)
+  const dates = ['startDate', 'endDate', 'date'].filter((k) => g.fields[k]?.trim() && b[k]?.trim())
+  const exact = (k: string) => { const [p, q] = [parseDate(g.fields[k]), parseDate(b[k])]; return !!p?.m && p.y === q?.y && p.m === q.m }
+  return dates.some(exact) && dates.every((k) => compatible(k, g.fields[k], b[k])) && (type !== 'education' || !b.degree || !g.fields.degree || hasCjk(g.fields.degree) !== hasCjk(b.degree) || compatible('degree', g.fields.degree, b.degree))
 }
 
 /** 资料主人的姓名，和用户名（给自己看的）分开 */
@@ -236,10 +293,11 @@ export function applyOps(v: Vault, ops: Ops, from: From): Conflict[] {
   }
   const sets = ops.set.map(([ref, value]) => ({ t: at(ref), value }))
   const gone = ops.remove.map(at)
-  for (const { t, value } of sets) if (t?.g && t.key) t.g.fields[canonicalKey(t.type, t.key, v.kind)] = value
+  const canon = (t: { type: GroupType; key: string }) => (t.key[0] === '~' ? `~${canonicalKey(t.type, t.key.slice(1), v.kind)}` : canonicalKey(t.type, t.key, v.kind))
+  for (const { t, value } of sets) if (t?.g && t.key) putField(t.g, canon(t), value)
   for (const t of gone) {
     if (!t?.g) continue
-    if (t.key) delete t.g.fields[canonicalKey(t.type, t.key, v.kind)]
+    if (t.key) putField(t.g, canon(t), undefined)
     else if (t.type !== 'basic') v.groups = v.groups.filter((g) => g !== t.g)
   }
   return mergeExtraction(v, { kind: v.kind, category: '', title: '', titleEn: '', nameEn: ops.nameEn, groups: ops.add }, from)
@@ -263,35 +321,57 @@ export function mergeExtraction(v: Vault, ex: Extraction, from: From): Conflict[
   const credit = (g: Group) => { g.from = [from, ...(g.from ?? []).filter((x) => x.kind !== from.kind || (x.id ?? x.name) !== (from.id ?? from.name))].slice(0, 5) }
   const groups = [...ex.groups]
   if (ex.nameEn && !owner(v).nameEn && !groups.some((g) => g.type === 'basic' && (g.fields.nameEn || g.fields.英文名))) groups.push({ type: 'basic', fields: { nameEn: ex.nameEn } })
+  // 一整份都没有中文的，列表类内容（技能）存成另一种语言的版本
+  const all = groups.flatMap((g) => Object.values(g.fields))
+  const latin = all.filter((x) => /[a-z]{3}/i.test(x)).length >= 3 && !all.some(hasCjk)
+  const used = new Set<Group>()
   for (const g of groups) {
     const fields: Record<string, string> = {}
     for (const [k, val] of Object.entries(g.fields)) if (val.trim()) fields[canonicalKey(g.type, k, v.kind)] ??= val.trim()
     if (!Object.keys(fields).length) continue
-    if (g.type === 'basic' || g.type === 'skill') {
-      const target = g.type === 'basic' ? ensureBasic(v) : v.groups.find((x) => x.type === 'skill')
-      if (target) {
-        for (const [k, val] of Object.entries(fields)) {
-          const cur = target.fields[k]?.trim()
-          if (!cur) { target.fields[k] = val; credit(target) }
-          else if (g.type === 'skill') {
-            const have = new Set(cur.split(/[,，、;；]/).map(norm))
-            const add = val.split(/[,，、;；]/).filter((s) => s.trim() && !have.has(norm(s)))
-            if (add.length) { target.fields[k] = `${cur}、${add.map((s) => s.trim()).join('、')}`; credit(target) }
-          } else if (!alike(cur, val) && !(k === 'birthday' && compatible('date', cur, val))) {
-            conflicts.push({ group: target.id, key: k, current: cur, incoming: val })
-          }
-        }
+    const same = v.groups.filter((x) => x.type === g.type)
+    const hit = g.type === 'basic' ? ensureBasic(v) : g.type === 'skill' ? same[0]
+      : same.find((x) => sameEntry(g.type, x.fields, fields) || (!!x.alt && sameEntry(g.type, { ...x.fields, ...x.alt }, fields)))
+        ?? same.find((x) => x.id === g.same && !used.has(x))
+        ?? ((ts) => (ts.length === 1 ? ts[0] : undefined))(same.filter((x) => !used.has(x) && twin(g.type, x, fields)))
+    if (!hit) {
+      const made: Group = { id: uid(), type: g.type, ...(g.section ? { section: g.section } : {}), fields, from: [from] }
+      v.groups.push(made)
+      used.add(made)
+      continue
+    }
+    used.add(hit)
+    const words = (x: Record<string, string>) => hasCjk(Object.values(x).join(''))
+    // 整条都是另一种语言时，缺的内容也放到另一种语言那边
+    const across = g.type !== 'basic' && Object.keys(hit.fields).length > 0 && words(hit.fields) !== words(fields)
+    for (const [k, val] of Object.entries(fields)) {
+      const main = readField(hit, k)
+      if (k === 'name' && g.type === 'basic' && main && crossed(k, main, val)) {
+        // 姓名的另一种写法就是英文名
+        if (hasCjk(val)) { hit.fields.name = val; hit.fields.nameEn ??= main; credit(hit) } else if (!hit.fields.nameEn) { hit.fields.nameEn = val; credit(hit) }
         continue
       }
-    }
-    const hit = v.groups.find((x) => x.type === g.type && sameEntry(g.type, x.fields, fields))
-    if (hit) {
-      for (const [k, val] of Object.entries(fields)) {
-        const cur = hit.fields[k]?.trim()
-        if (!cur) { hit.fields[k] = val; credit(hit) }
-        else if (!compatible(k, cur, val)) conflicts.push({ group: hit.id, key: k, current: cur, incoming: val })
+      const other = LIST.test(k) ? (hit.type === 'skill' ? latin && hasCjk(main) : !!main && crossed(k, main, val))
+        : main ? crossed(k, main, val) : across && !LOCAL.test(k) && (hasCjk(val) || /[a-z]{3}/i.test(val))
+      // 「本科」和「Bachelor」这样程序就能对上的，不用另存一份
+      if (other && main && sameWord(main, val)) continue
+      const key = other ? `~${k}` : k
+      const cur = readField(hit, key)
+      if (!cur) { putField(hit, key, val); credit(hit) }
+      else if (LIST.test(k)) {
+        const had = itemsOf(cur)
+        const have = new Set(had.map(itemKey))
+        const add = itemsOf(val).filter((s) => !have.has(itemKey(s)))
+        const prior = originOf(hit, key)
+        if (add.length) { putField(hit, key, [...had, ...add].join('、')); credit(hit) }
+        itemize(hit, key, cur, prior, from)
+        // 两处都提到的，两个来源都记上
+        const parts = hit.parts![key]
+        for (const x of itemsOf(val).map(itemKey)) if (parts[x] && !parts[x].some((y) => (y.id ?? y.name) === (from.id ?? from.name))) parts[x] = [...parts[x], from].slice(-4)
+      } else if (g.type === 'basic' ? !alike(cur, val) && !sameWord(cur, val) && !(k === 'birthday' && compatible('date', cur, val)) : !compatible(k, cur, val)) {
+        conflicts.push({ group: hit.id, key, current: cur, incoming: val })
       }
-    } else v.groups.push({ id: uid(), type: g.type, ...(g.section ? { section: g.section } : {}), fields, from: [from] })
+    }
   }
   return conflicts
 }
@@ -315,10 +395,10 @@ export function toExtraction(raw: unknown): Extraction {
   if (Object.keys(basic).length) groups.push({ type: 'basic', fields: basic })
   for (const e of Array.isArray(r.entries) ? r.entries : []) {
     if (!e || typeof e !== 'object') continue
-    const { type, section, ...rest } = e as Record<string, unknown>
+    const { type, section, same, ...rest } = e as Record<string, unknown>
     const fields = clean(rest)
     const t = (TYPES.has(type as string) && type !== 'basic' ? type : 'other') as GroupType
-    if (Object.keys(fields).length) groups.push({ type: t, ...(t === 'other' && str(section) ? { section: str(section).slice(0, 16) } : {}), fields })
+    if (Object.keys(fields).length) groups.push({ type: t, ...(t === 'other' && str(section) ? { section: str(section).slice(0, 16) } : {}), ...(str(same) ? { same: str(same) } : {}), fields })
   }
   return { kind, category: str(r.category) || '其他', title: str(r.title).slice(0, 40), titleEn: str(r.titleEn).slice(0, 60), nameEn: str(r.nameEn).slice(0, 60), groups, asks: toDoubts(r.ask) }
 }

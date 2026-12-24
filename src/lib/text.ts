@@ -41,6 +41,9 @@ const sameMeaning = (a: string, b: string) => {
   return !!ga && !!gb && [...ga].some((i) => gb.has(i))
 }
 
+/** 同一个词，或者同一含义的不同写法（本科 / Bachelor） */
+export const sameWord = (a: string, b: string) => { const [x, y] = [norm(a), norm(b)]; return !!x && (x === y || sameMeaning(x, y)) }
+
 /** 在选项里找与 value 对应的一项，返回下标；找不到返回 -1，不瞎猜 */
 export function matchOption(options: string[], value: string): number {
   const v = norm(value)

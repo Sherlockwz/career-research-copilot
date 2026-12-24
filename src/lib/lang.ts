@@ -13,9 +13,13 @@ export function pageLang(fields: PageField[]): Lang {
   const en = labels.filter((l) => !hasCjk(l) && /[a-z]{2}/i.test(l)).length
   return en > zh ? 'en' : 'zh'
 }
+/** 页面说明里专门提到这一类内容用什么语言填，例如「please fill in the address in Chinese」 */
+const TOPIC: [RegExp, RegExp][] = [[/address|地址|住址/i, /address|地址|住址/i], [/\bname\b|姓名/i, /\bname\b|姓名/i]]
+export const LANG_RULE = /(\b(fill|write|enter|provide|complete|input|answer)\w*\b[^.!?。]{0,60}\bin (chinese|english)\b)|(用|以|使用)(中文|英文|汉字)(填写|输入|作答|书写)|(填写|输入)(中文|英文)/i
 /** 英文页面里单独要求中文的（中文姓名），中文页面里单独要求英文的（英文名、拼音） */
-export function fieldLang(f: PageField, page: Lang): Lang {
+export function fieldLang(f: PageField, page: Lang, rules: string[] = []): Lang {
   const l = bare(f)
+  for (const r of rules) if (!f.options.length && TOPIC.some(([a, b]) => a.test(l) && b.test(r)) && !/e-?mail|邮箱/i.test(l)) return /in chinese|中文|汉字/i.test(r.match(LANG_RULE)?.[0] ?? '') ? 'zh' : 'en'
   if (/中文|\bin chinese\b|chinese (name|character)/i.test(l)) return 'zh'
   if (/英文|拼音|\bin english\b|english name|pinyin/i.test(l)) return 'en'
   return hasCjk(l) && !/[a-z]{3}/i.test(l) ? 'zh' : page
@@ -49,5 +53,12 @@ export function toEnglish(v: Vault, ref: string, value: string): string | null {
   if (!hasCjk(value)) return value
   if (v.kind === 'org' && ref === 'basic.name' && b.nameEn?.trim() && !hasCjk(b.nameEn)) return b.nameEn.trim()
   if (ref === 'basic.nationality' && value === '中国') return 'Chinese'
-  return v.en?.[value] ?? EN[value] ?? null
+  return v.en?.[value] ?? EN[value] ?? v.draft?.[value] ?? null
 }
+/** 中文页面上，只有外文写法时需要翻译的内容；账号、技能名这类照用原文 */
+const WORDY = /\.(school|major|organization|role|title|description|address|courses|summary|city|province|hobbies)$/
+export const needsZh = (ref: string, value: string) => WORDY.test(ref) && !hasCjk(value) && /[a-z]{3}/i.test(value)
+/** 记着的中文译法 */
+export const toChinese = (v: Vault, value: string): string | null => v.en?.[value] ?? v.draft?.[value] ?? null
+/** 模型翻译的，用户还没看过 */
+export const unread = (v: Vault, value: string) => !v.en?.[value] && !EN[value] && !!v.draft?.[value]

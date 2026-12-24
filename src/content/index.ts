@@ -1,15 +1,20 @@
 // 页面脚本：挂在隔离环境的全局对象上，由填写窗口通过 scripting.executeScript 调用。从不提交表单。
 import type { ApplyItem, ApplyResult, PageField, PageInfo, Track } from '../lib/types.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
-import { collect, DATE_BOX, mainText, onScreen, pageMarkdown, shownValue, type Control } from './dom.ts'
+import { collect, DATE_BOX, isPlaceholderOption, langRules, mainText, onScreen, pageMarkdown, shownValue, skinOf, type Control } from './dom.ts'
 import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 function create() {
   let controls = new Map<string, Control>()
+  const byEl = new Map<Element, Control>()
   /** 本扩展填过的控件：填入后显示的值、填之前的值 */
-  const mine = new Map<Element, { c: Control; shown: string; before: string; outline: string }>()
+  const mine = new Map<Element, { shown: string; before: string }>()
+  /** 网页自己放进去的值：选了省，它自动带出一个市 */
+  const given = new Map<Element, string>()
+  /** 用户亲手改过或核对过的，不再当成网页的默认值 */
+  const trusted = new WeakSet<Element>()
   const tracked = new WeakMap<Element, Track & { vaultId: string; host: string }>()
   /** 上传组件收下文件后常会清空输入框，自己记住附过什么，避免重复上传 */
   const attached = new WeakMap<Element, string>()
@@ -19,17 +24,31 @@ function create() {
   const last = new WeakMap<Element, string>()
   let busy = false
 
-  const isOurs = (c: Control) => { const m = mine.get(c.el); return !!m && m.shown === shownValue(c, c.field.options) && !!m.shown }
+  const valueOf = (c: Control) => shownValue(c, c.field.options)
+  const isOurs = (c: Control) => { const m = mine.get(c.el); return !!m && m.shown === valueOf(c) && !!m.shown }
 
+  /** 下拉框停在第一项、谁也没有选过：只是默认值，不算填好 */
+  function untouched(c: Control): boolean {
+    if (c.kind !== 'select' || mine.has(c.el) || trusted.has(c.el)) return false
+    const s = c.el as HTMLSelectElement
+    return s.options.length > 1 && s.selectedIndex === 0 && !isPlaceholderOption(s.options[0]) && ![...s.options].some((o) => o.defaultSelected)
+  }
   function scan(): { info: PageInfo; fields: PageField[] } {
+    settle()
     controls = new Map(collect().map((c) => {
       if (c.kind === 'combo' && seen.has(c.el)) c.field.options = seen.get(c.el)!
       return [c.id, c]
     }))
-    for (const el of mine.keys()) if (!el.isConnected) mine.delete(el)
+    byEl.clear()
+    for (const c of controls.values()) { byEl.set(c.el, c); if (!last.has(c.el)) last.set(c.el, valueOf(c)) }
+    for (const m of [mine, given, framed]) for (const el of m.keys()) if (!el.isConnected) m.delete(el)
+    repaint()
     return {
-      info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100) },
-      fields: [...controls.values()].map((c) => ({ ...c.field, value: c.field.value || attached.get(c.el) || '', ours: isOurs(c) || attached.has(c.el) })),
+      info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100), rules: langRules() },
+      fields: [...controls.values()].map((c) => {
+        const auto = given.has(c.el) ? 'linked' as const : untouched(c) ? 'first' as const : undefined
+        return { ...c.field, value: c.field.value || attached.get(c.el) || '', ours: isOurs(c) || attached.has(c.el), ...(auto ? { auto } : {}) }
+      }),
     }
   }
 
@@ -167,7 +186,7 @@ function create() {
           else if (on && !should && m instanceof HTMLInputElement && !value) { m.checked = false; fire(m, 'input', 'change') }
         })
         await sleep(20)
-        return shownValue(c, c.field.options) !== '' || !value
+        return valueOf(c) !== '' || !value
       }
       case 'combo':
         return value ? pickFromCombo(c, value) : false
@@ -211,39 +230,91 @@ function create() {
     return true
   }
 
-  const paint = (c: Control, review: boolean) => {
-    const target = c.kind === 'file' && !visible(c.el) ? c.el.parentElement ?? c.el : c.box
-    target.style.outline = `2px ${review ? 'dashed #c77700' : 'solid #14805e'}`
-    target.style.outlineOffset = '1px'
+  // ---- 颜色框：绿色实线是填好的，橙色虚线是要看一眼的 ----
+  /** 画框的位置。layui 这类组件每次联动都会把画出来的下拉框整个换掉，所以每次现找 */
+  function target(c: Control): HTMLElement {
+    if (c.kind === 'file' && !visible(c.el)) return c.el.parentElement ?? c.el
+    if (c.kind === 'select' && (c.skin ? !c.skin.isConnected : !onScreen(c.el))) { const s = skinOf(c.el as HTMLSelectElement); if (s) c.skin = c.box = s }
+    return c.box
   }
-  const target = (c: Control) => (c.kind === 'file' && !visible(c.el) ? c.el.parentElement ?? c.el : c.box)
+  const framed = new Map<Element, { node: HTMLElement; was: [string, string]; review: boolean }>()
+  function unframe(el: Element) {
+    const f = framed.get(el)
+    if (f) [f.node.style.outline, f.node.style.outlineOffset] = f.was
+    framed.delete(el)
+  }
+  function paint(c: Control, review: boolean) {
+    const node = target(c)
+    if (framed.get(c.el)?.node !== node) { unframe(c.el); framed.set(c.el, { node, was: [node.style.outline, node.style.outlineOffset], review }) }
+    framed.get(c.el)!.review = review
+    node.style.outline = `2px ${review ? 'dashed #c77700' : 'solid #14805e'}`
+    node.style.outlineOffset = '1px'
+  }
+  function repaint() {
+    for (const [el, f] of framed) {
+      const c = byEl.get(el)
+      if (c && el.isConnected && (target(c) !== f.node || !f.node.style.outline)) paint(c, f.review)
+    }
+  }
+  let later: ReturnType<typeof setTimeout> | undefined
+  new MutationObserver(() => { if (framed.size) later ??= setTimeout(() => { later = undefined; repaint() }, 120) }).observe(document, { childList: true, subtree: true })
 
-  /** 上次填写之后用户自己动过的地方 */
-  const touched = new Set<EventTarget>()
+  /** 用户点过或按过键的控件，记下它的变化之后就清掉。脚本自己填写时引发的 input、focusout 也带着可信标记，分不出来，所以只认这几种 */
+  const hands = new Map<Element, number>()
+  const hand = (e: Event) => {
+    if (!e.isTrusted) return
+    const path = e.composedPath() as Node[]
+    const label = path.find((n): n is HTMLLabelElement => n instanceof HTMLLabelElement)?.control
+    for (const c of controls.values()) if (path.includes(c.el) || path.includes(target(c)) || (label && (label === c.el || c.members.includes(label))) || c.members.some((m) => path.includes(m))) hands.set(c.el, performance.now())
+  }
+  for (const type of ['keydown', 'pointerdown', 'paste']) document.addEventListener(type, hand, true)
+
+  /** 上一次填写的时间：之后几秒内网页自己的变化，是被这次填写带出来的 */
+  let filledAt = 0
+  /** 不是用户改的变化：网页换了个写法，或者自动带出了别的值 */
+  function drift(c: Control, now: string) {
+    last.set(c.el, now)
+    const m = mine.get(c.el)
+    if (m && now && norm(m.shown) === norm(now)) { m.shown = now; return }
+    const picks = c.kind === 'select' || c.kind === 'combo' || c.kind === 'radio'
+    if (now && (picks ? filledAt > 0 : Date.now() - filledAt < 5000)) { given.set(c.el, now); paint(c, true) } else { given.delete(c.el); unframe(c.el) }
+  }
+  function settle() {
+    if (busy) return
+    for (const c of controls.values()) {
+      if (c.kind === 'file' || !c.el.isConnected || hands.has(c.el)) continue
+      const now = valueOf(c)
+      if (last.has(c.el) && now !== last.get(c.el)) drift(c, now)
+    }
+  }
+
   async function apply(items: ApplyItem[], tracks: Track[], vaultId: string, host: string): Promise<ApplyResult[]> {
     // 用户刚改、还没来得及记下的，先记下，别被这次填写盖过去
     void compare(true)
-    touched.clear()
     busy = true
     const out: ApplyResult[] = []
     try {
       const focused = document.activeElement as HTMLElement | null
       const done = (c: Control, review: boolean, before: string) => {
-        const prev = mine.get(c.el)
-        mine.set(c.el, { c, shown: shownValue(c, c.field.options), before: prev?.before ?? before, outline: prev?.outline ?? target(c).style.outline })
+        const now = valueOf(c)
+        mine.set(c.el, { shown: now, before: mine.get(c.el)?.before ?? before })
+        given.delete(c.el)
+        if (!hands.has(c.el)) last.set(c.el, now)
         paint(c, review)
       }
       for (const t of tracks) {
         const c = find(t.fieldId)
-        for (const el of c ? [c.el, ...c.members] : []) tracked.set(el, { ...t, vaultId, host })
+        if (!c) continue
+        for (const el of [c.el, ...c.members]) tracked.set(el, { ...t, vaultId, host })
+        if (!last.has(c.el)) last.set(c.el, valueOf(c))
       }
       for (const it of items) {
         const c = find(it.fieldId, it.like)
         if (!c) { out.push({ fieldId: it.fieldId, ok: false, shown: '' }); continue }
-        const before = shownValue(c, c.field.options)
+        const before = valueOf(c)
         let ok = false
         try { ok = it.file ? attach(c, it.file) : await set(c, it.value ?? '') } catch { ok = false }
-        const shown = it.file ? it.file.name : shownValue(c, c.field.options)
+        const shown = it.file ? it.file.name : valueOf(c)
         if (ok) done(c, it.review, before)
         if (ok && it.file) attached.set(c.el, it.file.name)
         out.push({ fieldId: it.fieldId, ok, shown, ...(ok || !seen.has(c.el) ? {} : { options: seen.get(c.el) }) })
@@ -259,10 +330,10 @@ function create() {
         }
       }
       focused?.focus?.({ preventScroll: true })
-      remember(touched)
-      // 有的页面稍后才把内容改成自己的格式，那不算用户改的
-      setTimeout(() => remember(touched), 700)
-    } finally { busy = false }
+    } finally { busy = false; filledAt = Date.now() }
+    settle()
+    // 有的页面稍后才带出下一级、或把内容改成自己的格式
+    for (const ms of [400, 1200, 3000]) setTimeout(settle, ms)
     return out
   }
 
@@ -272,19 +343,36 @@ function create() {
     let n = 0
     try {
       for (const [el, m] of mine) {
-        target(m.c).style.outline = m.outline
-        if (!el.isConnected || !isOurs(m.c)) { mine.delete(el); continue }
-        if (m.c.kind === 'file') { attach(m.c, null); attached.delete(el) }
-        else if (m.c.kind === 'combo') m.c.box.querySelector<HTMLElement>('[class*="clear"]')?.click()
-        else await set(m.c, m.before)
+        const c = byEl.get(el)
+        if (!c || !el.isConnected || !isOurs(c)) { mine.delete(el); continue }
+        if (c.kind === 'file') { attach(c, null); attached.delete(el) }
+        else if (c.kind === 'combo') c.box.querySelector<HTMLElement>('[class*="clear"]')?.click()
+        else await set(c, m.before)
         await sleep(0)
         // 清不掉的（没有清除按钮的下拉框）继续记着，之后可以改填或提示用户
-        if (isOurs(m.c) && m.shown !== m.before) continue
+        if (isOurs(c) && m.shown !== m.before) continue
         mine.delete(el)
         n++
       }
+      for (const el of [...framed.keys()]) unframe(el)
+      given.clear()
+      for (const c of controls.values()) last.set(c.el, valueOf(c))
+      filledAt = 0
     } finally { busy = false }
     return n
+  }
+
+  /** 用户看过、说没问题的：从橙色变成绿色 */
+  function confirm(xs: string[]) {
+    for (const id of xs) {
+      const c = controls.get(id)
+      if (!c?.el.isConnected) continue
+      const now = valueOf(c)
+      if (!mine.has(c.el)) mine.set(c.el, { shown: now, before: now })
+      given.delete(c.el)
+      trusted.add(c.el)
+      paint(c, false)
+    }
   }
 
   function locate(id: string) {
@@ -306,34 +394,38 @@ function create() {
       if (el instanceof HTMLSelectElement) options += el.options.length
       if (/radio|checkbox/.test(el.type) ? el.checked : el.value) full++
     }
-    return `${location.href}|${n}|${full}|${options}`
+    settle()
+    return `${location.href}|${n}|${full}|${options}|${[...given.values()].join()}`
   }
-
-  const remember = (skip?: Set<EventTarget>) => { for (const c of controls.values()) if (tracked.has(c.el) && ![...(skip ?? [])].some((t) => [c.el, target(c), ...c.members].some((el) => el.contains(t as Node)))) last.set(c.el, shownValue(c, c.field.options)) }
-
-  // 只认按键和点按：脚本自己填写时引发的 input、focusout 也带着可信标记，分不出来
-  for (const type of ['keydown', 'pointerdown', 'paste']) document.addEventListener(type, (e) => { if (e.isTrusted) touched.add(e.composedPath()[0]) }, true)
 
   // 自绘的下拉框和日历不会发出可信的 change 事件，所以在用户点过、改过之后统一比对一遍
   let timer: ReturnType<typeof setTimeout> | undefined
-  async function compare(typing = false) {
+  async function compare(typing = false, patience = 60) {
     // 正在填写时用户也可能在打字，等填完再比对
-    for (let i = 0; busy && i < 60; i++) await sleep(100)
+    for (let i = 0; busy && i < patience; i++) await sleep(100)
     if (busy) return
+    settle()
     const sent: Promise<unknown>[] = []
+    // 改了上一级，下面几级跟着变：只有最后动过的那一级是用户改的
+    const moved = [...controls.values()].filter((c) => hands.has(c.el) && (c.kind === 'select' || c.kind === 'combo') && c.el.isConnected && valueOf(c) !== last.get(c.el))
+    for (const c of moved) if (moved.some((x) => x !== c && x.field.label === c.field.label && hands.get(x.el)! > hands.get(c.el)!)) { hands.delete(c.el); drift(c, valueOf(c)) }
     for (const c of controls.values()) {
-      const t = tracked.get(c.el)
-      if (!t || c.kind === 'file' || !c.el.isConnected) continue
+      if (!hands.has(c.el) || c.kind === 'file' || !c.el.isConnected) continue
       // 还在输入的先不算
       if (!typing && (c.kind === 'text' || c.kind === 'long') && c.el.contains(document.activeElement)) continue
-      const now = shownValue(c, c.field.options)
+      const now = valueOf(c)
       if (now === last.get(c.el)) continue
       last.set(c.el, now)
-      target(c).style.outline = mine.get(c.el)?.outline ?? ''
+      hands.delete(c.el)
+      given.delete(c.el)
+      trusted.add(c.el)
+      unframe(c.el)
+      const t = tracked.get(c.el)
+      if (!t) continue
       const { fieldId: _, ...rest } = t
       sent.push(chrome.runtime.sendMessage({ type: 'edit', edit: { ...rest, long: c.kind === 'long', value: now } }).catch(() => {}))
     }
-    await Promise.all(sent)
+    await Promise.race([Promise.all(sent), sleep(1000)])
   }
   for (const type of ['change', 'click', 'focusout']) document.addEventListener(type, (e) => {
     if (!e.isTrusted) return
@@ -347,7 +439,7 @@ function create() {
     timer = setTimeout(() => void compare(true), 700)
   }, true)
 
-  return { scan, apply, flush: () => compare(true), undo, locate, fingerprint, text: mainText, markdown: pageMarkdown }
+  return { scan, apply, flush: () => compare(true, 5), undo, confirm, locate, fingerprint, text: mainText, markdown: pageMarkdown }
 }
 
 declare global { var __zhitian: ReturnType<typeof create> | undefined }
