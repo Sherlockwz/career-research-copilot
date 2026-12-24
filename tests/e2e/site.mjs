@@ -87,7 +87,13 @@ try {
   // 同一块里，哪几项来自哪份文件都标出来；另一种语言的版本单独存着
   const skill = m.locator('.entry', { hasText: '软考高级' })
   await skill.waitFor()
-  assert.deepEqual(await skill.locator('b > span').allTextContents(), ['Java、Go1', '、Python12', '、软考高级2'])
+  assert.deepEqual(await skill.locator('b > span').allTextContents(), ['Java、Go', '、Python', '、软考高级'])
+  await skill.locator('b button', { hasText: 'Python' }).hover()
+  await m.locator('.src-pop').waitFor()
+  assert.deepEqual((await m.locator('.src-pop small').allTextContents()), ['来源 1', '来源 2'], '好几个来源分行写')
+  if (shots) { await m.waitForTimeout(200); await m.screenshot({ path: `${shots}/s-src.png` }) }
+  await m.mouse.move(3, 3)
+  await m.locator('.src-pop').waitFor({ state: 'detached' })
   assert.match(await m.locator('.entry', { hasText: '浙江大学' }).locator('.alt').textContent(), /EN.*Zhejiang University/)
   if (shots) { await m.waitForTimeout(400); await m.screenshot({ path: `${shots}/s-vault.png` }) }
   step('资料：技能逐项标明来源；同一段经历的英文版单独保存')

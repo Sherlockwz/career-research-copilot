@@ -4,7 +4,7 @@ import { onChange } from '../lib/db.ts'
 import { onStore } from '../lib/store.ts'
 
 const PATHS: Record<string, string> = {
-  down: 'm6 9 6 6 6-6', next: 'm9 6 6 6-6 6', up: 'M12 19V5M5 12l7-7 7 7', dir: 'M3 6h6l2 3h10v10H3z', table: 'M4 5h16v14H4zM4 10h16M10 5v14', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01', crop: 'M7 3v14h14M3 7h14v14', out: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', plus: 'M12 5v14M5 12h14', check: 'm5 12 5 5L20 7', x: 'M6 6l12 12M18 6 6 18',
+  down: 'm6 9 6 6 6-6', more: 'M5 12h.01M12 12h.01M19 12h.01', next: 'm9 6 6 6-6 6', up: 'M12 19V5M5 12l7-7 7 7', dir: 'M3 6h6l2 3h10v10H3z', table: 'M4 5h16v14H4zM4 10h16M10 5v14', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01', crop: 'M7 3v14h14M3 7h14v14', out: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', plus: 'M12 5v14M5 12h14', check: 'm5 12 5 5L20 7', x: 'M6 6l12 12M18 6 6 18',
   user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 21a8 8 0 0 1 16 0', plug: 'M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0V8ZM12 18v3',
   chip: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4', box: 'M4 8h16v12H4zM3 4h18v4H3zM10 12h4',
   bars: 'M5 20V11M12 20V4M19 20v-6', globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3.5 9h17M3.5 15h17M12 3c-5 5.5-5 12.5 0 18 5-5.5 5-12.5 0-18',
@@ -40,30 +40,35 @@ export function Pop({ button, label, className, children }: { button: ReactNode;
   return <div className={`pop ${className ?? ''}`} ref={box}><button type="button" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>{button}</button>{open && <div className="pop-box">{children(() => setOpen(false))}</div>}</div>
 }
 
-/** 右上角的引用角标：移上去看这条内容的来源 */
-export interface Origin { n: number; from: From; /** 原件还在时可以打开 */ open?: () => void }
-export function Cite({ list }: { list: Origin[] }) {
-  const [at, setAt] = useState<{ o: Origin; style: CSSProperties }>()
+/** 鼠标移到内容上，看它是从哪里来的；有好几个来源就一行一个 */
+export interface Origin { from: From; /** 原件还在时可以打开 */ open?: () => void }
+export function Src({ list, children }: { list: Origin[]; children: ReactNode }) {
+  const [at, setAt] = useState<CSSProperties>()
   const t = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(t.current), [])
-  const show = (o: Origin) => (e: { currentTarget: HTMLElement }) => {
+  const hide = (ms = 180) => { clearTimeout(t.current); t.current = setTimeout(() => setAt(undefined), ms) }
+  const show = (el: HTMLElement, x: number) => {
     clearTimeout(t.current)
-    const r = e.currentTarget.getBoundingClientRect()
-    const up = innerHeight - r.bottom < 140
-    setAt({ o, style: { left: Math.max(8, Math.min(r.left - 20, innerWidth - 276)), ...(up ? { bottom: innerHeight - r.top + 4 } : { top: r.bottom + 4 }) } })
+    if (at) return
+    t.current = setTimeout(() => {
+      if (!el.isConnected || el.contains(document.activeElement) && document.activeElement !== document.body && document.activeElement?.matches('input,textarea')) return
+      const r = el.getBoundingClientRect()
+      const up = r.top > 60 + list.length * 28
+      setAt({ left: Math.max(8, Math.min(x - 24, innerWidth - 348)), ...(up ? { bottom: innerHeight - r.top + 5 } : { top: r.bottom + 5 }) })
+    }, 320)
   }
-  const hide = () => { clearTimeout(t.current); t.current = setTimeout(() => setAt(undefined), 160) }
-  const how = (f: From) => { const when = f.at ? `${day(f.at)}` : ''; return f.kind === 'doc' ? `${when && `${when}上传的`}文件` : f.url ? `${when && `${when}从`}网页整理` : f.kind === 'conn' ? `${when && `${when}从`}连接器整理` : f.kind === 'page' ? `${when && `${when}`}填写网页时存入` : '' }
-  if (!list.length) return null
+  useEffect(() => { if (!at) return; const off = () => setAt(undefined); addEventListener('scroll', off, true); return () => removeEventListener('scroll', off, true) }, [at])
+  if (!list.length) return children
   return (
-    <sup className="cites" onClick={(e) => e.stopPropagation()}>
-      {list.map((o) => <button key={o.n} type="button" className="cite" aria-label={`来源 ${o.n}：${o.from.name}`} onPointerEnter={show(o)} onPointerLeave={hide} onFocus={show(o)} onBlur={hide} onClick={() => o.open?.()}>{o.n}</button>)}
-      {at && <span className="cite-pop" style={at.style} role="tooltip" onPointerEnter={() => clearTimeout(t.current)} onPointerLeave={hide}>
-        <b>{at.o.from.name}</b>
-        <small>{how(at.o.from)}{at.o.from.kind === 'doc' && !at.o.open ? '，原件没有保留' : ''}</small>
-        {at.o.open && <button type="button" className="link" onClick={at.o.open}>{at.o.from.url ? '打开网页' : '打开原件'}</button>}
+    <span className="src" onPointerOver={(e) => { if (e.pointerType !== 'touch') show(e.target as HTMLElement, e.clientX) }} onPointerLeave={() => hide()} onPointerDown={(e) => { if (!(e.target as HTMLElement).closest('.src-pop')) hide(0) }}>
+      {children}
+      {at && <span className="src-pop" style={at} role="tooltip" onPointerOver={(e) => { e.stopPropagation(); clearTimeout(t.current) }} onClick={(e) => e.stopPropagation()}>
+        {list.map((o, i) => {
+          const line = <><small>来源{list.length > 1 ? ` ${i + 1}` : ''}</small><b className="clip" title={o.from.name}>{o.from.name}</b>{o.from.at > 0 && <time>{day(o.from.at)}</time>}</>
+          return o.open ? <button key={i} type="button" title="打开" onClick={o.open}>{line}</button> : <span key={i}>{line}</span>
+        })}
       </span>}
-    </sup>
+    </span>
   )
 }
 

@@ -291,7 +291,18 @@ export function startOverlay(): void {
   addEventListener('pointerdown', (e) => { if (near && !box.hidden && e.target !== host) close() }, true)
 
   /** 截图：自己的按钮和窗口先藏起来，用户框一块。返回框的位置，没框就是整个可见区域 */
-  function snip(): Promise<{ x: number; y: number; w: number; h: number; vw: number } | null> {
+  /** 截图前面最近的一行字，写进笔记时放到它后面 */
+  const above = (r: { x: number; y: number; w: number; h: number }) => {
+    let best = ''
+    let y = -Infinity
+    for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,figcaption')) {
+      const b = el.getBoundingClientRect()
+      const t = (el as HTMLElement).innerText?.trim()
+      if (t && t.length > 1 && b.height && b.top <= r.y + 4 && b.top >= y && b.right > r.x - 40 && b.left < r.x + r.w + 40) { best = t.split('\n')[0].slice(0, 120); y = b.top }
+    }
+    return best
+  }
+  function snip(): Promise<{ x: number; y: number; w: number; h: number; vw: number; near: string } | null> {
     return new Promise((done) => {
       const shade = document.createElement('div')
       shade.className = 'shade'
@@ -310,7 +321,7 @@ export function startOverlay(): void {
         shade.remove()
         if (!r) { veil(false); return done(null) }
         // 等遮罩真正从屏幕上消失再截
-        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done({ ...r, vw: innerWidth }), 40)))
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done({ ...r, vw: innerWidth, near: above(r) }), 40)))
       }
       const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); end(null) } }
       addEventListener('keydown', esc, true)

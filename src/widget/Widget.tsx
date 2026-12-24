@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type
 import type { Choice, Edit, FillResult, Group, GroupType, Mark, Doc, Outcome, PageField, Vault, WidgetRequest } from '../lib/types.ts'
 import { ADDABLE, analyze, type Analysis } from '../lib/ai.ts'
 import { docsOf, listVaults, updateDoc } from '../lib/db.ts'
-import { approve, attachDoc, choose, nameFields, nameOf, preview, runFill, saveEdits, unsave, usable, waiting, watch, type AddPlan, type FillReport, type Preview, type Which } from '../lib/fill.ts'
+import { approve, attachDoc, choose, nameFields, nameOf, done, picked, preview, runFill, saveEdits, unsave, usable, waiting, watch, type AddPlan, type FillReport, type Preview, type Which } from '../lib/fill.ts'
 import { findRef } from '../lib/judge.ts'
 import { hasCjk } from '../lib/lang.ts'
 import { accepts, calledSo, cleanName, COUSIN, docScore, extOf, fileName, IDENT, signatures, stepNames, translated, type Chosen } from '../lib/match.ts'
@@ -193,9 +193,9 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   // 上传框单独算，不计在填了几项里
   const rows = pre ? sorted(pre, report) : undefined
   const total = rows?.list.length ?? 0
-  const done = rows?.of('filled').length ?? 0
+  const good = rows?.of('filled').length ?? 0
   const wait = rows?.files.filter((x) => x.outcome !== 'filled').length ?? 0
-  useEffect(() => { if (report && pre) toPage(tabId, { type: 'status', text: `已填 ${done} / ${total}` }) }, [!!report, done, total])
+  useEffect(() => { if (report && pre) toPage(tabId, { type: 'status', text: `已填 ${good} / ${total}` }) }, [!!report, good, total])
 
   const fill = useCallback(async (only?: (f: PageField) => boolean, add?: AddPlan[]) => {
     if (abort.current) return
@@ -265,9 +265,9 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   // 还有几段经历要点「添加」才填得进去
   const room = pre ? pre.adders.some((a) => { const e = pre.match.entries.get(a.type); return !a.off && !!e && e.have < e.want }) : false
   const canAdd = !!pre && [...pre.adders, ...pre.loose].some((a) => !a.off)
-  const title = !pre ? '正在识别' : report ? `已填 ${done} / ${total}` : n ? `${n} 项可填` : room && total ? '还能添加' : total ? '都填好了' : wait ? `${wait} 个文件待上传` : rows?.files.length ? '文件都传好了' : canAdd ? '添加到这个页面' : '这个页面没有表单'
+  const title = !pre ? '正在识别' : report ? `已填 ${good} / ${total}` : n ? `${n} 项可填` : room && total ? '还能添加' : total ? '都填好了' : wait ? `${wait} 个文件待上传` : rows?.files.length ? '文件都传好了' : canAdd ? '添加到这个页面' : '这个页面没有表单'
   const ready = modelReady(models)
-  const picked = pre && mine.current ? mine.current.list.flatMap((c) => c.ids.flatMap((id) => vault.groups.find((g) => g.id === id) ?? [])).map(groupTitle).join('、') : ''
+  const using = pre && mine.current ? mine.current.list.flatMap((c) => c.ids.flatMap((id) => vault.groups.find((g) => g.id === id) ?? [])).map(groupTitle).join('、') : ''
   // 说明都在按钮下面固定的一行里，不会把下面的内容顶下去
   const asked = vault.asks?.length ?? 0
   const line: { text: string; bad?: boolean; do?: { label: string; run: () => unknown } } =
@@ -275,7 +275,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
     : report?.warning ? { text: report.warning, bad: true }
     : report?.more?.left ? { text: `保存这一段${TYPE_LABEL[report.more.type]}后，接着填下一段，还有 ${report.more.left} 段` }
     : report?.saved.length ? { text: `从连接器存进资料：${report.saved.map((s) => s.label).join('、')}`, do: { label: '撤回', run: async () => { await unsave(vault.id, report.saved); setReport({ ...report, saved: [] }) } } }
-    : picked ? { text: `填的是「${picked}」`, do: { label: '换一条', run: () => setView('which') } }
+    : using ? { text: `填的是「${using}」`, do: { label: '换一条', run: () => setView('which') } }
     : report ? { text: cost ? `用了 ${fmt(cost)} tokens` : '没有消耗 token' }
     : room ? { text: `会一起添加${[...new Set(pre!.adders.filter((a) => { const e = pre!.match.entries.get(a.type); return !a.off && !!e && e.have < e.want }).map((a) => TYPE_LABEL[a.type]))].join('、')}`, do: { label: '选择', run: () => setView('add') } }
     : asked || live(vault).length ? { text: `资料里有 ${asked ? `${asked} 个问题` : `${live(vault).length} 处改动`}等你确认`, do: { label: '去看看', run: () => openManage() } }
@@ -284,7 +284,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const bare = !!pre && !pre.fields.length && !report && !listing
   const key = `${vault.id}|${pre?.info.load}|${pre?.info.path}`
   const got = read?.key === key ? read.a : undefined
-  const run = (add: AddPlan[]) => { setView('fill'); setReport(undefined); void fill(undefined, add) }
+  const run = (add: AddPlan[], off: string[]) => { setView('fill'); setReport(undefined); void picked(tabId, vault.id, pre!.info.host, add.flatMap((x) => x.ids), off).then(() => fill(undefined, add)) }
   const acts = <><button className="btn" aria-pressed={view === 'read'} disabled={!pre || !ready} title={ready ? undefined : '先选一个模型'} onClick={() => setView('read')}>分析这个页面</button>
     <button className="btn" aria-pressed={view === 'clip'} disabled={!pre} onClick={() => setView('clip')}>整理到连接器</button></>
   if (pick) return <Pick tabId={tabId} field={pick} vaults={vaults} vault={vault} close={close} back={() => { setPick(undefined); void look() }} />
@@ -306,10 +306,11 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
       {pre && (view === 'add' || (view === 'fill' && listing && !step)) && <div className="w-view">{error && <p className="small bad" role="alert">{error}</p>}{report?.warning && <p className="small bad" role="alert">{report.warning}</p>}<Add key={vault.id} pre={pre} vault={vault} guess={got?.add} run={run} /></div>}
       {view === 'which' && pre && <div className="w-view"><Choosing key={vault.id} which={kept.current} pre={pre} vault={vault} had={mine.current?.list ?? []} go={async (list) => {
         const redo = !!report
+        const was = mine.current?.list.flatMap((c) => c.ids) ?? []
         mine.current = { vault: vault.id, load: pre.info.load, path: pre.info.path, fields: pre.fields.map((f) => f.id), list }
         setView('fill')
         // 换一条：先把上一条填的撤掉，不留下混在一起的内容
-        if (redo) { await page.undo(tabId).catch(() => {}); setReport(undefined) }
+        if (redo) { await page.undo(tabId).catch(() => {}); await done(tabId, vault.id, pre.info.host, [], was); setReport(undefined) }
         void fill()
       }} /></div>}
       {clipped.current && pre && <div className="w-view w-clip" hidden={view !== 'clip'}><Clip key={vault.id} tabId={tabId} vault={vault} info={pre.info} a={got} /></div>}
@@ -327,7 +328,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
           } catch (e) { setError(msg(e)) }
         }} onApprove={async (xs) => {
           try { await approve(tabId, vault, pre!, xs); await settle(xs.map((x) => ({ ...x, outcome: 'filled', note: '', choices: undefined }))) } catch (e) { setError(msg(e)) }
-        }} onPick={(f) => { void page.locate(tabId, f.id); setPick(f) }} onUndo={async () => { await page.undo(tabId); mine.current = undefined; setReport(undefined); toPage(tabId, { type: 'status', text: '' }); await look() }} />
+        }} onPick={(f) => { void page.locate(tabId, f.id); setPick(f) }} onUndo={async () => { await page.undo(tabId); if (pre) await done(tabId, vault.id, pre.info.host, [], [...(mine.current?.list.flatMap((c) => c.ids) ?? []), ...(pre.alone ? [pre.queue!.now!] : [])]); mine.current = undefined; setReport(undefined); toPage(tabId, { type: 'status', text: '' }); await look() }} />
       </div>
       {view === 'fill' && !bare && <Learn tabId={tabId} vault={vault} host={pre?.info.host ?? ''} pre={pre} fixing={fixing} />}
       {!(bare && view === 'fill') && <footer className="w-foot">{acts}</footer>}
@@ -437,11 +438,17 @@ function Results({ pre, r, vault, onEdit, onLocate, onChoose, onApprove, onPick,
 const spotOf = (e: Edit) => (e.long && !e.ref ? 'qa' : e.ref?.match(/^((?:paper|test)\.[^.]+|\w+\.\d+)\./)?.[1] ?? (/^basic\.(idNumber|passport)$/.test(e.ref ?? '') ? (e.ref!.endsWith('passport') ? 'paper.护照' : 'paper.居民身份证') : 'basic'))
 const groupAt = (v: Vault, at: string): Group | undefined => { const [t, i] = at.split('.'); return /^\d+$/.test(i ?? '') ? groupsOf(v, t as GroupType)[+i] : undefined }
 /** 默认存到哪里。把单位、学校改成了另一个，说的就是另一段经历，不去改原来那条 */
-function homeOf(v: Vault, at: string, es: Edit[]): string {
+function homeOf(v: Vault, at: string, es: Edit[], here: Group[] = []): string {
   if (!/\.\d+$/.test(at)) return at
   const type = at.split('.')[0] as GroupType
   const g = groupAt(v, at)
   const who = es.find((e) => e.ref === `${at}.${IDENT[type]}`)
+  if (!g && !who) {
+    // 只补了状态、日期这样的一项，说的是页面上正在填的那一条，不另起一条
+    const same = here.filter((x) => x.type === type)
+    const one = same.length ? same : here
+    if (one.length === 1) return one[0].id
+  }
   if (!g) return `new:${type}`
   if (!who || !g.fields[IDENT[type]!] || calledSo(v, g, who.value) || hasCjk(who.value) !== hasCjk(g.fields[IDENT[type]!])) return g.id
   return v.groups.find((x) => x.type === type && calledSo(v, x, who.value))?.id ?? `new:${type}`
@@ -455,11 +462,11 @@ function places(v: Vault, at: string): Option[] {
   return [{ id: 'basic', label: TYPE_LABEL.basic }, ...kinds.flatMap((t) => groupsOf(v, t).map((g) => ({ id: g.id, label: groupTitle(g), hint: TYPE_LABEL[t] }))), ...kinds.map((t) => ({ id: `new:${t}`, label: `新的一条${TYPE_LABEL[t]}` }))]
 }
 /** 按选好的去处改写引用 */
-function aim(v: Vault, es: Edit[], to: Record<string, string>): Edit[] {
+function aim(v: Vault, es: Edit[], to: Record<string, string>, here: Group[]): Edit[] {
   const parts = Map.groupBy(es, spotOf)
   let n = 50
   return [...parts].flatMap(([at, xs]) => {
-    const goal = to[at] ?? homeOf(v, at, xs)
+    const goal = to[at] ?? homeOf(v, at, xs, here)
     if (goal === at || goal === 'qa' || goal.startsWith('paper.') || goal.startsWith('test.') || goal === groupAt(v, at)?.id) return xs
     if (goal === 'basic') return xs.map((e) => ({ ...e, ref: undefined, gid: undefined }))
     const g = v.groups.find((x) => x.id === goal)
@@ -491,16 +498,19 @@ function Choosing({ which, pre, vault, had, go }: { which: Which[]; pre: Preview
     <div className="addto which">
       {which.map((w) => <section key={w.type} aria-label={TYPE_LABEL[w.type]}>
         <h3>{TYPE_LABEL[w.type]}{w.room > 1 && <small>最多 {w.room} 条</small>}</h3>
-        {w.ids.map((id) => { const g = vault.groups.find((x) => x.id === id); return g && <label key={id}><input type={w.room > 1 ? 'checkbox' : 'radio'} name={w.type} checked={!!on[w.type]?.includes(id)} onChange={() => tap(w, id)} onClick={() => { if (one && on[w.type]?.includes(id)) tap(w, id) }} /><span><b>{groupTitle(g)}</b><small>{[g.type !== w.type ? TYPE_LABEL[g.type] : '', g.fields.role ?? g.fields.degree ?? '', span(g), pre.onPage.has(id) ? '页面上已有' : ''].filter(Boolean).join('，')}</small></span></label> })}
+        {w.ids.map((id) => { const g = vault.groups.find((x) => x.id === id); return g && <label key={id}><input type={w.room > 1 ? 'checkbox' : 'radio'} name={w.type} checked={!!on[w.type]?.includes(id)} onChange={() => tap(w, id)} onClick={() => { if (one && on[w.type]?.includes(id)) tap(w, id) }} /><span><b>{groupTitle(g)}</b><small>{[g.type !== w.type ? TYPE_LABEL[g.type] : '', g.fields.role ?? g.fields.degree ?? '', span(g), pre.onPage.has(id) ? '页面上已有' : pre.done.has(id) && !on[w.type]?.includes(id) ? '填过了' : ''].filter(Boolean).join('，')}</small></span></label> })}
       </section>)}
       {!one && <button className="btn main big" disabled={list.length < which.length} onClick={() => go(list)}>填写</button>}
     </div>
   )
 }
 /** 有「添加」按钮的页面：勾选要加的，逐条打开并填好 */
-function Add({ pre, vault, guess, run }: { pre: Preview; vault: Vault; guess?: Record<string, GroupType>; run: (add: AddPlan[]) => void }) {
+function Add({ pre, vault, guess, run }: { pre: Preview; vault: Vault; guess?: Record<string, GroupType>; run: (add: AddPlan[], off: string[]) => void }) {
   const [kind, setKind] = useState<Record<string, GroupType>>({})
   const [off, setOff] = useState<Record<string, boolean>>({})
+  // 刚填完的那条，之前勾过也去掉
+  const past = [...pre.done].join()
+  useEffect(() => { if (past) setOff((x) => Object.fromEntries(Object.entries(x).filter(([k]) => !pre.done.has(k.slice(k.indexOf('|') + 1))))) }, [past])
   const plans = [...pre.adders, ...pre.loose].filter((a) => !a.off).map((a) => {
     const type = kind[a.id] ?? (a.loose ? guess?.[a.id] ?? pre.queue?.type : a.type)
     const own = type ? groupsOf(vault, type) : []
@@ -508,7 +518,7 @@ function Add({ pre, vault, guess, run }: { pre: Preview; vault: Vault; guess?: R
     const all = [...own, ...near]
     if (pre.early) all.reverse()
     const wait = pre.queue?.type === type ? pre.queue?.left : undefined
-    const on = (g: Group) => { const x = off[`${a.id}|${g.id}`]; return x !== undefined ? !x : wait?.length ? wait.includes(g.id) : !pre.onPage.has(g.id) && (own.length ? own.includes(g) : true) }
+    const on = (g: Group) => { const x = off[`${a.id}|${g.id}`]; return x !== undefined ? !x : pre.done.has(g.id) || pre.skip.has(g.id) ? false : wait?.length ? wait.includes(g.id) : !pre.onPage.has(g.id) && (own.length ? own.includes(g) : true) }
     return { a, type, all, on }
   })
   const add = plans.flatMap(({ a, type, all, on }) => { const ids = all.filter(on).map((g) => g.id); return type && ids.length ? [{ adder: a.id, type, ids }] : [] })
@@ -518,9 +528,9 @@ function Add({ pre, vault, guess, run }: { pre: Preview; vault: Vault; guess?: R
       {plans.map(({ a, type, all, on }) => <section key={a.id}>
         <div className="learn-to"><span>添加</span><Combobox inline label="添加哪一类" placeholder="选一类" search="搜索" value={type ?? ''} options={ADDABLE.map((t) => ({ id: t, label: TYPE_LABEL[t] }))} onChange={(t) => setKind((x) => ({ ...x, [a.id]: t as GroupType }))} /></div>
         {type && !all.length && <p className="none">资料里还没有{TYPE_LABEL[type]}</p>}
-        {all.map((g) => <label key={g.id}><input type="checkbox" checked={on(g)} onChange={(e) => setOff((x) => ({ ...x, [`${a.id}|${g.id}`]: !e.target.checked }))} /><span><b>{groupTitle(g)}</b><small>{[g.type !== type ? TYPE_LABEL[g.type] : '', span(g), pre.onPage.has(g.id) ? '页面上已有' : ''].filter(Boolean).join('，')}</small></span></label>)}
+        {all.map((g) => <label key={g.id}><input type="checkbox" checked={on(g)} onChange={(e) => setOff((x) => ({ ...x, [`${a.id}|${g.id}`]: !e.target.checked }))} /><span><b>{groupTitle(g)}</b><small>{[g.type !== type ? TYPE_LABEL[g.type] : '', span(g), pre.onPage.has(g.id) ? '页面上已有' : pre.done.has(g.id) ? '填过了' : ''].filter(Boolean).join('，')}</small></span></label>)}
       </section>)}
-      <button className="btn main big" disabled={!n} onClick={() => run(add)}>{n ? `添加并填写 ${n} 条` : '添加并填写'}</button>
+      <button className="btn main big" disabled={!n} onClick={() => run(add, plans.flatMap(({ all, on }) => all.filter((g) => !on(g)).map((g) => g.id)))}>{n ? `添加并填写 ${n} 条` : '添加并填写'}</button>
     </div>
   )
 }
@@ -567,6 +577,12 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
   useEffect(() => { if (fixing.current && show.some((e) => e.sig === fixing.current)) { fixing.current = ''; setOpen(true) } }, [show])
   const zh = useMemo(() => { const sigs = signatures(pre?.fields ?? []); return new Map((pre?.fields ?? []).map((f) => [sigs.get(f.id)!, { zh: pre!.names.get(f.id), own: f.label || f.placeholder || f.name }])) }, [pre])
   const parts = [...Map.groupBy(show, spotOf)]
+  /** 页面上写着名称的那几条 */
+  const here = useMemo(() => {
+    const at = (pre?.fields ?? []).flatMap((f) => { const [t, , k] = pre!.match.home.get(f.id)?.split('.') ?? []; return f.value.trim() && k && k === IDENT[t as GroupType] ? vault.groups.filter((g) => g.type === t && calledSo(vault, g, f.value)).slice(0, 1) : [] })
+    const now = pre?.alone ? vault.groups.filter((g) => g.id === pre.queue!.now) : []
+    return [...new Set(now.length ? now : at)]
+  }, [pre, vault])
   const save = async () => {
     setBusy(true)
     setSaid(undefined)
@@ -577,8 +593,8 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
       const chosen = pinned(vault, edits).filter((e) => !e.off && e.vaultId === vault.id && e.host === host && !foundAt(vault, e))
       if (!chosen.length) { setOpen(true); return }
       // 说清楚存到了哪一条
-      const where = [...Map.groupBy(chosen, spotOf)].map(([at, es]) => `${places(vault, at).find((o) => o.id === (to[at] ?? homeOf(vault, at, es)))?.label ?? TYPE_LABEL.basic}：${es.map((e) => zh.get(e.sig)?.zh ?? zh.get(e.sig)?.own ?? e.label).join('、')}`).join('；')
-      await within((async () => { await saveEdits(vault.id, aim(vault, chosen, to)); await drop(chosen); setTo({}) })(), 9000, '浏览器存储没有响应，再点一次试试')
+      const where = [...Map.groupBy(chosen, spotOf)].map(([at, es]) => `${places(vault, at).find((o) => o.id === (to[at] ?? homeOf(vault, at, es, here)))?.label ?? TYPE_LABEL.basic}：${es.map((e) => zh.get(e.sig)?.zh ?? zh.get(e.sig)?.own ?? e.label).join('、')}`).join('；')
+      await within((async () => { await saveEdits(vault.id, aim(vault, chosen, to, here)); await drop(chosen); setTo({}) })(), 9000, '浏览器存储没有响应，再点一次试试')
       setOpen(false)
       setSaid({ text: `已存进「${where}` .replace('：', '」：') })
     } catch (e) { setSaid({ text: `没有存上：${msg(e)}`, bad: true }) } finally { setBusy(false) }
@@ -587,7 +603,7 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
   return (
     <section className="learn">
       {open && show.length > 0 && <div className="learn-list">{parts.map(([at, es]) => <section key={at}>
-        <div className="learn-to"><span>存到</span><Combobox inline label="存到哪里" search="搜索" value={to[at] ?? homeOf(vault, at, es)} options={places(vault, at)} onChange={(x) => setTo((y) => ({ ...y, [at]: x }))} /></div>
+        <div className="learn-to"><span>存到</span><Combobox inline label="存到哪里" search="搜索" value={to[at] ?? homeOf(vault, at, es, here)} options={places(vault, at)} onChange={(x) => setTo((y) => ({ ...y, [at]: x }))} /></div>
         {es.map((e) => <label key={`${e.sig}|${at}`}><input type="checkbox" checked={!e.off} onChange={(x) => tick(e, !x.target.checked)} /><Label zh={zh.get(e.sig)?.zh} own={zh.get(e.sig)?.own ?? e.label} /><b title={e.value}>{e.value}</b></label>)}
       </section>)}</div>}
       {said ? <p className={`clip ${said.bad ? 'bad' : ''}`} role="status" title={said.text}>{said.text}</p> : <button className="learn-n" aria-expanded={open} onClick={() => setOpen(!open)}>你补填了 {show.length} 项<Icon n="down" /></button>}

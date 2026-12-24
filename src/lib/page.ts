@@ -101,12 +101,13 @@ export async function fingerprint(tabId: number): Promise<string> {
   const rs = await everywhere(tabId, () => globalThis.__zhitian?.fingerprint() ?? location.href)
   return rs.map((r) => r.result).join('\n')
 }
-export async function pageMarkdown(tabId: number, limit: number): Promise<string> {
+export async function pageMarkdown(tabId: number, limit: number, pics: string[] = []): Promise<string> {
   await ready(tabId)
-  const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit], func: (n) => globalThis.__zhitian?.markdown(n) ?? '' })
+  const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit, pics] as [number, string[]], func: (n, p) => globalThis.__zhitian?.markdown(n, p) ?? '' })
   return (r.result as string) ?? ''
 }
-export interface PageImage { src: string; alt: string; w: number; h: number; big: boolean }
+/** main 是正文里的配图，默认带上 */
+export interface PageImage { src: string; alt: string; w: number; h: number; main: boolean }
 export async function pageImages(tabId: number): Promise<PageImage[]> {
   await ready(tabId)
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: () => globalThis.__zhitian?.images() ?? [] })
@@ -128,8 +129,8 @@ export async function fetchImage(tabId: number, src: string): Promise<Blob> {
   return c.convertToBlob(b.size < 6e6 ? { type: 'image/png' } : { type: 'image/jpeg', quality: 0.88 })
 }
 /** 让用户在网页上框一块，截下来。按 Esc 返回 null；只点一下就是整个可见区域 */
-export async function snip(tabId: number): Promise<Blob | null> {
-  const at = (await chrome.tabs.sendMessage(tabId, { type: 'snip' }, { frameId: 0 })) as { x: number; y: number; w: number; h: number; vw: number } | null
+export async function snip(tabId: number): Promise<{ blob: Blob; near: string } | null> {
+  const at = (await chrome.tabs.sendMessage(tabId, { type: 'snip' }, { frameId: 0 })) as { x: number; y: number; w: number; h: number; vw: number; near: string } | null
   if (!at) return null
   try {
     const tab = await chrome.tabs.get(tabId)
@@ -138,7 +139,7 @@ export async function snip(tabId: number): Promise<Blob | null> {
     const k = pic.width / at.vw
     const c = new OffscreenCanvas(Math.max(1, Math.round(at.w * k)), Math.max(1, Math.round(at.h * k)))
     c.getContext('2d')!.drawImage(pic, -Math.round(at.x * k), -Math.round(at.y * k))
-    return await c.convertToBlob({ type: 'image/png' })
+    return { blob: await c.convertToBlob({ type: 'image/png' }), near: at.near }
   } finally { void chrome.tabs.sendMessage(tabId, { type: 'snipped' }, { frameId: 0 }).catch(() => {}) }
 }
 export async function pageText(tabId: number, limit: number): Promise<string> {

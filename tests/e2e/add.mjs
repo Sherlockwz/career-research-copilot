@@ -20,6 +20,8 @@ const PAPERS = page('Particulars', `<h1>Personal Particulars</h1>${row('px', 'Pa
 const MISC = page('Step 3', `<h1>Section C</h1><p style="display:block">Please provide the details of everything you have carried out in the laboratory of your institution. You may add several entries.</p><a href="#" id="plus">+ Add</a>`)
 const sel = (id, label, xs) => `<p><label for="${id}">${label}</label><select id="${id}"><option value="">Please select</option>${xs.map((x) => `<option>${x}</option>`).join('')}</select></p>`
 const PUB = page('Application', `<h2>Add List of Publications(Optional)</h2>${sel('pt', '* Publication Type：', ['Journal publications', 'Conference papers'])}${row('au', '* Author(s) (in exact order as shown in the publication)：')}${row('ti', '* Title of Publication：')}${row('ve', '* Name of Journal/Conference/Publisher：')}${sel('st', '* Publication Status：', ['Published', 'Submitted'])}${row('da', 'Date of Publication：')}${row('idn', 'Identifier of Publication：')}${row('url', 'Publication URL：')}`)
+const BLIND = page('Application', '<h1>Work Experience</h1><p style="display:block">2 records saved.</p><a role="button" href="/new" style="display:inline-block;padding:8px 14px;border:1px solid #888">+ Add</a>')
+const PROJ = page('Application', `<h2>Research Projects</h2>${row('ti', 'Title')}${row('au', 'Authors')}${row('ve', 'Journal')}${row('im', 'Impact Factor')}${row('vo', 'Volume')}`)
 const WORDS = { 云帆数据: 'Yunfan Data', 海星科技: 'Haixing Technology', 后端工程师: 'Backend Engineer', 测试工程师: 'Test Engineer' }
 let submits = 0
 const pubs = []
@@ -35,7 +37,7 @@ const server = createServer(async (req, res) => {
   }
   if (u.pathname === '/save') { submits++; saved.push(u.searchParams.get('org')); res.writeHead(302, { location: '/list' }); return res.end() }
   res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' })
-  res.end(u.pathname === '/new' ? FORM : u.pathname === '/pub' ? PUB : u.pathname === '/misc' ? MISC : u.pathname === '/papers' ? PAPERS : LIST())
+  res.end(u.pathname === '/new' ? FORM : u.pathname === '/blind' ? BLIND : u.pathname === '/proj' ? PROJ : u.pathname === '/pub' ? PUB : u.pathname === '/misc' ? MISC : u.pathname === '/papers' ? PAPERS : LIST())
 })
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
@@ -136,6 +138,15 @@ try {
   assert.equal(submits, 2)
   step('用户保存后自动接着加下一条；加完就停，不重复添加，不替用户按保存')
 
+  // 列表里看不出加过哪几条，也不再默认勾上刚填过的
+  await p.goto(`${base}/blind`)
+  await pill()
+  await until('两条都写着填过了', async () => (await w.locator('.addto label', { hasText: '填过了' }).count()) === 2)
+  assert.equal(await w.locator('.addto input:checked').count(), 0)
+  await w.locator('.addto label', { hasText: '海星科技' }).click()
+  await w.getByRole('button', { name: '添加并填写 1 条' }).waitFor()
+  step('填过一段就少勾一段，要重填可以自己勾上')
+
   await p.goto(`${base}/papers`)
   await pill()
   await w.getByRole('button', { name: '填写', exact: true }).click()
@@ -170,6 +181,25 @@ try {
   await w.locator('.which label', { hasText: 'Paper A' }).click()
   await until('整张换成另一篇', async () => (await paper()).join('|') === 'Zhang, X., Li, W.|Paper A on wheat|Example Chemistry: X|2027')
   step('论文表单：先问填哪一篇，整张表只用这一篇，期刊名不带卷号页码，可以整张换掉')
+  // 区块叫「科研项目」，填的是论文：补填的存回这一篇
+  await p.goto(`${base}/proj`)
+  await pill()
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.locator('.which label', { hasText: 'Paper C' }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  assert.equal(await val('#ti'), 'Paper C on coffee')
+  await p.locator('#im').pressSequentially('9.9')
+  await p.locator('#vo').pressSequentially('26')
+  await p.locator('#ti').click()
+  await w.getByRole('button', { name: /你补填了 2 项/ }).click()
+  await w.locator('.learn-to').getByText('Paper C on coffee').waitFor()
+  assert.equal(await w.locator('.learn-to').count(), 1)
+  await w.getByRole('button', { name: '存进资料' }).click()
+  await w.getByText(/^已存进「Paper C on coffee/).waitFor()
+  const v3 = await vault(m)
+  assert.ok(Object.values(v3.groups.find((x) => x.id === 'p3').fields).includes('9.9'))
+  assert.equal(v3.groups.filter((x) => ['publication', 'project', 'research'].includes(x.type)).length, 4, '不另起一条')
+  step('标题写着项目、填的是论文：补填的存回这一篇论文')
   // 看不出要加什么的页面，分析后知道
   await p.goto(`${base}/misc`)
   await p.waitForTimeout(700)

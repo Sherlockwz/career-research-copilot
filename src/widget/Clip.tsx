@@ -31,7 +31,6 @@ const walk = (ns: Node[], f: (n: Node, up: Node[]) => void, up: Node[] = []): vo
 export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; info: Info; a?: Analysis }) {
   const all = useLive(() => sourcesOf(vault.id), [vault.id])
   const last = useLive(getClipTo, [])
-  const [what, setWhat] = useState<'page' | 'read'>(a ? 'read' : 'page')
   const [note, setNote] = useState('')
   const [step, setStep] = useState('')
   const [err, setErr] = useState('')
@@ -86,17 +85,17 @@ export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; i
   }
 
   // ---- 图片 ----
-  const [pics, setPics] = useState<{ key: string; src: string; name: string; on: boolean; blob?: Blob }[]>([])
-  useEffect(() => { void page.pageImages(tabId).then((xs) => setPics((p) => [...p.filter((x) => x.blob), ...xs.map((x, i) => ({ key: x.src, src: x.src, name: x.alt || `图片 ${i + 1}`, on: x.big && i < 6 }))])).catch(() => {}) }, [tabId])
+  const [pics, setPics] = useState<{ key: string; src: string; name: string; on: boolean; n?: number; near?: string; mine?: boolean; blob?: Blob }[]>([])
+  useEffect(() => { void page.pageImages(tabId).then((xs) => setPics((p) => [...p.filter((x) => x.blob), ...xs.map((x, i) => ({ key: x.src, src: x.src, name: x.alt || `图片 ${i + 1}`, n: i + 1, on: x.main && xs.slice(0, i).filter((y) => y.main).length < 4 }))])).catch(() => {}) }, [tabId])
   const [snipping, setSnipping] = useState(false)
   const snip = async () => {
     setSnipping(true); setErr('')
     try {
       const b = await page.snip(tabId)
-      if (b) setPics((p) => [{ key: `snip${Date.now()}`, src: URL.createObjectURL(b), name: `截图 ${p.filter((x) => x.blob).length + 1}`, on: true, blob: b }, ...p])
+      if (b) setPics((p) => [{ key: `snip${Date.now()}`, src: URL.createObjectURL(b.blob), near: b.near, mine: true, name: `截图 ${p.filter((x) => x.blob).length + 1}`, on: true, blob: b.blob }, ...p])
     } catch (e) { setErr(msg(e)) } finally { setSnipping(false) }
   }
-  const images = !!at?.n.source.uses?.attach && what === 'page'
+  const images = !!at?.n.source.uses?.attach
 
   if (!all || !idxs) return null
   if (!list.length) return <div className="clip-none"><Icon n="plug" /><p>还没有可以写入的连接器</p><button className="btn main" onClick={() => openManage()}>去连接</button></div>
@@ -107,21 +106,17 @@ export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; i
     setErr('')
     setStep('正在读取页面')
     try {
-      const shots = []
-      const lost: string[] = []
-      if (images) for (const p of pics.filter((x) => x.on)) {
-        ctl.signal.throwIfAborted()
-        try { const b = p.blob ?? await page.fetchImage(tabId, p.src); shots.push({ name: `${p.name.replace(/[\\/:*?"<>|]/g, ' ').slice(0, 60)}.${b.type.split('/')[1]?.replace('jpeg', 'jpg').replace('svg+xml', 'svg') ?? 'png'}`, blob: b }) } catch { lost.push(p.name) }
-      }
+      const srcs = pics.filter((x) => x.n).sort((x, y) => x.n! - y.n!).map((x) => x.src)
+      const shots = images ? pics.filter((x) => x.on).map((p) => ({ name: p.name, n: p.n, near: p.near, keep: !!p.mine, get: () => (p.blob ? Promise.resolve(p.blob) : page.fetchImage(tabId, p.src)) })).sort((x, y) => (x.n ?? 0) - (y.n ?? 0)) : []
       const t = await chrome.tabs.get(tabId)
       const work = clipPage({
-        tabId, source: at.n.source, dest: at.n.dest, item: at.n.item, how: way, note: note.trim(), images: shots,
+        tabId, source: at.n.source, dest: at.n.dest, item: at.n.item, how: way, note: note.trim(), images: shots, srcs,
         info: { host: info.host, title: info.title, url: t.url ?? `https://${info.host}${info.path}` },
-        ready: what === 'read' && a ? { title: `分析：${info.title || info.host}`, markdown: asMarkdown(a) } : undefined,
+        extra: a ? asMarkdown(a) : '',
       }, (s) => { if (!ctl.signal.aborted) setStep(s) }, ctl.signal)
       const got = await Promise.race([work, new Promise<never>((_, no) => ctl.signal.addEventListener('abort', () => no(ctl.signal.reason), { once: true }))])
       await setClipTo(at.n.source.id)
-      setMade({ ...got, source: at.n.source, note: [got.note, lost.length ? `${lost.length} 张图片取不到` : ''].filter(Boolean).join('；') })
+      setMade({ ...got, source: at.n.source })
     } catch (e) { if (!ctl.signal.aborted) setErr(msg(e)) } finally { setStep('') }
   }
 
@@ -139,15 +134,14 @@ export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; i
   const lines = (ns: Node[], up: Node[] = []): React.ReactNode[] => ns.flatMap((n) => [line({ n, up }), ...(shut.has(n.key) ? lines(n.kids ?? [], [...up, n]) : [])])
   return (
     <div className="clipper">
-      {a && <div className="seg wide" role="group" aria-label="整理什么"><button aria-pressed={what === 'page'} onClick={() => setWhat('page')}>页面内容</button><button aria-pressed={what === 'read'} onClick={() => setWhat('read')}>分析结果</button></div>}
       <div className="tree">
         <label className="tree-find"><Icon n="find" /><input aria-label="搜索位置" placeholder="搜索" value={q} onChange={(e) => setQ(e.target.value)} /></label>
         <ul role="tree" aria-label="位置">{term ? hits.length ? hits.map((x) => line(x, true)) : <li className="dim small">没有找到</li> : lines(tree)}</ul>
         <div className="how seg wide" role="group" aria-label="怎么写">{can.length ? can.map((h) => <button key={h} type="button" aria-pressed={way === h} onClick={() => setHow(h)}>{h === 'child' && at?.n.item ? '新建子页面' : HOW[h]}</button>) : <span className="dim small">这里不能写入</span>}</div>
       </div>
       {images && <div className="pics" aria-label="图片"><button type="button" className="snip" disabled={snipping} onClick={() => void snip()}><Icon n="crop" />截图</button>
-        {pics.map((p) => <button key={p.key} type="button" aria-pressed={p.on} aria-label={p.name} title={p.name} onClick={() => setPics((xs) => xs.map((x) => (x.key === p.key ? { ...x, on: !x.on } : x)))}><img src={p.src} alt="" referrerPolicy="no-referrer" /><i><Icon n="check" /></i></button>)}</div>}
-      {what === 'page' && <input className="input" aria-label="备注" placeholder="备注" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !step) void go() }} />}
+        {pics.map((p) => <button key={p.key} type="button" aria-pressed={p.on} aria-label={p.name} title={p.name} onClick={() => setPics((xs) => xs.map((x) => (x.key === p.key ? { ...x, on: !x.on, mine: true } : x)))}><img src={p.src} alt="" referrerPolicy="no-referrer" /><i><Icon n="check" /></i></button>)}</div>}
+      <input className="input" aria-label="备注" placeholder="备注" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !step) void go() }} />
       {step ? <button className="btn big" onClick={() => { abort.current?.abort(); setStep('') }}><span className="spin" /><span className="clip">{step}</span><span className="dim small">停止</span></button>
         : <button className="btn main big" disabled={!way} onClick={() => void go()}><span className="clip">{at && way ? `${way === 'child' ? '新建到' : way === 'row' ? '存进' : '写进'}「${at.n.title}」` : '选一个位置'}</span></button>}
       <p className="clip-err small bad" role="alert" title={err}>{err}</p>
@@ -172,4 +166,5 @@ function Done({ made, again }: { made: Clipped & { source: Source }; again: () =
   )
 }
 
-const asMarkdown = (a: Analysis) => [a.summary, ...([['契合点', a.match], ['差距', a.gap], ['建议', a.advice]] as const).flatMap(([t, xs]) => (xs.length ? [`## ${t}`, xs.map((x) => `- ${x}`).join('\n')] : [])), ...(a.draft ? ['## 邮件草稿', `**${a.draft.subject}**`, a.draft.body] : [])].join('\n\n')
+/** 分析结果接在页面内容后面，单独一节 */
+const asMarkdown = (a: Analysis) => ['## 分析', a.summary, ...([['契合点', a.match], ['差距', a.gap], ['建议', a.advice]] as const).flatMap(([t, xs]) => (xs.length ? [`### ${t}`, xs.map((x) => `- ${x}`).join('\n')] : [])), ...(a.draft ? ['### 邮件草稿', `**${a.draft.subject}**`, a.draft.body] : [])].join('\n\n')

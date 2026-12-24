@@ -8,6 +8,7 @@ import { docCategory } from './match.ts'
 import { attachmentLinks, buildIndex, columnsOf, connect, idIn, readBody, urlOf, use, download, login, NeedsLogin, pathOf, read, refreshTools, search, writePage, type McpHit } from './mcp.ts'
 import { fitRow, JOIN, keepMedia, mayChange } from './note.ts'
 import { pageMarkdown } from './page.ts'
+import { arrange, besides, onlyMarks, type Part, type Pic } from './pics.ts'
 import { BROAD } from './refresh.ts'
 import { absorbInto } from './review.ts'
 import { getIndex, getModels, modelReady, patchSource, saveIndex, saveSource, sourcesOf } from './store.ts'
@@ -225,7 +226,8 @@ export function ways(s: Source, item?: IndexItem): How[] {
   return [...(s.writes?.length ? ['child' as const] : []), ...(item && item.kind !== 'folder' ? [...(u.append ? ['append' as const] : []), ...(u.replace && s.readTool ? ['merge' as const] : [])] : [])]
 }
 
-export interface Shot { name: string; blob: Blob }
+/** src 是网页上的图片，按 srcs 里的顺序编号；截图没有 */
+export interface Shot extends Pic { name: string; get: () => Promise<Blob> }
 export interface Clipping {
   tabId: number
   source: Source
@@ -236,44 +238,72 @@ export interface Clipping {
   note: string
   info: { host: string; title: string; url: string }
   images: Shot[]
-  /** 已经准备好的内容，例如分析结果 */
-  ready?: { title: string; markdown: string }
+  /** 网页上全部图片的地址，编号就是顺序 */
+  srcs?: string[]
+  /** 接在页面内容后面的，例如分析结果。不经过模型，原样写进去 */
+  extra?: string
 }
 export interface Clipped { title: string; url: string; path: string; how: How; note?: string; /** 把原文写回去 */ undo?: () => Promise<void> }
 
 export async function clipPage(c: Clipping, step: (s: string) => void, signal: AbortSignal): Promise<Clipped> {
   const { source: s, info, how, note, item } = c
   const smart = modelReady(await getModels())
-  if (!smart && !c.ready && (how === 'merge' || how === 'row' || how === 'rowEdit')) throw new Error('先选一个模型')
-  let text = c.ready?.markdown ?? ''
-  if (!c.ready) {
-    step('正在读取页面')
-    text = await pageMarkdown(c.tabId, 40_000)
-    if (text.length < 20 && !c.images.length) throw new Error('页面上没有足够的文字')
-  }
+  if (!smart && (how === 'merge' || how === 'row' || how === 'rowEdit')) throw new Error('先选一个模型')
+  step('正在读取页面')
+  let text = await pageMarkdown(c.tabId, 40_000, c.srcs)
+  const beside = besides(text)
+  for (const p of c.images) if (p.n) p.near ||= beside.get(p.n)
+  text = onlyMarks(text, c.images.flatMap((p) => p.n ?? []))
+  if (text.length < 20 && !c.images.length && !c.extra) throw new Error('页面上没有足够的文字')
   signal.throwIfAborted()
   const from = `来源：[${(info.title || info.host).replace(/[[\]]/g, '')}](${info.url})，${new Date().toLocaleDateString('zh-CN')}`
   const idx = await getIndex(s.id)
   const path = item ? (idx ? pathOf(idx, item) : item.title) : idx?.spaces.find((x) => `s:${x.id}` === c.dest)?.name ?? ''
   const base = async () => {
-    if (c.ready || !smart || text.length < 20) return c.ready ?? { title: info.title || info.host, markdown: text }
+    if (!smart || text.length < 20) return { title: info.title || info.host, markdown: text }
     step('正在整理内容')
     return clip(info, text, note, signal)
   }
   let out: Clipped
   let page = item?.id ?? ''
+  let lost = 0
+  let sent = 0
+  let why = ''
+  /** 传一张图片，它会排在页面最后；返回附件的编号 */
+  const attach = async (p: Shot): Promise<string> => {
+    step(`正在传图片 ${++sent}`)
+    try {
+      const b = await p.get()
+      const type = b.type || 'image/png'
+      const ext = type.split('/')[1]?.replace('jpeg', 'jpg').replace('svg+xml', 'svg') ?? 'png'
+      return idIn(await use(s, 'attach', { page, file: `${p.name.replace(/[\\/:*?"<>|]/g, ' ').slice(0, 60)}.${ext}`, mime: type, data: await toBase64(b) }))
+    } catch (e) { lost++; why = (e as Error).message; return '' }
+  }
+  /** 图片只能加在页面最后，所以写一段文字、传一张图片，再写下一段 */
+  const inOrder = async (parts: Part<Shot>[], first: (body: string) => Promise<unknown>) => {
+    const whole = !s.uses?.append
+    await first(whole ? parts.map((x) => x.text).filter(Boolean).join('\n\n') : parts[0].text)
+    for (const [i, p] of parts.entries()) {
+      if (i && !whole && p.text) await use(s, 'append', { page, body: p.text }).catch(() => use(s, 'append', { page, body: p.text })).catch((e) => { throw new Error(`只写进去了前面一部分：${(e as Error).message}`) })
+      if (p.pic) await attach(p.pic)
+    }
+  }
+  const lay = (md: string) => { const parts = arrange(md, c.images); return c.extra ? [...parts.slice(0, -1), ...(parts.at(-1)!.pic ? [parts.at(-1)!, { text: c.extra }] : [{ text: [parts.at(-1)!.text, c.extra].filter(Boolean).join('\n\n') }])] : parts }
+  /** 来源写在最后 */
+  const signed = (parts: Part<Shot>[]): Part<Shot>[] => (parts.at(-1)!.pic ? [...parts, { text: from }] : [...parts.slice(0, -1), { text: [parts.at(-1)!.text, from].filter(Boolean).join('\n\n') }])
   if (how === 'child') {
     const p = await base()
     signal.throwIfAborted()
     step(`正在写入 ${s.name}`)
-    const got = await writePage(s, { title: p.title, markdown: `${p.markdown}\n\n${from}`, url: info.url, space: item?.space ?? (c.dest.startsWith('s:') ? c.dest.slice(2) : idx?.spaces[0]?.id), parent: item?.id })
-    page = got.id
+    let got = { id: '', url: '' }
+    await inOrder(signed(lay(p.markdown)), async (body) => { got = await writePage(s, { title: p.title, markdown: body, url: info.url, space: item?.space ?? (c.dest.startsWith('s:') ? c.dest.slice(2) : idx?.spaces[0]?.id), parent: item?.id }); page = got.id })
     out = { title: p.title, url: got.url, path, how }
   } else if (how === 'append') {
     const p = await base()
     signal.throwIfAborted()
     step(`正在写入 ${s.name}`)
-    const said = await use(s, 'append', { page, body: `## ${p.title}\n\n${p.markdown}\n\n${from}` })
+    let said = ''
+    await inOrder(signed(lay(`## ${p.title}\n\n${p.markdown}`)), async (body) => { said = await use(s, 'append', { page, body }) })
     out = { title: item!.title, url: urlOf(s, page, said), path, how }
   } else if (how === 'merge') {
     step(`正在读「${item!.title}」`)
@@ -285,7 +315,16 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
     if (body.length > 400 && next.length < body.length * 0.7 && !/删|精简|缩短|只留|只要|去掉|重写/.test(note)) throw new Error('模型合并时丢了原来的内容，没有写入。换一个模型，或改用「接在末尾」')
     signal.throwIfAborted()
     step(`正在写入 ${s.name}`)
-    const said = await use(s, 'replace', { page, body: next.includes(info.url) ? next : `${next}\n\n${from}` })
+    const parts = next.includes(info.url) ? lay(next) : signed(lay(next))
+    const said = await use(s, 'replace', { page, body: parts.map((x) => x.text).filter(Boolean).join('\n\n') })
+    // 原文不能拆开写，中途断了会缺一截：先整页写好、传完图片，再一次把图片挪到位置上
+    const ids = new Map<Shot, string>()
+    for (const p of parts) if (p.pic) { const id = await attach(p.pic); if (id) ids.set(p.pic, id) }
+    if (ids.size) {
+      const now = (await readBody(s, page, item!.title)).body.split('\n')
+      const at = new Map([...ids].map(([p, id]) => [p, now.findLast((l) => /^\s*!\[[^\]]*\]\([^)]*\)\s*$/.test(l) && l.includes(id))?.trim()]))
+      if ([...at.values()].every(Boolean)) await use(s, 'replace', { page, body: parts.flatMap((x) => [x.text, x.pic ? at.get(x.pic) ?? '' : '']).filter(Boolean).join('\n\n') })
+    }
     out = { title: item!.title, url: urlOf(s, page, said), path, how, undo: async () => { await use(s, 'replace', { page, body: body || ' ' }) } }
   } else {
     const db = how === 'row' ? page : item!.parent!
@@ -298,19 +337,15 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
     signal.throwIfAborted()
     if (!Object.keys(values).length) throw new Error('页面里没有能填进这些列的内容')
     step(`正在写入 ${s.name}`)
-    const body = `${got.markdown ? `${got.markdown}\n\n` : ''}${from}`
-    const said = await use(s, how, how === 'row' ? { db, values, body } : { db, row: page, values })
-    if (how === 'row') page = idIn(said) || page
-    else if (got.markdown && s.uses?.append) await use(s, 'append', { page, body })
+    const parts = signed(lay(got.markdown))
+    let said = ''
+    if (how === 'row') await inOrder(parts, async (body) => { said = await use(s, how, { db, values, body }); page = idIn(said) || page })
+    else {
+      said = await use(s, how, { db, row: page, values })
+      if ((got.markdown || c.extra || parts.some((x) => x.pic)) && s.uses?.append) await inOrder(parts, (body) => (body ? use(s, 'append', { page, body }) : Promise.resolve()))
+    }
     const title = cols.find((x) => x.type === 'title')?.name
     out = { title: how === 'row' ? String((title && values[title]) || info.title || info.host) : item!.title, url: urlOf(s, page, said), path, how, note: `填了 ${Object.keys(values).join('、')}`, ...(now && Object.keys(now).length ? { undo: async () => { await use(s, 'rowEdit', { db, row: page, values: Object.fromEntries(Object.keys(values).map((k) => [k, now[k] ?? null])) }) } } : {}) }
-  }
-  // 正文已经写好了，图片传不上去也不算白做
-  let lost = 0
-  let why = ''
-  for (const [i, img] of c.images.entries()) {
-    step(`正在传图片 ${i + 1} / ${c.images.length}`)
-    try { await use(s, 'attach', { page, file: img.name, mime: img.blob.type || 'image/png', data: await toBase64(img.blob) }) } catch (e) { lost++; why = (e as Error).message }
   }
   if (lost) out.note = [out.note, `${lost} 张图片没有传上去：${why}`].filter(Boolean).join('；')
   await patchSource(s.id, { dest: c.dest })

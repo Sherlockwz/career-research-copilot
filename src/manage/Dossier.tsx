@@ -15,7 +15,7 @@ import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, lo
 import { norm } from '../lib/text.ts'
 import { shortTitles } from '../lib/ai.ts'
 import { startJob } from '../lib/jobs.ts'
-import { Avatar, Cite, Combobox, day, HUES, hueOf, Icon, Modal, Pop, sure, useLive, type Origin } from '../ui/kit.tsx'
+import { Avatar, Src, Combobox, day, HUES, hueOf, Icon, Modal, Pop, sure, useLive, type Origin } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 import { Dock, Mark, size, useJobs } from './Dock.tsx'
 import { exportOne } from './Settings.tsx'
@@ -150,23 +150,19 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
     el.classList.add('flash')
   }, [spot])
   const pending = live(vault)
-  // 同一个来源在整页里用同一个编号
-  const nums = new Map<string, number>()
   const cite = (g: Group, key?: string, item?: string): Origin[] => {
     const parts = (k: string) => Object.values(g.parts?.[k] ?? {}).flat()
     const all = item !== undefined ? g.parts?.[key!]?.[item] ?? originOf(g, key)
       : key ? (g.parts?.[key] ? parts(key) : originOf(g, key)) : [...originOf(g), ...everyField(g).flatMap(([k]) => [...(g.src?.[k] ? [g.src[k]] : []), ...parts(k)])]
-    const out = new Map<number, Origin>()
+    const out = new Map<string, Origin>()
     for (const f of all) {
       // 自己写的、自己改过的没有出处
       if (f.kind === 'say') continue
       const d = f.kind === 'doc' ? docs.find((x) => (f.id ? x.id === f.id : x.name === f.name || x.title === f.name) && !x.gone) : undefined
       const k = `${f.kind}:${d?.id ?? f.id ?? f.name}`
-      if (!nums.has(k)) nums.set(k, nums.size + 1)
-      const n = nums.get(k)!
-      if (!out.has(n)) out.set(n, { n, from: f, ...(d ? { open: () => view(d, d.name) } : f.url ? { open: () => void open(f.url, '_blank', 'noopener') } : {}) })
+      if (!out.has(k)) out.set(k, { from: f, ...(d ? { open: () => view(d, d.name) } : f.url ? { open: () => void open(f.url, '_blank', 'noopener') } : {}) })
     }
-    return [...out.values()]
+    return [...out.values()].sort((a, b) => a.from.at - b.from.at)
   }
   const basic = vault.groups.find((g) => g.type === 'basic')
   const facts = basic ? inOrder(basic) : []
@@ -182,7 +178,7 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
   return (
     <div className="facts" ref={box}>
       {basic && facts.length > 0 && <Row title={<Title vault={vault} g={basic} />}><div className="parts" data-g={basic.id}>{blocks.map(({ part, xs }) => <section key={part}>{blocks.length > 1 && <h3>{part}</h3>}<dl className="kv">{xs.map(([k, x]) => { const c = pending.find((y) => y.group === basic.id && y.key === k); return (
-        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><Name g={basic} k={k} x={x} kind={vault.kind} save={rename(basic, k)} /><dd><Text label={fieldName(basic, k, x, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /><Cite list={cite(basic, k)} />{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={fieldName(basic, k, x, vault.kind)} /></span>}</dd></div>
+        <div key={k} data-k={k} className={`${x.length > 28 ? 'wide' : ''} ${c ? 'new' : ''}`}><Name g={basic} k={k} x={x} kind={vault.kind} save={rename(basic, k)} /><dd><Src list={cite(basic, k)}><Text label={fieldName(basic, k, x, vault.kind)} value={x} save={(n) => void updateVault(vault.id, (v) => setField(v.groups.find((y) => y.type === 'basic')!, k, n))} /></Src>{c && <span className="was">{c.old ? <del title={c.old}>{c.old}</del> : <small>新填</small>}<Mark vault={vault} changes={[c]} name={fieldName(basic, k, x, vault.kind)} /></span>}</dd></div>
       ) })}</dl></section>)}</div></Row>}
       {rows.map((gs) => <Row key={gs[0].type + (gs[0].section ?? '')} title={<Title vault={vault} g={gs[0]} />}>{gs.map((g) => <Entry key={g.id} vault={vault} g={g} cite={cite} pending={pending.filter((c) => c.group === g.id)} />)}</Row>)}
     </div>
@@ -194,15 +190,15 @@ type CiteOf = (g: Group, key?: string, item?: string) => Origin[]
 /** 长内容：几份来源拼起来的，每一项后面标明是哪来的 */
 function Body({ g, k, text, cite }: { g: Group; k: string; text: string; cite: CiteOf }) {
   if (!g.parts?.[k]) return <p>{text}</p>
-  if (!LIST.test(k)) return <p>{text.split('\n').map((x, i) => <span key={i}>{i > 0 && '\n'}{x}<Cite list={cite(g, k, norm(x))} /></span>)}</p>
-  return <p>{runs(g, k, text, cite).map((r, i) => <span key={i}>{r.text}<Cite list={r.by} /></span>)}</p>
+  if (!LIST.test(k)) return <p>{text.split('\n').map((x, i) => <Src key={i} list={cite(g, k, norm(x))}><span>{i > 0 && '\n'}{x}</span></Src>)}</p>
+  return <p>{runs(g, k, text, cite).map((r, i) => <Src key={i} list={r.by}><span>{r.text}</span></Src>)}</p>
 }
-/** 一项一项的内容，相邻几项来源相同的连成一段，只在末尾标一次 */
+/** 一项一项的内容，相邻几项来源相同的连成一段 */
 function runs(g: Group, k: string, text: string, cite: CiteOf): { text: string; by: Origin[] }[] {
   const out: { text: string; by: Origin[]; id: string }[] = []
   for (const x of itemsOf(text)) {
     const by = cite(g, k, itemKey(x))
-    const id = by.map((o) => o.n).sort().join()
+    const id = by.map((o) => `${o.from.kind}${o.from.id ?? o.from.name}`).sort().join()
     if (out.at(-1)?.id === id) out.at(-1)!.text += `、${x}`
     else out.push({ text: `${out.length ? '、' : ''}${x}`, by, id })
   }
@@ -237,16 +233,16 @@ function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: Cite
   const sub = Object.entries(f).filter(([k, x]) => x && !title.includes(x) && !/date$/i.test(k) && !LONG.includes(k)).map(([k, x]) => (PLAIN.test(k) ? x : `${fieldName(g, k, x, vault.kind)} ${x}`)).join('，')
   // 没有名称的：直接把每一项写出来
   if (!open && !named) return (
-    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><dl className="kv one">{inOrder(g).map(([k, x]) => <div key={k}><dt>{fieldName(g, k, x, vault.kind)}</dt><dd><button title="点击修改">{x}</button><Cite list={cite(g, k)} /></dd></div>)}</dl></div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
+    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><dl className="kv one">{inOrder(g).map(([k, x]) => <div key={k}><dt>{fieldName(g, k, x, vault.kind)}</dt><dd><Src list={cite(g, k)}><button>{x}</button></Src></dd></div>)}</dl></div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
   )
   if (!open) return (
-    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><b>{list ? runs(g, list, title, cite).map((r, i) => <span key={i}><button title="点击修改">{r.text}</button><Cite list={r.by} /></span>) : <><button title="点击修改">{title}</button>{!body.some((k) => g.parts?.[k]) && <Cite list={cite(g)} />}</>}</b>{when && <time>{when}</time>}{sub && <span>{sub}</span>}{other && <span className="alt clip" title={other}><em>{hasCjk(other) ? '中' : 'EN'}</em>{other}</span>}{body.map((k) => <Body key={k} g={g} k={k} text={f[k]} cite={cite} />)}</div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
+    <div className={`slip ${pending.length ? 'new' : ''}`} data-g={g.id}><div className="entry" onClick={() => setOpen(true)}><b>{list ? runs(g, list, title, cite).map((r, i) => <Src key={i} list={r.by}><button>{r.text}</button></Src>) : <Src list={cite(g)}><button>{title}</button></Src>}</b>{when && <time>{when}</time>}{sub && <Src list={cite(g)}><span className="sub">{sub}</span></Src>}{other && <span className="alt clip" title={other}><em>{hasCjk(other) ? '中' : 'EN'}</em>{other}</span>}{body.map((k) => <Body key={k} g={g} k={k} text={f[k]} cite={cite} />)}</div>{pending.length > 0 && <span className="was"><small>{pending[0].kind === 'add' ? '新增' : `改了 ${pending.length} 处`}</small><Mark vault={vault} changes={pending} name={title} /></span>}</div>
   )
   // 名称和分区标题一样时不重复显示
   const shown = inOrder(g).filter(([k, x]) => !(k === 'title' && x === sectionTitle(vault, g)))
   return (
     <div className="entry open" ref={box} data-g={g.id}>
-      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><Name g={g} k={k} x={x} kind={vault.kind} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) renameField(v, y, k, n) })} /><dd><Text label={fieldName(g, k, x)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) setField(y, k, n) })} /><Cite list={cite(g, k)} /></dd></div>)}</dl>
+      <dl className="kv one">{shown.map(([k, x]) => <div key={k} data-k={k}><Name g={g} k={k} x={x} kind={vault.kind} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) renameField(v, y, k, n) })} /><dd><Src list={cite(g, k)}><Text label={fieldName(g, k, x)} value={x} save={(n) => void updateVault(vault.id, (v) => { const y = v.groups.find((z) => z.id === g.id); if (y) setField(y, k, n) })} /></Src></dd></div>)}</dl>
       <div className="row"><span className="grow" /><button className="link danger" onClick={async () => { if (await sure({ title: `删除「${title.slice(0, 40)}」？`, body: '删除后不能恢复。', action: '删除' })) await updateVault(vault.id, (v) => { v.groups = v.groups.filter((x) => x.id !== g.id) }) }}>删除这条</button></div>
     </div>
   )
@@ -307,22 +303,25 @@ function Connectors({ vault, sources, connect, setTidying }: { vault: Vault; sou
   const on = (id: string) => work.some((j) => j.id === id)
   return (
     <>
-      <form className="add" onSubmit={(e) => { e.preventDefault(); add(url, token.trim()) }}>
-        <label><span>地址</span><input className="input" required value={url} onChange={(e) => setUrl(e.target.value)} placeholder="网页或 MCP 地址" /></label>
-        <label><span>访问令牌</span><input className="input" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} /></label>
-        <div className="field"><span>更新</span><Every value={every} set={setEvery} /></div>
+      <form className="hook" onSubmit={(e) => { e.preventDefault(); add(url, token.trim()) }}>
+        <Icon n="plug" />
+        <input required aria-label="地址" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="网页或 MCP 地址" />
+        <input type="password" autoComplete="off" aria-label="访问令牌" value={token} onChange={(e) => setToken(e.target.value)} placeholder="访问令牌，可不填" />
+        <Every value={every} set={setEvery} />
         <button className="btn main" disabled={on(`link:${url}`)}>连接</button>
       </form>
-      <ul className="list">{sources.map((s) => { const busy = on(`conn:${s.id}`); return (
-        <li key={s.id} className="conn"><Icon n={s.kind === 'web' ? 'globe' : 'plug'} />
-          <div className="grow"><b className="clip">{s.name}</b><p className="dim small clip" title={s.url}>{s.url}</p>
-            <p className={`small clip ${s.trouble ? 'bad' : 'dim'}`} title={s.trouble}>{s.offline ? '还没有授权' : s.trouble ? `上次更新失败：${s.trouble}` : `${s.kind === 'web' ? '网页，只读' : writable(s) ? '可读，可写入' : '只读'}，${s.news ? '有新内容还没整理' : s.at ? `${day(s.at)}整理过` : '还没有整理过'}`}</p>
-          </div>
-          <div className="conn-do">
-            <div>{s.offline ? <button className="link" disabled={busy} onClick={() => again(s)}>重新连接</button> : <><button className="link" disabled={busy} onClick={() => setTidying(s.id)}>现在整理</button>{(s.kind === 'mcp' || s.signedIn) && <button className="link quiet" disabled={busy} title="换账号，或改成可以写入" onClick={() => again(s)}>重新授权</button>}</>}</div>
-            <div>{s.kind === 'mcp' && <button className="icon" title="看目录" aria-label={`${s.name} 的目录`} onClick={() => setOutline(s)}><Icon n="list" /></button>}<button className="icon" title={s.seen ? `立即更新，上次是${day(s.seen)}` : '立即更新'} aria-label={`更新 ${s.name}`} disabled={busy || s.offline} onClick={() => update(s)}><Icon n="again" /></button><Every value={everyOf(s)} set={(n) => void patchSource(s.id, { every: n })} name={s.name} />
-              <button className="icon danger" title="移除" aria-label={`移除 ${s.name}`} onClick={async () => { if (await sure({ title: `移除「${s.name}」？`, body: '保存的授权和目录会删掉，已经整理出的资料会保留。', action: '移除' })) await removeSource(s.id) }}><Icon n="trash" /></button></div>
-          </div></li>
+      <ul className="conns">{sources.map((s) => { const busy = on(`conn:${s.id}`); return (
+        <li key={s.id}><span className="conn-i"><Icon n={s.kind === 'web' ? 'globe' : 'plug'} /></span>
+          <div className="grow"><b className="clip">{s.name}</b><p className={`small clip ${s.trouble ? 'bad' : 'dim'}`} title={s.trouble ?? s.url}>{[s.url.replace(/^https?:\/\/|\/$/g, ''), s.offline ? '还没有授权' : s.trouble ? `上次更新失败：${s.trouble}` : s.news ? '有新内容还没整理' : s.at ? `${day(s.at)}整理过` : '', s.offline || writable(s) ? '' : '只读'].filter(Boolean).join('，')}</p></div>
+          <Every value={everyOf(s)} set={(n) => void patchSource(s.id, { every: n })} name={s.name} />
+          <button className="icon" title={s.seen ? `立即更新，上次是${day(s.seen)}` : '立即更新'} aria-label={`更新 ${s.name}`} disabled={busy || s.offline} onClick={() => update(s)}><Icon n="again" /></button>
+          <Pop className="menu" label={`${s.name} 的更多操作`} button={<span className="icon"><Icon n="more" /></span>}>{(close) => <>
+            {s.kind === 'mcp' && <button type="button" onClick={() => { close(); setOutline(s) }}><Icon n="list" />看目录</button>}
+            {!s.offline && (s.kind === 'mcp' || s.signedIn) && <button type="button" disabled={busy} title="换账号，或改成可以写入" onClick={() => { close(); again(s) }}><Icon n="plug" />重新授权</button>}
+            <button type="button" className="bad" onClick={async () => { close(); if (await sure({ title: `移除「${s.name}」？`, body: '保存的授权和目录会删掉，已经整理出的资料会保留。', action: '移除' })) await removeSource(s.id) }}><Icon n="trash" />移除</button>
+          </>}</Pop>
+          {s.offline ? <button className="btn" disabled={busy} onClick={() => again(s)}>重新连接</button> : <button className={`btn ${s.news ? 'main' : ''}`} disabled={busy} aria-label={`整理 ${s.name}`} onClick={() => setTidying(s.id)}>整理</button>}
+        </li>
       ) })}</ul>
       {outline && <Outline s={outline} close={() => setOutline(undefined)} />}
     </>
@@ -336,8 +335,8 @@ function Tidy({ s, ready, go, close }: { s: Source; ready: boolean; go: (note: s
   const [v, set] = useState('')
   return (
     <Modal title={`整理 ${s.name}`} close={close}>
-      <form className="form" onSubmit={(e) => { e.preventDefault(); if (ready) go(v.trim()) }}>
-        <label><span>备注</span><textarea className="input area" rows={3} autoFocus value={v} onChange={(e) => set(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form!.requestSubmit() } }} /></label>
+      <form className="write ask-tidy" onSubmit={(e) => { e.preventDefault(); if (ready) go(v.trim()) }}>
+        <textarea aria-label="备注" placeholder="备注" autoFocus value={v} onChange={(e) => set(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form!.requestSubmit() } }} />
         <div className="row"><ModelPicker /><span className="grow" /><button className="btn main" disabled={!ready}>开始整理</button></div>
       </form>
     </Modal>

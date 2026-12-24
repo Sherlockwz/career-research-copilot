@@ -162,6 +162,15 @@ export const changeEdits = (fn: (all: Edit[]) => Edit[]): Promise<void> =>
 
 /** 一次只能填一条的网页：正在填哪一条，后面还有哪几条。换了页面也接得上 */
 export interface Queue { vaultId: string; host: string; type: GroupType; now?: string; left: string[]; /** 点「添加」之前，这一页上已经有的字段 */ load?: PageInfo['load']; old?: string[]; /** 刚点过「添加」的时间，新页面据此接着填 */ go?: number; at: number }
+/** 一次只能填一条的网页上，这一趟已经填过哪几条、用户没有勾哪几条。下一次默认不再勾它们 */
+export interface Done { vaultId: string; host: string; did: string[]; skip: string[]; at: number }
+const doneKey = (tabId: number) => `done:${tabId}`
+export async function getDone(tabId: number, vaultId: string, host: string): Promise<Done> {
+  const d = (await chrome.storage.session.get(doneKey(tabId)))[doneKey(tabId)] as Done | undefined
+  return d && d.vaultId === vaultId && d.host === host && Date.now() - d.at < 3 * 3600_000 ? d : { vaultId, host, did: [], skip: [], at: 0 }
+}
+export async function setDone(tabId: number, d: Done): Promise<void> { await chrome.storage.session.set({ [doneKey(tabId)]: { ...d, at: Date.now() } }) }
+
 const queueKey = (tabId: number) => `queue:${tabId}`
 export async function getQueue(tabId: number): Promise<Queue | null> {
   const q = (await chrome.storage.session.get(queueKey(tabId)))[queueKey(tabId)] as Queue | undefined

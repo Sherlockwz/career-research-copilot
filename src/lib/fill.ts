@@ -4,11 +4,11 @@ import { askFill, askLookup, askTranslate, shortTitles } from './ai.ts'
 import { docsOf, getDoc, keepWords, listVaults, toBase64, updateVault } from './db.ts'
 import { fieldLang, hasCjk, needsZh, pageLang } from './lang.ts'
 import { judge, keepTo, SURE } from './judge.ts'
-import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
+import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, tidySections, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
 import * as page from './page.ts'
 import { refreshDue } from './refresh.ts'
 import { gather, named } from './sources.ts'
-import { addFillStat, addZh, changeEdits, getModels, getQueue, getZh, modelReady, remember, setQueue, siteMemory, sourcesOf, type Queue } from './store.ts'
+import { addFillStat, addZh, changeEdits, getDone, getModels, setDone, getQueue, getZh, modelReady, remember, setQueue, siteMemory, sourcesOf, type Queue } from './store.ts'
 import { canonicalKey, examOf, QUALIFIED, sectionType, TYPE_LABEL } from './concepts.ts'
 import { norm } from './text.ts'
 import { ask, track } from './review.ts'
@@ -31,6 +31,9 @@ export interface Preview {
   queue: Queue | null
   /** 眼前的表单就是为 queue.now 打开的 */
   alone: boolean
+  /** 这一趟已经填过的，和用户没有勾的 */
+  done: Set<string>
+  skip: Set<string>
   /** 已经写在页面上的那几条 */
   onPage: Set<string>
   /** 网页要求从最早的开始填 */
@@ -50,7 +53,7 @@ const EARLY = /(start|begin)\w* (with|from) .{0,24}(bachelor|earliest|first|lowe
 export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []): Promise<Preview> {
   const got = await page.scan(tabId)
   const { info } = got
-  let { fields } = got
+  let fields = tidySections(got.fields)
   const adders = got.adders.filter((a) => !a.loose)
   const loose = got.adders.filter((a) => a.loose)
   // 上一位资料填的内容视同空白，切换后可以直接改填
@@ -60,6 +63,8 @@ export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []
   const memory = await siteMemory(vault.id, info.host)
   const rev = revOf(vault, (await sourcesOf(vault.id)).map((s) => s.id))
   const match = (fs: PageField[], pick: Chosen[]) => matchFields(others ? fs.map((f) => (f.ours ? { ...f, value: '' } : f)) : fs, vault, memory, rev, info.rules, adders, pick)
+  const past = await getDone(tabId, vault.id, info.host)
+  const over = new Set([...past.did, ...past.skip])
   const q = await getQueue(tabId)
   const queue = q?.vaultId === vault.id && q.host === info.host ? q : null
   let alone = false
@@ -76,7 +81,9 @@ export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []
     const mine = fresh.filter((f) => got.block.has(f.id)).length
     if (mine && mine >= fresh.filter((f) => got.names.has(f.id) && !got.block.has(f.id)).length) { fields = here; m = got; alone = true }
   }
-  m ??= match(fields, chosen)
+  // 要一条一条加的，填过的不再排进来
+  const next = adders.filter((a, i, all) => !chosen.some((c) => c.type === a.type) && all.findIndex((x) => x.type === a.type) === i).flatMap((a): Chosen[] => { const gs = groupsOf(vault, a.type); return gs.some((g) => over.has(g.id)) ? [{ type: a.type, ids: gs.filter((g) => !over.has(g.id)).map((g) => g.id) }] : [] })
+  m ??= match(fields, [...chosen, ...next])
   // 网页自动带出来的值不算填好；停在第一项的下拉框，资料里有才去改
   const known = new Set(m.plans.map((p) => p.fieldId))
   const open = fields.filter((f) => !f.value.trim() || (others && f.ours) || f.auto === 'linked' || (f.auto === 'first' && known.has(f.id)))
@@ -94,7 +101,7 @@ export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []
     return ids.length > gaps ? [{ type, room: gaps, ids, blank }] : []
   })
   return {
-    info, fields, open, docs, files, adders, loose, queue, alone, names, which,
+    info, fields, open, docs, files, adders, loose, queue, alone, names, which, done: new Set(past.did), skip: new Set(past.skip),
     onPage: new Set(all.length ? vault.groups.filter((g) => all.some((a) => written(vault, g, a.text))).map((g) => g.id) : []),
     early: all.length > 0 && !fields.length && EARLY.test(await page.pageText(tabId, 4000)),
     match: { ...m, plans: m.plans.filter((p) => blank.has(p.fieldId)), unresolved: m.unresolved.filter((f) => blank.has(f.id)), missing: m.missing.filter((x) => blank.has(x.field.id)), foreign: m.foreign.filter((x) => blank.has(x.field.id)), unsure: m.unsure.filter((x) => blank.has(x.field.id)) },
@@ -450,7 +457,20 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
   const sigs = signatures(first.fields)
   const found = [...plans.values()].filter((p) => p.by === 'mcp' && keep.has(p.fieldId) && results.get(p.fieldId)?.outcome !== 'empty')
   const saved = found.length ? await saveEdits(vault.id, found.map((p): Edit => { const f = results.get(p.fieldId)!.field; return { host: first.info.host, sig: sigs.get(f.id)!, label: nameOf(f, stepNames(first.fields)), long: false, value: p.value!, ref: p.ref, vaultId: vault.id } }), { kind: 'conn', name: sources.map((s) => s.name).join('、').slice(0, 40), at: Date.now() }) : []
+  // 一次只填一条的表单：记下填过的是哪一条
+  const once = [...(pre.alone ? [pre.queue!.now!] : []), ...mine.filter((c) => first.which.some((w) => w.type === c.type) || first.match.forms.has(c.type)).flatMap((c) => c.ids)]
+  if (once.length && [...results.values()].some((r) => r.outcome === 'filled' || r.value)) await done(tabId, vault.id, pre.info.host, once)
   return { info: pre.info, results: [...results.values()], docs: pre.docs, warning, saved, more }
+}
+/** 记下这几条填过了；back 是撤掉、不算填过的 */
+export async function done(tabId: number, vaultId: string, host: string, did: string[], back: string[] = []): Promise<void> {
+  const d = await getDone(tabId, vaultId, host)
+  await setDone(tabId, { ...d, did: [...new Set([...d.did.filter((x) => !back.includes(x)), ...did])] })
+}
+/** 用户在「添加」里勾了哪几条、没勾哪几条 */
+export async function picked(tabId: number, vaultId: string, host: string, on: string[], off: string[]): Promise<void> {
+  const d = await getDone(tabId, vaultId, host)
+  await setDone(tabId, { ...d, did: d.did.filter((x) => !on.includes(x)), skip: [...new Set([...d.skip.filter((x) => !on.includes(x)), ...off.filter((x) => !d.did.includes(x))])] })
 }
 /** 用户从选项里挑了一个：填进页面，记住对应关系；资料里没有的，列为可以存进资料的内容 */
 export async function choose(tabId: number, vault: Vault, pre: Preview, field: PageField, c: Choice): Promise<string | null> {

@@ -1,4 +1,5 @@
 // 在任意网页上找出可填写的控件，并推断它们的标签与所属区块
+import { mark } from '../lib/pics.ts'
 import type { FieldKind, GroupType, PageField } from '../lib/types.ts'
 import { QUALIFIED, sectionType } from '../lib/concepts.ts'
 import { LANG_RULE } from '../lib/lang.ts'
@@ -556,7 +557,7 @@ export function mainText(limit: number): string {
 /** 整理页面用：保留标题、列表、表格、代码和链接的层次，去掉导航与控件 */
 const mainRoot = () => ([document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]).find((r) => r.innerText.trim().length > 200) ?? document.body
 /** 正文里值得留下的图片：够大，不是图标、头像、广告条 */
-export function pageImages(): { src: string; alt: string; w: number; h: number; big: boolean }[] {
+export function pageImages(): { src: string; alt: string; w: number; h: number; main: boolean }[] {
   const seen = new Set<string>()
   const root = mainRoot()
   const out = [...root.querySelectorAll('img')].flatMap((el) => {
@@ -566,11 +567,16 @@ export function pageImages(): { src: string; alt: string; w: number; h: number; 
     if (!/^(https?:|data:image|blob:)/.test(src) || seen.has(src) || w < 160 || h < 100 || r.width < 90 || r.height < 60 || w / h > 6 || h / w > 6) return []
     if (el.closest('nav,header,footer,aside,[role=banner],[role=navigation],button') || /avatar|logo|icon|sprite|emoji|banner|qrcode|\bad[s_-]?\b|头像/i.test(`${el.className} ${el.id} ${el.alt} ${src.startsWith('data:') ? '' : new URL(src).pathname}`)) return []
     seen.add(src)
-    return [{ src, alt: squash(el.alt || el.closest('figure')?.querySelector('figcaption')?.textContent || '').slice(0, 60), w, h, big: r.width >= 280 && r.height >= 150 }]
+    const alt = squash(el.closest('figure')?.querySelector('figcaption')?.textContent || el.alt || '').slice(0, 60)
+    // 点了去别的页面的多半是推荐；没有说明、又不在文章里的多半是装饰
+    const link = el.closest('a')?.href
+    const away = !!link && link !== src && !/\.(png|jpe?g|gif|webp|svg)([?#]|$)/i.test(link)
+    return [{ src, alt, w, h, main: r.width >= 280 && r.height >= 150 && !away && (!!alt || !!el.closest('figure,article')) }]
   })
   return out.slice(0, 24)
 }
-export function pageMarkdown(limit: number): string {
+/** pics 是要标出位置的图片地址，按顺序编号 */
+export function pageMarkdown(limit: number, pics: string[] = []): string {
   const root = mainRoot()
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'svg', 'NAV', 'FOOTER', 'ASIDE', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME', 'DIALOG'])
   const walk = (n: Node, depth = 0): string => {
@@ -579,7 +585,7 @@ export function pageMarkdown(limit: number): string {
     const tag = n.tagName
     if (tag === 'PRE') return `\n\`\`\`\n${n.innerText.trim()}\n\`\`\`\n`
     if (tag === 'BR') return '\n'
-    if (tag === 'IMG') return ''
+    if (tag === 'IMG') { const el = n as HTMLImageElement; const i = pics.indexOf(el.currentSrc || el.src); return i < 0 ? '' : `\n${mark(i + 1, el.closest('figure')?.querySelector('figcaption')?.textContent || el.alt)}\n` }
     if (tag === 'TABLE') {
       const rows = [...(n as HTMLTableElement).rows].map((r) => [...r.cells].map((c) => squash(c.innerText).replace(/\|/g, '/')))
       return rows.length ? `\n${rows.map((r, i) => `| ${r.join(' | ')} |${i === 0 ? `\n|${r.map(() => ' --- |').join('')}` : ''}`).join('\n')}\n` : ''

@@ -229,6 +229,20 @@ export const COUSIN: Partial<Record<GroupType, GroupType>> = { work: 'internship
 const ORDER = /第?[\d一二三四五六七八九十]+[段份个]?|首个|上一|前一|上份|最近|current|previous|former|latest|first|second|third|last/g
 type Blocks = Map<GroupType, { value: string; ours: boolean }[]>
 
+const PAPER = /期刊|刊物|刊名|会议名|作者|\bdoi\b|影响因子|收录|卷号?$|期号|论文|\bissn\b|journal|\bauthors?\b|authorship|impact factor|conference (name|title)|publication|publisher|citation/i
+const NOT_PAPER = /学校|院校|学院|公司|单位名|雇主|\bschool\b|university|college|employer|company|导师|立项|经费|funding|budget|principal investigator/i
+/** 区块标题写的是「科研项目」「研究成果」，里面填的却是期刊、作者，那就是论文，不能存到项目经历里 */
+export function tidySections(fields: PageField[]): PageField[] {
+  const to = new Map<string, string>()
+  for (const [section, all] of Map.groupBy(fields, (f) => f.section)) {
+    const t = sectionType(section)
+    if (t && !['project', 'research', 'work', 'award', 'publication'].includes(t)) continue
+    const own = [...new Set(all.map((f) => f.label))]
+    if (t === 'publication' || own.length > 30 || own.filter((l) => PAPER.test(l)).length < 2 || own.some((l) => NOT_PAPER.test(l))) continue
+    to.set(section, `论文${to.size ? ` ${to.size + 1}` : ''}`)
+  }
+  return to.size ? fields.map((f) => (to.has(f.section) ? { ...f, section: to.get(f.section)! } : f)) : fields
+}
 export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string, rules: string[] = [], adders: Adder[] = [], chosen: Chosen[] = []): MatchResult {
   // 先看页面上已经填着的是哪几条，剩下的空段再按顺序往下排
   const blocks: Blocks = new Map()
@@ -383,9 +397,12 @@ function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: s
     const known = memory[sigs.get(f.id)!]
     const sect = org ? null : sectionType(f.section)
     // 记得的是哪一项；页面上能填好几段时，第几段要现看，不能总用上次那一条
-    const told = known?.ref?.match(/^(\w+)\.\d+\.(.+)$/)
+    // 以前错记到另一类里的（论文的一项记成了项目经历）不算数
+    const old = known?.ref?.match(/^(\w+)\.\d+\.(.+)$/)
+    const told = old && sect && sect !== 'basic' && IDENT[sect] && old[1] !== sect && COUSIN[sect] !== old[1] && IDENT[old[1] as GroupType] ? null : old
+    const wrong = !!old && !told
     let many = told && IDENT[told[1] as GroupType] && ((sect && sect !== 'basic') || chosen.length > 0 || adders.some((a) => a.type === told[1])) ? { type: told[1] as GroupType, key: told[2] } : null
-    if (known?.ref && !many) {
+    if (known?.ref && !many && !wrong) {
       const type = known.ref.split('.')[0] as GroupType
       if (type !== 'basic') lastType = type
       const [, , at, key] = known.ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/) ?? []
