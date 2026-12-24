@@ -25,10 +25,12 @@ export async function decide(vault: Vault, ids: string[], ok: boolean) {
 
 interface Q { id: string; q: string; from: string; options: string[]; multi?: boolean; about?: string; write: boolean; doc?: Doc; ask?: Ask }
 const SKIP = '跳过这个问题'
+/** 按选项直接处理，不用模型 */
+const local = (a: Ask) => !!(a.fix || a.hold || a.join || a.move || a.name)
 export const useJobs = () => useSyncExternalStore(onJobs, jobs)
-interface Props { vault: Vault; docs: Doc[]; sources: Source[]; ready: boolean; parse: (d: Doc) => void; onTidy: (id: string) => void; onJump: (group: string, key?: string) => void; connect: (address: string, token: string) => Promise<boolean> }
+interface Props { vault: Vault; docs: Doc[]; sources: Source[]; ready: boolean; parse: (d: Doc) => void; onTidy: (id: string) => void; onJump: (group: string, key?: string) => void; link: (address: string, token: string, note: string) => Promise<boolean> }
 
-export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, connect }: Props) {
+export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link }: Props) {
   const [text, setText] = useState('')
   const [over, setOver] = useState(false)
   const [answers, setAnswers] = useState<Record<string, Omit<Answer, 'id'>>>({})
@@ -67,8 +69,11 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, conne
     if (!t && !staged.length) return
     const back = (ok: boolean) => { if (!ok) setText((x) => { if (x) return x; later.set(t); return t }) }
     if (staged.length) { type(''); return void confirmDocs(staged.map((d) => d.id), t).catch((e) => { back(false); toast({ bad: true, text: msg(e) }) }) }
-    const link = t.match(/^((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]\S*)?|https?:\/\/\S+)(?:\s+(\S{8,}))?$/)
-    if (link) { type(''); return void connect(link[1], link[2] ?? '').then(back) }
+    const url = t.match(/^((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]\S*)?|https?:\/\/\S+)(?:\s+([\s\S]+))?$/)
+    // 网址后面跟着一串密钥的是访问令牌，跟着话的是备注
+    const more = url?.[2]?.trim() ?? ''
+    const key = /^[\w.~+/=-]{16,}$/.test(more)
+    if (url && (!more || key || /^https?:/i.test(t))) { type(''); return void link(url[1], key ? more : '', key ? '' : more).then(back) }
     if (!ready) return toast({ bad: true, text: '先选一个模型' })
     type('')
     if (t.length > 400) return void (async () => {
@@ -90,10 +95,10 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, conne
         if (a.picks[0] === 0) await acceptHeld(c.doc.id)
         else if (a.picks[0] === 1) { const v = await moveHeld(c.doc.id); if (v) toast({ text: `已放到「${v.name}」名下`, action: { label: '去看看', run: () => setActiveVault(v.id) } }) }
         else await refuseHeld(c.doc.id)
-      } else if (!c.ask!.fix && !c.ask!.hold && a.picks.some((i) => c.options[i] === SKIP)) await updateVault(vault.id, (v) => { v.asks = v.asks?.filter((x) => x.id !== c.id) })
+      } else if (!local(c.ask!) && a.picks.some((i) => c.options[i] === SKIP)) await updateVault(vault.id, (v) => { v.asks = v.asks?.filter((x) => x.id !== c.id) })
       else asks.push({ id: c.id, ...a })
     }
-    const open = asks.some((a) => { const q = vault.asks?.find((x) => x.id === a.id); return q && !q.fix && !q.hold })
+    const open = asks.some((a) => { const q = vault.asks?.find((x) => x.id === a.id); return q && (!local(q) || (q.move && !a.picks.length)) })
     if (open && !ready) throw new Error('先选一个模型，回答要交给它更新资料')
     const r = asks.length ? await answerAsks(vault.id, asks, look('', h), h.signal) : null
     setAnswers((x) => Object.fromEntries(Object.entries(x).filter(([id]) => !filled.some((c) => c.id === id))))
@@ -131,7 +136,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, conne
                 {(t.doc || job || t.asks.length > 0 || t.blocks.length > 0) && <div className="reply">
                   <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} />
                   {t.asks.map((c) => <Question key={c.id} c={c} off={busy} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />)}
-                  {t.asks.length > 0 && <footer><button className="btn main slim" disabled={!filled.length || busy} onClick={() => send(t, filled)}>提交回答{t.asks.length > 1 ? ` ${filled.length}/${t.asks.length}` : ''}</button></footer>}
+                  {t.asks.length > 0 && <button className="btn main reply-go" disabled={!filled.length || busy} onClick={() => send(t, filled)}><span>提交回答</span>{t.asks.length > 1 && <small>{filled.length} / {t.asks.length}</small>}<Icon n="up" /></button>}
                   {t.blocks.length > 0 && <div className="diffs">{t.blocks.map((b) => <Diff key={b.id} b={b} vault={vault} jump={onJump} />)}
                     {t.blocks.length > 1 && <footer><span className="grow dim small">{ids.length} 处改动</span><button className="link danger" onClick={() => void decide(vault, ids, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, ids, true)}>接受</button></footer>}</div>}
                 </div>}
@@ -160,7 +165,7 @@ function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
   const by = new Map<string, Turn>()
   const at = (f: From): Turn => {
     const id = f.kind === 'say' ? `say:${f.at}` : `${f.kind}:${f.id ?? f.name}`
-    const t = by.get(id) ?? { id, name: f.name, icon: f.kind === 'doc' ? 'file' : f.kind === 'conn' ? 'plug' : f.kind === 'page' ? 'globe' : 'user', at: f.at, asks: [], blocks: [] }
+    const t = by.get(id) ?? { id, name: f.name, icon: f.kind === 'doc' ? 'file' : f.kind === 'conn' ? (f.url ? 'globe' : 'plug') : f.kind === 'page' ? 'globe' : 'user', at: f.at, asks: [], blocks: [] }
     by.set(id, t)
     return t
   }
@@ -171,7 +176,7 @@ function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
     if (QUEUED.includes(d.status)) t.doc = d
     if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${owner(vault).name}」。怎么处理？`, options: ['是同一个，存进来', `放到「${other}」名下`, '内容不要'] })
   }
-  for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: a.fix || a.hold ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold })
+  for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: local(a) ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold && !a.join })
   for (const b of blocks(vault)) at(b.from).blocks.push(b)
   for (const j of work) if (j.vaultId === vault.id) {
     const t = by.get(j.id) ?? { id: j.id, name: j.name, icon: j.icon, at: j.at, asks: [], blocks: [] }

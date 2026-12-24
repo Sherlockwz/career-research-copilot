@@ -6,11 +6,11 @@ import { addFiles } from './ingest.ts'
 import type { Hand } from './jobs.ts'
 import { docCategory } from './match.ts'
 import { attachmentLinks, buildIndex, columnsOf, connect, idIn, readBody, urlOf, use, download, login, NeedsLogin, pathOf, read, refreshTools, search, writePage, type McpHit } from './mcp.ts'
-import { fitRow, keepMedia } from './note.ts'
+import { fitRow, JOIN, keepMedia, mayChange } from './note.ts'
 import { pageMarkdown } from './page.ts'
 import { BROAD } from './refresh.ts'
 import { absorbInto } from './review.ts'
-import { getIndex, getModels, modelReady, patchSource, saveIndex, saveSource } from './store.ts'
+import { getIndex, getModels, modelReady, patchSource, saveIndex, saveSource, sourcesOf } from './store.ts'
 import { norm } from './text.ts'
 import { basicOf, identify, nameMismatch, owner, uid } from './vault.ts'
 import { fetchPage, signIn } from './web.ts'
@@ -27,7 +27,19 @@ export async function addSource(vaultId: string, address: string, token: string,
   await patchSource(s.id, p)
   return { ...s, ...p }
 }
-async function attach(vaultId: string, address: string, token: string, step: (s: string) => void): Promise<Source> {
+/** 只读一次的网址：是 MCP 服务就照常接入；网页读出来先不存，整理完再问要不要加进连接器 */
+export async function openLink(vaultId: string, address: string, token: string, step: (s: string) => void): Promise<{ s: Source; saved: boolean }> {
+  const url = normalizeUrl(address)
+  const had = (await sourcesOf(vaultId)).find((x) => x.kind === 'web' && same(x.url, url))
+  const s = await attach(vaultId, address, token, step, false)
+  if (s.kind === 'mcp') { await patchSource(s.id, { every: -1, seen: Date.now(), tried: Date.now() }); return { s, saved: true } }
+  if (!had) return { s, saved: false }
+  const p = { text: s.text, seen: Date.now(), tried: Date.now(), trouble: undefined }
+  await patchSource(had.id, p)
+  return { s: { ...had, ...p }, saved: true }
+}
+const same = (a: string, b: string) => a.replace(/[/#]+$/, '') === b.replace(/[/#]+$/, '')
+async function attach(vaultId: string, address: string, token: string, step: (s: string) => void, save = true): Promise<Source> {
   const u = new URL(normalizeUrl(address))
   const mcp = async (url: string): Promise<Source> => {
     try { return await connect(vaultId, nameOf(new URL(url)), url, token) } catch (e) {
@@ -53,7 +65,7 @@ async function attach(vaultId: string, address: string, token: string, step: (s:
     return signIn(u.href)
   })
   const s: Source = { id: uid(), vaultId, kind: 'web', name: page.title || nameOf(u), url: u.href, ...(signedIn ? { signedIn } : {}), text: page.text, token: '', searchTool: '', searchArg: '', readTool: '', readArg: '', tools: [] }
-  await saveSource(s)
+  if (save) await saveSource(s)
   return s
 }
 
@@ -147,7 +159,7 @@ export async function gather(sources: Source[], queries: string[], room = 500): 
 const TOPICS = { person: ['简历', '个人信息', '教育经历', '实习 工作', '项目', '获奖 证书', 'resume'], org: ['公司简介', '营业执照', '产品', '资质', '开户 税号'] }
 
 /** 按用户说明，把连接器里的相关内容整理进资料。先看目录挑页面，只读挑中的 */
-export async function absorbSource(vault: Vault, s: Source, note: string, { step, signal }: Hand): Promise<string> {
+export async function absorbSource(vault: Vault, s: Source, note: string, { step, signal }: Hand, /** 还没加进连接器 */ loose = false): Promise<string> {
   let text = s.text ?? ''
   const files: File[] = []
   const notes: Record<string, string> = {}
@@ -182,7 +194,7 @@ export async function absorbSource(vault: Vault, s: Source, note: string, { step
   let other: string | null = null
   let made = 0
   let asked = 0
-  const from: From = { kind: 'conn', id: s.id, name: s.name, at: Date.now() }
+  const from: From = { kind: 'conn', id: s.id, name: s.name, at: Date.now(), ...(s.kind === 'web' ? { url: s.url } : {}) }
   const taken = (await listVaults()).filter((v) => v.id !== vault.id).map((v) => v.name)
   await updateVault(vault.id, (v) => {
     const n = v.asks?.length ?? 0
@@ -190,8 +202,9 @@ export async function absorbSource(vault: Vault, s: Source, note: string, { step
     if (other) v.asks = [...(v.asks ?? []), { id: uid(), from, at: Date.now(), q: `「${s.name}」里写的主人是「${other}」，现有资料是「${basicOf(v).name}」，要存进来吗？`, options: ['是同一个，存进来', '不存'], hold: ex }]
     else { identify(v, ex.groups.find((g) => g.type === 'basic')?.fields.name, ex.kind, taken); made = absorbInto(v, ex, from).length }
     asked = (v.asks?.length ?? 0) - n
+    if (loose && !other && mayChange(s.url) && !v.asks?.some((a) => a.join && same(a.join.url, s.url))) v.asks = [...(v.asks ?? []), { id: uid(), from, at: Date.now(), q: '这个网页以后可能会更新，要加进连接器吗？', options: JOIN.map(([t]) => t), join: { ...s, at: Date.now() } }]
   })
-  await patchSource(s.id, { at: Date.now(), news: undefined })
+  if (!loose) await patchSource(s.id, { at: Date.now(), news: undefined })
   // 附件不自动解析，放到待处理里由用户决定
   const got = files.length ? (await addFiles(vault.id, files)).ids.length : 0
   // 改动和提问自己会显示出来，这里只说看不到的

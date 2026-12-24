@@ -21,7 +21,7 @@ src/lib/judge.ts           ★ 模型的答案能不能直接填（纯函数）
 src/lib/lang.ts            页面与字段的语言，姓名拆分，中文换英文
 src/lib/ai.ts              全部提示词
 src/lib/llm.ts             两种协议、参数兼容、用量记录
-src/lib/sources.ts         连接器：接入、查找、整理进资料、把网页写进去（网页与 MCP）
+src/lib/sources.ts         连接器：接入、只读一次的网址（openLink，整理后用 Ask.join 问要不要加入）、查找、整理进资料、把网页写进去（网页与 MCP）
 src/lib/note.ts            写进数据库的列、合并后补回附件（纯函数）
 src/lib/jobs.ts            正在进行的整理：各自显示进度、各自停止
 src/lib/mcp.ts             MCP 客户端（Streamable HTTP、OAuth）、目录，认出对方有哪些写入工具（`USES`）

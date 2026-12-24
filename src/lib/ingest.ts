@@ -1,11 +1,12 @@
 // 文件入库：先保存原件，再解析合并。解析失败不影响文件保存与后续作为附件上传。
-import type { Ask, Doc, DocMeta, Extraction, From, Vault } from './types.ts'
+import type { Ask, Doc, DocMeta, Extraction, From, Source, Vault } from './types.ts'
 import { edit, extract, pairLine, remarkLine } from './ai.ts'
 import { startJob, type Hand } from './jobs.ts'
 import { createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, updateVault } from './db.ts'
 import { readDoc, sha } from './docs.ts'
 import { docCategory } from './match.ts'
-import { getModels, modelReady } from './store.ts'
+import { JOIN } from './note.ts'
+import { getModels, modelReady, saveSource } from './store.ts'
 import { absorbInto, answerText, applyTracked, ask, settle, type Answer } from './review.ts'
 import { basicOf, identify, nameMismatch, uid } from './vault.ts'
 
@@ -150,9 +151,16 @@ export async function say(vaultId: string, text: string, from: From, look: (quer
 export async function answerAsks(vaultId: string, answers: Answer[], look: (queries: string[]) => Promise<string[] | null>, signal?: AbortSignal): Promise<{ made: number; asked: number; reply: string }> {
   let rest: { ask: Ask; answer: Answer }[] = []
   const held: { ex: Extraction; from: From }[] = []
+  const join: Source[] = []
   await updateVault(vaultId, (v) => {
     for (const a of answers) {
       const q = v.asks?.find((x) => x.id === a.id)
+      if (q?.join && a.picks.length) {
+        const every = JOIN[a.picks[0]]?.[1]
+        if (every != null) join.push({ ...q.join, vaultId, every, seen: q.at, tried: q.at })
+        v.asks = v.asks!.filter((x) => x !== q)
+        continue
+      }
       if (!q?.hold || !a.picks.length) continue
       if (a.picks[0] === 0) held.push({ ex: q.hold, from: q.from })
       v.asks = v.asks!.filter((x) => x !== q)
@@ -160,6 +168,7 @@ export async function answerAsks(vaultId: string, answers: Answer[], look: (quer
     rest = settle(v, answers)
     for (const h of held) absorbInto(v, h.ex, h.from)
   })
+  for (const s of join) await saveSource(s)
   if (!rest.length) return { made: 0, asked: 0, reply: '' }
   const got = await say(vaultId, answerText(rest), rest[0].ask.from, look, '', signal)
   const done = new Set(rest.map((r) => r.ask.id))

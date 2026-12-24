@@ -9,7 +9,7 @@ import { pathOf } from '../lib/mcp.ts'
 import { EVERY, everyOf, refresh, refreshDue } from '../lib/refresh.ts'
 import { hasCjk } from '../lib/lang.ts'
 import { live } from '../lib/review.ts'
-import { absorbSource, addSource, indexSource, reconnect, writable } from '../lib/sources.ts'
+import { absorbSource, addSource, indexSource, openLink, reconnect, writable } from '../lib/sources.ts'
 import { forget, getIndex, getModels, memoryOf, modelReady, patchSource, removeSource, sourcesOf } from '../lib/store.ts'
 import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, longKeys, originOf, owner, ownTitle, renameField, renameSection, sectionTitle, setField, tidyKeys, vaultSize } from '../lib/vault.ts'
 import { norm } from '../lib/text.ts'
@@ -54,6 +54,19 @@ export function Dossier({ vault }: { vault: Vault }) {
       const n = (await indexSource(s).catch(() => null))?.items.length
       return { text: `已连接「${s.name}」${n ? `，记下了 ${n} 个页面的目录` : ''}`, tidy: s.id }
     })
+  // 在面板里给一个网址：网页读一遍整理进资料，MCP 服务照常接入
+  const link = (address: string, token: string, note: string) =>
+    startJob({ id: `link:${address}`, vaultId: id, name: address.replace(/^https?:\/\//, ''), icon: 'globe', step: '正在连接', lane: 'read', size: 2 }, async (h) => {
+      const { s, saved } = await openLink(id, address, token, h.step)
+      h.signal.throwIfAborted()
+      if (s.kind === 'mcp') {
+        h.step('正在记下里面有哪些内容')
+        const n = (await indexSource(s).catch(() => null))?.items.length
+        return { text: `已连接「${s.name}」${n ? `，记下了 ${n} 个页面的目录` : ''}`, tidy: s.id }
+      }
+      if (!ready) throw new Error('先选一个模型')
+      return absorbSource(vault, s, note, h, !saved)
+    })
   const tidy = sources.find((s) => s.id === tidying)
   return (
     <>
@@ -64,7 +77,7 @@ export function Dossier({ vault }: { vault: Vault }) {
         {tab === '资料' ? <Facts vault={vault} docs={docs} spot={spot} /> : tab === '文件' ? <Files vault={vault} docs={kept} /> : tab === '连接器' ? <Connectors vault={vault} sources={sources} connect={connect} setTidying={setTidying} /> : <Memory vault={vault} />}
         </div></div>
       </main>
-      <Dock vault={vault} docs={docs} sources={sources} ready={ready} parse={parse} onTidy={setTidying} connect={connect} onJump={(group, key) => { setTab('资料'); setSpot({ group, key, n: Date.now() }) }} />
+      <Dock vault={vault} docs={docs} sources={sources} ready={ready} parse={parse} onTidy={setTidying} link={link} onJump={(group, key) => { setTab('资料'); setSpot({ group, key, n: Date.now() }) }} />
       {tidy && <Tidy s={tidy} ready={ready} close={() => setTidying('')} go={(n) => { setTidying(''); void startJob({ id: `conn:${tidy.id}`, vaultId: id, name: tidy.name, icon: tidy.kind === 'web' ? 'globe' : 'plug', lane: 'read', size: 2 }, (h) => absorbSource(vault, tidy, n, h)) }} />}
     </>
   )
@@ -151,7 +164,7 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
       const k = `${f.kind}:${d?.id ?? f.id ?? f.name}`
       if (!nums.has(k)) nums.set(k, nums.size + 1)
       const n = nums.get(k)!
-      if (!out.has(n)) out.set(n, { n, from: f, ...(d ? { open: () => view(d, d.name) } : {}) })
+      if (!out.has(n)) out.set(n, { n, from: f, ...(d ? { open: () => view(d, d.name) } : f.url ? { open: () => void open(f.url, '_blank', 'noopener') } : {}) })
     }
     return [...out.values()]
   }

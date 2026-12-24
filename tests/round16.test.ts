@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { canonicalKey, sectionType } from '../src/lib/concepts.ts'
 import { matchFields } from '../src/lib/match.ts'
+import { mayChange } from '../src/lib/note.ts'
 import { settle } from '../src/lib/review.ts'
 import type { Extraction, Group, PageField, Vault } from '../src/lib/types.ts'
 import { applyEdits, groupTitle, mergeExtraction, moveStray, resolveRef, tidyKeys } from '../src/lib/vault.ts'
@@ -100,4 +101,9 @@ test('在网页上补填的护照有效期，存到护照下面', () => {
   const v = vault(g('b', 'basic', { name: '张晓雨' }), g('p', 'document', { title: '护照', number: 'E1' }))
   applyEdits(v, [{ host: 'x.com', sig: 's', label: 'Passport expiry date', value: '2031-07-08', long: false, vaultId: 'v', at: 1 }] as never)
   assert.equal(v.groups[1].fields.expiryDate, '2031-07-08')
+})
+
+test('只有以后会更新的网页才问要不要加进连接器', () => {
+  for (const u of ['https://xiaoyu.dev/', 'https://github.com/xiaoyu', 'https://lab.example.edu.cn/people/zhang']) assert.equal(mayChange(u), true, u)
+  for (const u of ['https://x.com/cv.pdf', 'https://arxiv.org/abs/2401.01234', 'https://doi.org/10.1/abc', 'https://news.example.com/2024/05/12/award/', 'https://mp.weixin.qq.com/s/abc']) assert.equal(mayChange(u), false, u)
 })

@@ -28,3 +28,13 @@ export function keepMedia(old: string, next: string, home = ''): string {
   const lost = [...new Set([...old.matchAll(/!?\[[^\]]*\]\(((?:\/api\/attachments\/|https?:)[^)\s]+)[^)]*\)/g)].filter((m) => m[0][0] === '!' || m[1].includes('/attachments/') || (home && m[1].startsWith(home))).filter((m) => !next.includes(m[1])).map((m) => m[0]))]
   return lost.length ? `${next}\n\n${lost.join('\n\n')}` : next
 }
+
+// ---- 只读一次的网页 ----
+/** 以后会不会更新：主页、GitHub 这类会；文件、单篇文章、论文页不会 */
+export function mayChange(url: string): boolean {
+  const u = new URL(url)
+  if (/\.(pdf|docx?|pptx?|xlsx?|txt|png|jpe?g|webp)$/i.test(u.pathname)) return false
+  if (/(^|\.)(doi\.org|mp\.weixin\.qq\.com)$/.test(u.hostname) || (/(^|\.)arxiv\.org$/.test(u.hostname) && /^\/(abs|pdf|html)\//.test(u.pathname))) return false
+  return !/\/(19|20)\d\d[/-]\d{1,2}([/-]\d{1,2})?\//.test(u.pathname)
+}
+export const JOIN: [string, number | null][] = [['加入，每次打开浏览器时检查更新', -1], ['加入，每周检查更新', 7], ['不加入', null]]

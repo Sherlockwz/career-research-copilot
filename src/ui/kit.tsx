@@ -53,7 +53,7 @@ export function Cite({ list }: { list: Origin[] }) {
     setAt({ o, style: { left: Math.max(8, Math.min(r.left - 20, innerWidth - 276)), ...(up ? { bottom: innerHeight - r.top + 4 } : { top: r.bottom + 4 }) } })
   }
   const hide = () => { clearTimeout(t.current); t.current = setTimeout(() => setAt(undefined), 160) }
-  const how = (f: From) => { const when = f.at ? `${day(f.at)}` : ''; return f.kind === 'doc' ? `${when && `${when}上传的`}文件` : f.kind === 'conn' ? `${when && `${when}从`}连接器整理` : f.kind === 'page' ? `${when && `${when}`}填写网页时存入` : '' }
+  const how = (f: From) => { const when = f.at ? `${day(f.at)}` : ''; return f.kind === 'doc' ? `${when && `${when}上传的`}文件` : f.url ? `${when && `${when}从`}网页整理` : f.kind === 'conn' ? `${when && `${when}从`}连接器整理` : f.kind === 'page' ? `${when && `${when}`}填写网页时存入` : '' }
   if (!list.length) return null
   return (
     <sup className="cites" onClick={(e) => e.stopPropagation()}>
@@ -61,7 +61,7 @@ export function Cite({ list }: { list: Origin[] }) {
       {at && <span className="cite-pop" style={at.style} role="tooltip" onPointerEnter={() => clearTimeout(t.current)} onPointerLeave={hide}>
         <b>{at.o.from.name}</b>
         <small>{how(at.o.from)}{at.o.from.kind === 'doc' && !at.o.open ? '，原件没有保留' : ''}</small>
-        {at.o.open && <button type="button" className="link" onClick={at.o.open}>打开原件</button>}
+        {at.o.open && <button type="button" className="link" onClick={at.o.open}>{at.o.from.url ? '打开网页' : '打开原件'}</button>}
       </span>}
     </sup>
   )

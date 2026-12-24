@@ -13,7 +13,7 @@ Chrome 扩展，做两件事：
 
 需要 Chrome 123 或更高版本（Edge 等同内核浏览器也可尝试）。
 
-1. 下载 **[shunshou-v1.6.0.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.6.0.zip)** 并解压。
+1. 下载 **[shunshou-v1.7.0.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.7.0.zip)** 并解压。
 2. 打开 `chrome://extensions`，开启右上角「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的那个文件夹。
 
@@ -31,7 +31,7 @@ Chrome 扩展，做两件事：
 ## 开始使用
 
 1. **连接模型**：左下角「模型」，填地址和 Key，会列出可用的模型。用的时候可以随时换；用户和模型默认都是上一次用的。
-2. **放入资料**：拖进文件，或者写一句话，例如「手机号换成 138…」。也可以粘贴网址。
+2. **放入资料**：拖进文件，或者写一句话，例如「手机号换成 138…」。也可以粘贴网址，后面可以接着写备注；内容会读一遍整理好，以后可能更新的网页会问你要不要加进连接器。
 3. **填写**：网页上有表单时，右下角会出现「填写 N 项」。点开，选用户，点「填写」。快捷键 `Alt+Shift+F`。
 
 填完分类列出，点一下就能定位。字段名以中文为主，网页上的原文写在下面：
