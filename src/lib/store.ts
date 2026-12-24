@@ -23,7 +23,7 @@ export const changeModels = (fn: (m: ModelSettings) => void) => serial(async () 
   if (!m.providers.some((p) => m.active.startsWith(`${p.id}|`))) m.active = ''
   await set('models', m)
 })
-export const modelKeys = (m: ModelSettings) => m.providers.flatMap((p) => p.models.map((x) => `${p.id}|${x}`))
+export const modelKeys = (m: ModelSettings) => m.providers.flatMap((p) => [...new Set([...(p.picked ?? []), ...p.models])].map((x) => `${p.id}|${x}`))
 /** 选用一个模型，之后默认就用它；列表里没有的（手动输入的）顺便记下 */
 export const useModel = (key: string) => changeModels((m) => {
   const p = m.providers.find((x) => key.startsWith(`${x.id}|`))

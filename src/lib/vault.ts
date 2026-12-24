@@ -97,14 +97,18 @@ export function applyEdits(v: Vault, edits: Edit[]): (string | undefined)[] {
   }
   for (const type of new Set(v.groups.map((g) => g.type))) groupsOf(v, type).forEach((g, i) => slots.set(`${type}.${i}`, g))
 
+  const seen = (g: Group | undefined, key: string, host: string) => { if (g) g.src = { ...g.src, [key]: { kind: 'page', name: host, at: Date.now() } } }
   return edits.map((e) => {
     const m = e.ref?.match(/^(\w+)\.(\d+)\.(.+)$/)
     if (m) {
-      slot(m[1] as GroupType, +m[2]).fields[m[3]] = e.value
+      const g = slot(m[1] as GroupType, +m[2])
+      g.fields[m[3]] = e.value
+      seen(g, m[3], e.host)
       return e.ref
     }
     if (e.ref) {
       writeRef(v, e.ref, e.value)
+      seen(ensureBasic(v), e.ref.slice(e.ref.indexOf('.') + 1), e.host)
       return e.ref
     }
     if (e.long) {
@@ -115,8 +119,19 @@ export function applyEdits(v: Vault, edits: Edit[]): (string | undefined)[] {
     }
     const key = canonicalKey('basic', e.label, v.kind)
     ensureBasic(v).fields[key] = e.value
+    seen(ensureBasic(v), key, e.host)
     return `basic.${key}`
   })
+}
+
+/** 这个字段的内容从哪里来 */
+export const originOf = (g: Group, key?: string): From[] =>
+  (key && g.src?.[key] ? [g.src[key]] : g.from ?? (g.source ? [{ kind: 'doc', name: g.source, at: 0 }] : []))
+/** 用户自己在资料页改的一个字段 */
+export function setField(g: Group, key: string, value: string): void {
+  if (!value) { delete g.fields[key]; if (g.src) delete g.src[key]; return }
+  g.fields[key] = value
+  g.src = { ...g.src, [key]: { kind: 'say', name: '你', at: Date.now() } }
 }
 
 export const vaultSize = (v: Vault) => v.groups.reduce((n, g) => n + Object.values(g.fields).filter((x) => x.trim()).length, 0)

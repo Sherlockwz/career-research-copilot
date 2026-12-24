@@ -1,6 +1,7 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
 import type { FillPlan, GroupType, PageField, Vault } from './types.ts'
 import { conceptsFor, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
+import { fieldLang, hasCjk, pageLang, toEnglish } from './lang.ts'
 import { datePart, formatDate, matchOption, norm, regions } from './text.ts'
 import { basicOf, groupsOf, resolveRef } from './vault.ts'
 
@@ -13,6 +14,8 @@ export interface MatchResult {
   unresolved: PageField[]
   /** 认得这个字段，但用户资料里没有对应内容 */
   missing: { field: PageField; what: string; ref?: string; /** 模型已经看过，资料没变就不再问 */ asked?: boolean }[]
+  /** 资料里有，但要先翻译成页面的语言 */
+  foreign: { field: PageField; ref: string; value: string }[]
 }
 
 const words = (s: string) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_\-.[\]]+/g, ' ').toLowerCase().trim()
@@ -43,6 +46,14 @@ const AUTOCOMPLETE: Record<string, string> = {
   name: 'name', 'given-name': 'firstName', 'family-name': 'lastName', email: 'email', tel: 'phone', 'tel-national': 'phone',
   'tel-country-code': 'phoneCode', bday: 'birthday', sex: 'gender', 'postal-code': 'postcode', 'street-address': 'address',
   'address-line1': 'address', 'address-level1': 'province', 'address-level2': 'city', country: 'country', 'country-name': 'country', url: 'homepage',
+}
+
+/** 要的是详细地址，而资料只写到国家、省市：不算有 */
+export function vague(f: PageField, value: string): boolean {
+  if (!/详细|具体|门牌|街道|detail|street|address line/i.test(f.label || f.placeholder) || !/地址|住址|门牌|街道|address|street/i.test(f.label || f.placeholder) || f.options.length) return false
+  if (/\d/.test(value)) return false
+  if (!hasCjk(value)) return value.split(/[\s,]+/).filter(Boolean).length <= 3
+  return value.replace(/^(中国|中华人民共和国)/, '').replace(regions(value).join(''), '').replace(/[\s,，/]/g, '').length < 4
 }
 
 const LONG_OK = new Set(['summary', 'scope', 'description', 'address', 'courses', 'hobbies', 'items', 'authors', 'title'])
@@ -110,7 +121,8 @@ export function adapt(f: PageField, value: string): string | null {
 }
 
 export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemory, rev: string): MatchResult {
-  const out: MatchResult = { plans: [], unresolved: [], missing: [] }
+  const out: MatchResult = { plans: [], unresolved: [], missing: [], foreign: [] }
+  const lang = pageLang(fields)
   const sigs = signatures(fields)
   const org = vault.kind === 'org'
   const concepts = conceptsFor(vault.kind)
@@ -145,9 +157,11 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
       out.plans.push({ fieldId: f.id, value: own.slice(0, 3).join('/'), confidence: 0.85, by: 'rule' })
       return true
     }
-    for (const x of [...own, basic.country, basic.nationality, '中国']) {
+    // 地址写到了中国的省市，国家才能填中国
+    const home = regions([basic.address, basic.province, basic.city].filter(Boolean).join('')).length ? '中国' : ''
+    for (const x of [...own, basic.country, home]) {
       const i = x ? matchOption(f.options, x) : -1
-      if (i >= 0) { out.plans.push({ fieldId: f.id, value: f.options[i], confidence: 0.85, by: 'rule' }); return true }
+      if (i >= 0) { out.plans.push({ fieldId: f.id, value: f.options[i], confidence: 0.85, by: 'rule', ...(x === home ? { check: '按地址里的省市判断' } : {}) }); return true }
     }
     return false
   }
@@ -155,8 +169,16 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
   const propose = (f: PageField, ref: string, confidence: number, by: FillPlan['by'], what: string) => {
     if (region(f, ref)) return
     if (f.kind === 'select' && !f.options.length) return void out.missing.push({ field: f, what: '资料：选好上一级后才有选项', asked: true })
-    const value = resolveRef(vault, ref)
-    if (!value) return void out.missing.push({ field: f, what, ref })
+    const found = resolveRef(vault, ref)
+    if (!found) return void out.missing.push({ field: f, what, ref })
+    let value = found
+    // 选项靠含义匹配，不用翻译；写字的框要和页面同一种语言
+    if (!f.options.length && f.kind !== 'date' && fieldLang(f, lang) === 'en') {
+      const en = toEnglish(vault, ref, found)
+      if (!en) return void out.foreign.push({ field: f, ref, value: found })
+      value = en
+    }
+    if (vague(f, value)) return void out.missing.push({ field: f, what: `资料：资料里只有「${value.slice(0, 20)}」，不够详细`, ref, asked: true })
     const v = adapt(f, value)
     if (v === null) return void (f.options.length ? out.unresolved.push(f) : out.missing.push({ field: f, what: `${what}（库中为「${value.slice(0, 20)}」，格式或精度不符）`, ref }))
     out.plans.push({ fieldId: f.id, value: v, ref, confidence, by })
@@ -239,7 +261,7 @@ export function matchFields(fields: PageField[], vault: Vault, memory: SiteMemor
     const conf = hit.score * (concept.generic && !sect ? 0.75 : 1)
     if (span) {
       const s = resolveRef(vault, ref), e = resolveRef(vault, `${from}.${idx}.endDate`)
-      if (s && e) { out.plans.push({ fieldId: f.id, value: `${s} ~ ${e}`, confidence: 0.8, by: 'rule' }); continue }
+      if (s && e && !(lang === 'en' && hasCjk(s + e))) { out.plans.push({ fieldId: f.id, value: `${s} ~ ${e}`, confidence: 0.8, by: 'rule' }); continue }
     }
     propose(f, ref, conf, 'rule', concept.zh)
   }
@@ -274,14 +296,18 @@ export function accepts(accept: string, name: string, mime: string): boolean {
   return list.some((a) => a === '*' || a === '*/*' || a === ext || a === mime || (a.endsWith('/*') && mime.startsWith(a.slice(0, -1))) || (a === '.jpeg' && ext === '.jpg') || (a === '.jpg' && ext === '.jpeg'))
 }
 
-export interface DocRef { id: string; name: string; mime: string; category: string; title: string; titleEn: string; createdAt: number }
+export interface DocRef { id: string; name: string; mime: string; category: string; title: string; titleEn: string; createdAt: number; file?: string; fileEn?: string }
 
-/** 上传用的文件名：姓名_文件名，中英文各一版 */
-export function fileName(v: { name: string; nameEn?: string }, d: Pick<DocRef, 'name' | 'title' | 'titleEn'>, lang: 'zh' | 'en'): string {
-  const ext = d.name.match(/\.[A-Za-z0-9]{1,5}$/)?.[0].toLowerCase() ?? ''
+export const cleanName = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110)
+export const extOf = (name: string) => name.match(/\.[A-Za-z0-9]{1,5}$/)?.[0].toLowerCase() ?? ''
+/** 上传用的文件名：默认是 姓名_文件名，中英文各一版；用户改过的照用户的 */
+export function fileName(v: { name: string; nameEn?: string }, d: Pick<DocRef, 'name' | 'title' | 'titleEn' | 'file' | 'fileEn'>, lang: 'zh' | 'en'): string {
+  const ext = extOf(d.name)
+  const own = lang === 'zh' ? d.file : d.fileEn
+  if (own) return cleanName(own) + ext
   const base = d.name.slice(0, d.name.length - ext.length)
   const parts = lang === 'zh' ? [v.name, d.title || base] : [v.nameEn || v.name, d.titleEn || d.title || base]
-  return parts.filter(Boolean).join('_').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110) + ext
+  return cleanName(parts.filter(Boolean).join('_')) + ext
 }
 
 /** 为上传框挑文件；类别唯一对应才选，同类多份取最新的 */

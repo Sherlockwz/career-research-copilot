@@ -18,7 +18,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .chip { position: fixed; display: flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 8px; background: #fff; color: #2743b8; font-size: 12.5px; box-shadow: 0 0 0 1px #c3cdf2, 0 2px 6px rgba(16,24,64,.12); white-space: nowrap; }
 .chip:hover { background: #eef1fd; }
 .chip svg { width: 14px; height: 14px; }
-iframe { position: fixed; width: 372px; height: 660px; border: 0; border-radius: 16px; background: transparent; color-scheme: normal; box-shadow: 0 0 0 1px rgba(16,24,64,.12), 0 24px 60px -12px rgba(16,24,64,.42); transition: opacity .16s; }
+.box { position: fixed; border-radius: 16px; box-shadow: 0 0 0 1px rgba(16,24,64,.12), 0 24px 60px -12px rgba(16,24,64,.42); transition: opacity .16s; }
+iframe { display: block; width: 100%; height: 100%; border: 0; border-radius: 16px; background: transparent; color-scheme: normal; }
+.box.drag iframe { pointer-events: none; }
+.grip { position: absolute; touch-action: none; }
+.grip.n { inset: -5px 14px auto; height: 11px; cursor: ns-resize; }
+.grip.w { inset: 14px auto 14px -5px; width: 11px; cursor: ew-resize; }
+.grip.nw { left: -5px; top: -5px; width: 20px; height: 20px; cursor: nwse-resize; }
+.grip.n::after { content: ''; position: absolute; left: 50%; top: 9px; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: rgba(120,128,155,.45); transition: background .12s; }
+.grip.n:hover::after, .drag .grip.n::after { background: #2743b8; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: no-preference) { .pill { animation: in .28s cubic-bezier(.2,.8,.2,1); } @keyframes in { from { transform: translateY(14px); opacity: 0; } } }
 `
@@ -80,6 +88,7 @@ export function startOverlay(): void {
 
   let muted: boolean | null = null
   let frame: HTMLIFrameElement | null = null
+  let opened = () => false
   let status = ''
   const counts = new Map<number, Count>()
   async function paint() {
@@ -89,7 +98,7 @@ export function startOverlay(): void {
     const ok = worth(sum) || !!status
     if (ok && muted === null) muted = !!(await send({ type: 'boot' }))?.muted
     text.textContent = status || `填写 ${sum.total} 项`
-    pill.hidden = !ok || !!muted || (!!frame && !frame.hidden)
+    pill.hidden = !ok || !!muted || opened()
     if (!pill.hidden) show()
   }
 
@@ -103,18 +112,55 @@ export function startOverlay(): void {
     }
     return null
   }
+  /** 这块地方有没有字或控件：按钮不能盖住网页自己的内容 */
+  function covers(x: number, y: number, w: number, h: number): number {
+    let n = 0
+    const hit = new Set<Element>()
+    for (const fx of [0.04, 0.28, 0.5, 0.72, 0.96]) for (const fy of [0.12, 0.5, 0.88]) {
+      const el = document.elementsFromPoint(x + w * fx, y + h * fy).find((e) => e !== host)
+      if (el) hit.add(el)
+    }
+    for (const el of hit) {
+      if (el.matches('input,select,textarea,button,img,video,canvas,svg,a')) { n += 2; continue }
+      for (const t of el.childNodes) {
+        if (t.nodeType !== 3 || !t.textContent?.trim()) continue
+        const range = document.createRange()
+        range.selectNodeContents(t)
+        for (const r of range.getClientRects()) if (r.left < x + w && r.right > x && r.top < y + h && r.bottom > y) n++
+      }
+    }
+    return n
+  }
+  /** 相对上传框的位置，算一次记住，滚动时跟着走 */
+  const spots = new WeakMap<Element, { key: string; dx: number; dy: number }>()
+  function spot(el: Element, r: DOMRect, w: number): { dx: number; dy: number } {
+    const key = `${Math.round(r.width)}x${Math.round(r.height)}@${Math.round(r.left)}/${innerWidth}`
+    const had = spots.get(el)
+    if (had?.key === key) return had
+    // 先放右边，再放下面、上面，最后才沿着这一行往右找空地
+    const near: [number, number][] = [[r.width + 8, (r.height - 28) / 2], [0, r.height + 4], [r.width - w, r.height + 4], [r.width - w, -32], [0, -32], ...Array.from({ length: 12 }, (_, i): [number, number] => [r.width + 48 + i * 40, (r.height - 28) / 2])]
+    if (r.width > 320 && r.height > 50) near.unshift([r.width - w - 8, 8])
+    let best = { key, dx: near[0][0], dy: near[0][1] }
+    let least = Infinity
+    for (const [dx, dy] of near) {
+      const [x, y] = [r.left + dx, r.top + dy]
+      if (x < 4 || x + w > innerWidth - 4 || y < 0 || y + 28 > innerHeight) continue
+      const n = covers(x, y, w, 28)
+      if (n < least) { least = n; best = { key, dx, dy } }
+      if (!n) break
+    }
+    if (least < Infinity) spots.set(el, best)
+    return best
+  }
   function place() {
     for (const [el, { c, b }] of chips) {
       const r = el.isConnected ? anchor(c) : null
       const off = !r || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth
       b.hidden = off
       if (off) continue
-      const w = b.offsetWidth || 102
-      // 宽的拖拽区放在右上角里面，窄的放右边，放不下就放下面
-      const wide = r.width > 320 && r.height > 50
-      const right = r.right + 8 + w < innerWidth
-      b.style.left = `${wide ? r.right - w - 8 : right ? r.right + 8 : Math.max(4, Math.min(r.left, innerWidth - w - 8))}px`
-      b.style.top = `${wide ? r.top + 8 : right ? r.top + (r.height - 28) / 2 : r.bottom + 4}px`
+      const { dx, dy } = spot(el, r, b.offsetWidth || 102)
+      b.style.left = `${r.left + dx}px`
+      b.style.top = `${r.top + dy}px`
     }
   }
   function syncChips(files: Control[]) {
@@ -159,22 +205,51 @@ export function startOverlay(): void {
 
   // ---- 填写窗口 ----
   let near: { left: number; top: number; bottom: number } | undefined
-  // 窗口大小固定，内容在里面滚动；只有屏幕放不下时才变矮
-  const height = 660
+  /** 用户拖过的大小；没拖过时尽量高一些 */
+  let size = { w: 384, h: 780 }
+  const box = document.createElement('div')
+  box.className = 'box'
+  box.hidden = true
+  const fit = () => ({ w: Math.max(320, Math.min(size.w, innerWidth - 16)), h: Math.max(320, Math.min(size.h, innerHeight - 24)) })
   function dock() {
     if (!frame) return
-    const h = Math.min(height, innerHeight - 24)
-    const w = Math.min(372, innerWidth - 16)
-    frame.style.width = `${w}px`
-    frame.style.height = `${h}px`
+    const { w, h: full } = fit()
+    const h = near ? Math.min(full, 420) : full
+    box.style.width = `${w}px`
+    box.style.height = `${h}px`
     if (near) {
       const below = near.bottom + 6 + h < innerHeight
-      frame.style.cssText += `;right:auto;bottom:auto;left:${Math.max(8, Math.min(near.left, innerWidth - w - 8))}px;top:${below ? near.bottom + 6 : Math.max(8, near.top - h - 6)}px`
-    } else frame.style.cssText += ';left:auto;top:auto;right:12px;bottom:12px'
+      box.style.cssText += `;right:auto;bottom:auto;left:${Math.max(8, Math.min(near.left, innerWidth - w - 8))}px;top:${below ? near.bottom + 6 : Math.max(8, near.top - h - 6)}px`
+    } else box.style.cssText += ';left:auto;top:auto;right:12px;bottom:12px'
+    for (const g of grips) g.hidden = !!near
   }
-  const close = () => { if (frame) { frame.hidden = true } void paint() }
+  // 拖上边、左边和左上角改大小，双击还原
+  const grips = (['n', 'w', 'nw'] as const).map((side) => {
+    const g = document.createElement('i')
+    g.className = `grip ${side}`
+    g.title = '拖动调整大小，双击还原'
+    g.addEventListener('pointerdown', (e) => {
+      if (!e.isTrusted) return
+      e.preventDefault()
+      const from = { x: e.clientX, y: e.clientY, ...fit() }
+      g.setPointerCapture(e.pointerId)
+      box.classList.add('drag')
+      const move = (m: PointerEvent) => {
+        size = { w: side === 'n' ? size.w : from.w + from.x - m.clientX, h: side === 'w' ? size.h : from.h + from.y - m.clientY }
+        size = fit()
+        dock()
+      }
+      const up = () => { g.removeEventListener('pointermove', move); box.classList.remove('drag'); void send({ type: 'size', ...size }) }
+      g.addEventListener('pointermove', move)
+      g.addEventListener('lostpointercapture', up, { once: true })
+    })
+    g.addEventListener('dblclick', (e) => { if (e.isTrusted) { size = { w: 384, h: 780 }; dock(); void send({ type: 'size', ...size }) } })
+    return g
+  })
+  const close = () => { box.hidden = true; void paint() }
+  opened = () => !box.hidden
   addEventListener('resize', dock)
-  addEventListener('pointerdown', (e) => { if (near && frame && !frame.hidden && e.target !== host) close() }, true)
+  addEventListener('pointerdown', (e) => { if (near && !box.hidden && e.target !== host) close() }, true)
 
   chrome.runtime.onMessage.addListener((m, _s, reply) => {
     switch (m.type) {
@@ -187,16 +262,18 @@ export function startOverlay(): void {
           frame.title = '顺手'
           frame.src = chrome.runtime.getURL('widget.html')
           // 内容准备好再显示
-          frame.style.opacity = '0'
-          root.append(frame)
+          box.style.opacity = '0'
+          box.append(frame, ...grips)
+          root.append(box)
         }
-        frame.hidden = false
         pill.hidden = true
+        box.hidden = false
         dock()
+        void send({ type: 'boot' }).then((x) => { if (x?.size) { size = x.size; dock() } })
         reply(alive)
         return
       }
-      case 'ready': if (frame) frame.style.opacity = '1'; return
+      case 'ready': box.style.opacity = '1'; return
       case 'close': close(); return
       case 'status': status = m.text; void paint(); return
       case 'count': counts.set(m.frameId, m.count); void paint(); return

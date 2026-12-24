@@ -19,7 +19,7 @@ export const normalizeUrl = (s: string) => new URL(/^https?:\/\//i.test(s.trim()
 const looksMcp = (u: URL) => /\/(mcp|sse)\/?$/.test(u.pathname) || u.hostname.startsWith('mcp.')
 
 /** 粘贴什么地址都行：自动分辨是 MCP 服务还是普通网页，需要授权就打开对方的授权页。只接入，不读内容 */
-export async function addSource(vaultId: string, address: string, token: string, step: (s: string) => void, every = 7): Promise<Source> {
+export async function addSource(vaultId: string, address: string, token: string, step: (s: string) => void, every = -1): Promise<Source> {
   const s = await attach(vaultId, address, token, step)
   const p = { every, seen: Date.now(), tried: Date.now() }
   await patchSource(s.id, p)
@@ -191,7 +191,7 @@ export async function absorbSource(vault: Vault, s: Source, note: string, step: 
   await patchSource(s.id, { at: Date.now(), news: undefined })
   // 附件不自动解析，放到待处理里由用户决定
   const got = files.length ? (await addFiles(vault.id, files)).ids.length : 0
-  return `${s.name}：${read_.length ? `读了 ${read_.length} 个页面，` : ''}${made ? `改了 ${made} 处资料` : asked ? '' : '没有新的内容'}${asked ? `${made ? '，' : ''}有 ${asked} 个问题要问你` : ''}${got ? `；带回 ${got} 份附件，在上面确认后再解析` : ''}`
+  return `${s.name}：${read_.length ? `读了 ${read_.length} 个页面，` : ''}${made ? `改了 ${made} 处资料` : asked ? '' : '没有新的内容'}${asked ? `${made ? '，' : ''}有 ${asked} 个问题要问你` : ''}${got ? `；带回 ${got} 份附件，确认后再解析` : ''}`
 }
 
 // ---- 把网页整理到连接器 ----
@@ -201,12 +201,15 @@ export const places = (idx: SourceIndex | null) => (!idx ? [] : [
   ...idx.spaces.map((x) => ({ id: `s:${x.id}`, label: x.name, hint: '空间' })),
   ...idx.items.map((x) => ({ id: `p:${x.id}`, label: x.title, hint: pathOf(idx, x).split(' / ').slice(0, -1).join(' / ') })),
 ])
-export async function clipPage(tabId: number, s: Source, dest: string, note: string, info: { host: string; title: string; url: string }, step: (s: string) => void): Promise<{ title: string; url: string }> {
-  step('正在读取页面')
-  const text = await pageMarkdown(tabId, 40_000)
-  if (text.length < 20) throw new Error('页面上没有足够的文字')
-  let page = { title: info.title || info.host, markdown: text }
-  if (modelReady(await getModels())) { step('正在整理内容'); page = await clip(info, text, note) }
+export async function clipPage(tabId: number, s: Source, dest: string, note: string, info: { host: string; title: string; url: string }, step: (s: string) => void, ready?: { title: string; markdown: string }): Promise<{ title: string; url: string }> {
+  let page = ready
+  if (!page) {
+    step('正在读取页面')
+    const text = await pageMarkdown(tabId, 40_000)
+    if (text.length < 20) throw new Error('页面上没有足够的文字')
+    page = { title: info.title || info.host, markdown: text }
+    if (modelReady(await getModels())) { step('正在整理内容'); page = await clip(info, text, note) }
+  }
   step(`正在写入 ${s.name}`)
   const idx = await getIndex(s.id)
   const item = dest.startsWith('p:') ? idx?.items.find((x) => x.id === dest.slice(2)) : undefined

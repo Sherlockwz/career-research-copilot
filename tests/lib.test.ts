@@ -154,10 +154,16 @@ test('连接器按周期更新，失败后隔几小时再试', () => {
   const day = 86_400_000
   const s = (x: object) => ({ id: 's', vaultId: 'v', kind: 'web' as const, name: 'n', url: 'u', token: '', searchTool: '', searchArg: '', readTool: '', readArg: '', tools: [], ...x })
   const now = 100 * day
-  assert.equal(isDue(s({ every: 1, seen: now - 2 * day }), now), true)
-  assert.equal(isDue(s({ every: 7, seen: now - 2 * day }), now), false)
-  assert.equal(isDue(s({ every: 0, seen: 0 }), now), false)
-  assert.equal(isDue(s({ every: 1, seen: now - 2 * day, tried: now - 3_600_000 }), now), false)
+  assert.equal(isDue(s({ every: 1, seen: now - 2 * day }), { now }), true)
+  assert.equal(isDue(s({ every: 7, seen: now - 2 * day }), { now }), false)
+  assert.equal(isDue(s({ every: 0, seen: 0 }), { now }), false)
+  assert.equal(isDue(s({ every: 1, seen: now - 2 * day, tried: now - 3_600_000 }), { now }), false)
+  // 每次打开浏览器：这次打开之后没更新过才更新；每次使用插件：后台定时不触发
+  assert.equal(isDue(s({ every: -1, seen: now - day }), { now, opened: now - 1000 }), true)
+  assert.equal(isDue(s({ every: -1, seen: now - 500 }), { now, opened: now - 1000 }), false)
+  assert.equal(isDue(s({ every: -2, seen: now - day }), { now, opened: now }), false)
+  assert.equal(isDue(s({ every: -2, seen: now - day }), { now, using: true }), true)
+  assert.equal(isDue(s({ every: -2, seen: now, tried: now - 60_000 }), { now, using: true }), false)
 })
 
 test('网页源码取正文', () => {

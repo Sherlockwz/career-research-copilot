@@ -42,7 +42,7 @@ export function Manage() {
       <nav className="rail" aria-label="用户与设置">
         <div className="brand"><img src="icons/128.png" alt="" />顺手</div>
         <div className="rail-list">
-          {vaults.map((v) => <button key={v.id} aria-current={!page && v.id === vault.id ? 'page' : undefined} onClick={() => void pick(v.id)}><Avatar id={v.id} name={v.unnamed ? '' : v.name} /><span className="clip">{v.name}</span></button>)}
+          {vaults.map((v) => <button key={v.id} aria-current={!page && v.id === vault.id ? 'page' : undefined} onClick={() => void pick(v.id)}><Avatar v={v} /><span className="clip">{v.name}</span></button>)}
           <button className="quiet" onClick={() => void create()}><i className="slot"><Icon n="plus" /></i>新建用户</button>
         </div>
         <div className="rail-foot">{(Object.keys(PAGES) as Page[]).map((p) => <button key={p} className="quiet" aria-current={p === page ? 'page' : undefined} onClick={() => { location.hash = p }}><i className="slot"><Icon n={PAGES[p][1]} /></i>{PAGES[p][0]}</button>)}</div>

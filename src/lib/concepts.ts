@@ -51,7 +51,7 @@ export const CONCEPTS: Concept[] = [
   c('basic', 'country', '国家/地区', /^国家|所在国|国家.?地区|^country/),
   c('basic', 'summary', '自我介绍', /自我(介绍|评价|描述)|个人(简介|介绍|评价|总结|优势)|self.?(intro|evaluation|description)|about (you|me|yourself)|\bbio\b|personal (summary|statement)/),
   c('basic', 'hobbies', '兴趣爱好', /兴趣|爱好|特长|hobb/),
-  c('basic', 'name', '姓名', /姓名|真实姓名|名字|称呼|联系人$|full ?name|your ?name|legal name|^name$|applicant name/),
+  c('basic', 'name', '姓名', /name in chinese|chinese (full )?name|中文(姓)?名|姓名|真实姓名|名字|称呼|联系人$|full ?name|your ?name|legal name|^name$|applicant name/),
 
   // 教育
   c('education', 'school', '学校', /学校|院校|毕业院|就读(于|单位)|大学名|university|college|school|institution/),

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import type { From } from '../lib/types.ts'
 import { onChange } from '../lib/db.ts'
 import { onStore } from '../lib/store.ts'
 
@@ -8,16 +9,62 @@ const PATHS: Record<string, string> = {
   chip: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4', box: 'M4 8h16v12H4zM3 4h18v4H3zM10 12h4',
   bars: 'M5 20V11M12 20V4M19 20v-6', globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3.5 9h17M3.5 15h17M12 3c-5 5.5-5 12.5 0 18 5-5.5 5-12.5 0-18',
   again: 'M20 11a8 8 0 0 0-14.5-4L3 10M3 4v6h6M4 13a8 8 0 0 0 14.5 4L21 14M21 20v-6h-6', back: 'M15 5l-7 7 7 7', list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
-  up: 'M12 16V4M7 9l5-5 5 5M4 20h16', find: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14ZM20 20l-4-4', file: 'M14 3H6v18h12V7zM14 3v4h4', trash: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14', clip: 'm20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4L14.5 7',
+  save: 'M12 4v11M7 10l5 5 5-5M4 20h16', find: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14ZM20 20l-4-4', file: 'M14 3H6v18h12V7zM14 3v4h4', trash: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14', clip: 'm20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4L14.5 7',
 }
 export const Icon = ({ n }: { n: string }) => (
   <svg className="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={PATHS[n]} /></svg>
 )
 
-const HUES = ['#2743b8', '#8a3b5c', '#1f6b63', '#8a5a14', '#5b3d99', '#2c5f8f', '#4d6322']
-export function Avatar({ id, name }: { id: string; name: string }) {
-  const n = [...id].reduce((a, c) => a + c.charCodeAt(0), 0)
-  return <span className="avatar" style={{ background: HUES[n % HUES.length] }} aria-hidden="true">{[...name][0] ?? '?'}</span>
+export const HUES = ['#2743b8', '#2c5f8f', '#1f6b63', '#4d6322', '#8a5a14', '#a8432f', '#8a3b5c', '#5b3d99', '#4a4f63']
+type Face = { id: string; name: string; color?: string }
+export const hueOf = (v: Face) => v.color ?? HUES[[...v.id].reduce((a, c) => a + c.charCodeAt(0), 0) % HUES.length]
+/** 底色浅时用深色字 */
+const inkOn = (c: string) => { const [r, g, b] = [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)); return r * 0.299 + g * 0.587 + b * 0.114 > 165 ? '#14182b' : '#fff' }
+export function Avatar({ v }: { v: Face }) {
+  const c = hueOf(v)
+  return <span className="avatar" style={{ background: c, color: inkOn(c) }} aria-hidden="true">{[...v.name.trim()][0] ?? '新'}</span>
+}
+
+/** 点开后浮着的小面板，点别处或按 Esc 关闭 */
+export function Pop({ button, label, className, children }: { button: ReactNode; label: string; className?: string; children: (close: () => void) => ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const off = (e: PointerEvent) => { if (!e.composedPath().includes(box.current!)) setOpen(false) }
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    addEventListener('pointerdown', off, true)
+    addEventListener('keydown', esc)
+    return () => { removeEventListener('pointerdown', off, true); removeEventListener('keydown', esc) }
+  }, [open])
+  return <div className={`pop ${className ?? ''}`} ref={box}><button type="button" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>{button}</button>{open && <div className="pop-box">{children(() => setOpen(false))}</div>}</div>
+}
+
+/** 右上角的引用角标：移上去看这条内容的来源 */
+export interface Origin { n: number; from: From; /** 原件还在时可以打开 */ open?: () => void }
+export function Cite({ list }: { list: Origin[] }) {
+  const [at, setAt] = useState<{ o: Origin; style: CSSProperties }>()
+  const t = useRef<ReturnType<typeof setTimeout>>(undefined)
+  useEffect(() => () => clearTimeout(t.current), [])
+  const show = (o: Origin) => (e: { currentTarget: HTMLElement }) => {
+    clearTimeout(t.current)
+    const r = e.currentTarget.getBoundingClientRect()
+    const up = innerHeight - r.bottom < 140
+    setAt({ o, style: { left: Math.max(8, Math.min(r.left - 20, innerWidth - 276)), ...(up ? { bottom: innerHeight - r.top + 4 } : { top: r.bottom + 4 }) } })
+  }
+  const hide = () => { clearTimeout(t.current); t.current = setTimeout(() => setAt(undefined), 160) }
+  const how = (f: From) => { const when = f.at ? `${day(f.at)}` : ''; return f.kind === 'doc' ? `${when && `${when}上传的`}文件` : f.kind === 'conn' ? `${when && `${when}从`}连接器整理` : f.kind === 'page' ? `${when && `${when}`}填写网页时存入` : `${when && `${when}`}你自己写的` }
+  if (!list.length) return null
+  return (
+    <sup className="cites" onClick={(e) => e.stopPropagation()}>
+      {list.map((o) => <button key={o.n} type="button" className="cite" aria-label={`来源 ${o.n}：${o.from.name}`} onPointerEnter={show(o)} onPointerLeave={hide} onFocus={show(o)} onBlur={hide} onClick={() => o.open?.()}>{o.n}</button>)}
+      {at && <span className="cite-pop" style={at.style} role="tooltip" onPointerEnter={() => clearTimeout(t.current)} onPointerLeave={hide}>
+        <b>{at.o.from.kind === 'say' ? '你自己写的' : at.o.from.name}</b>
+        <small>{at.o.from.kind === 'say' ? (at.o.from.at ? day(at.o.from.at) : '') : how(at.o.from)}{at.o.from.kind === 'doc' && !at.o.open ? '，原件没有保留' : ''}</small>
+        {at.o.open && <button type="button" className="link" onClick={at.o.open}>打开原件</button>}
+      </span>}
+    </sup>
+  )
 }
 
 /** 读取异步数据，并在数据库或设置变化时自动刷新 */
@@ -58,11 +105,13 @@ interface ComboProps {
   empty?: string
   /** 无边框，占满一行 */
   inline?: boolean
+  /** 选项不多，不需要搜索 */
+  plain?: boolean
   onOpen?: () => void
 }
 const LIMIT = 120
 
-export function Combobox({ label, value, options, onChange, placeholder = '请选择', search = '搜索…', custom, empty = '没有找到', inline, onOpen }: ComboProps) {
+export function Combobox({ label, value, options, onChange, placeholder = '请选择', search = '搜索…', custom, empty = '没有找到', inline, plain, onOpen }: ComboProps) {
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const [at, setAt] = useState(0)
@@ -82,7 +131,7 @@ export function Combobox({ label, value, options, onChange, placeholder = '请�
   // 列表浮在页面上，按周围的空间决定朝上还是朝下，不推动任何内容
   const show = () => {
     const f = field.current!.getBoundingClientRect()
-    const width = Math.min(innerWidth - 16, Math.max(f.width, inline ? 300 : 320))
+    const width = Math.min(innerWidth - 16, Math.max(f.width, plain ? 180 : inline ? 300 : 320))
     const [down, up] = [innerHeight - f.bottom - 14, f.top - 14]
     const below = down >= 300 || down >= up
     setSpot({ width, left: Math.max(8, Math.min(f.left, innerWidth - width - 8)), maxHeight: Math.min(350, below ? down : up), ...(below ? { top: f.bottom + 6 } : { bottom: innerHeight - f.top + 6 }) })
@@ -99,22 +148,22 @@ export function Combobox({ label, value, options, onChange, placeholder = '请�
     addEventListener('resize', shut)
     return () => { removeEventListener('pointerdown', off, true); removeEventListener('scroll', moved, true); removeEventListener('resize', shut) }
   }, [open])
+  const keys = (e: ReactKeyboardEvent) => {
+    if (e.nativeEvent.isComposing || !open) return
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setAt((i) => Math.max(0, Math.min(shown.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))) }
+    else if (e.key === 'Enter' || (plain && e.key === ' ')) { e.preventDefault(); pick(shown[at]) }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpen(false); field.current?.focus() }
+    else if (e.key === 'Tab') setOpen(false)
+  }
   useLayoutEffect(() => { if (open) list.current?.children[at]?.scrollIntoView({ block: 'nearest' }) }, [open, at])
   return (
-    <div className={`combo ${inline ? 'inline' : ''} ${open ? 'on' : ''}`} ref={box}>
+    <div className={`combo ${inline ? 'inline' : ''} ${open ? 'on' : ''}`} ref={box} onKeyDown={keys}>
       <button ref={field} type="button" className="combo-field" aria-label={label} aria-haspopup="listbox" aria-expanded={open} onClick={() => (open ? setOpen(false) : show())}>
         {now?.lead}<span className={now ? 'clip' : 'clip dim'}>{now?.label ?? placeholder}</span><Icon n="down" />
       </button>
       {open && (
         <div className="combo-pop" style={spot}>
-          <div className="combo-find"><Icon n="find" /><input autoFocus role="combobox" aria-expanded="true" aria-controls={id} aria-activedescendant={shown[at] ? `${id}-${at}` : undefined} aria-label={`搜索${label}`} placeholder={search} value={q} onChange={(e) => { setQ(e.target.value); setAt(0) }}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setAt((i) => Math.max(0, Math.min(shown.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))) }
-              else if (e.key === 'Enter') { e.preventDefault(); pick(shown[at]) }
-              else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpen(false); field.current?.focus() }
-              else if (e.key === 'Tab') setOpen(false)
-            }} /></div>
+          {!plain && <div className="combo-find"><Icon n="find" /><input autoFocus role="combobox" aria-expanded="true" aria-controls={id} aria-activedescendant={shown[at] ? `${id}-${at}` : undefined} aria-label={`搜索${label}`} placeholder={search} value={q} onChange={(e) => { setQ(e.target.value); setAt(0) }} /></div>}
           <ul role="listbox" id={id} aria-label={label} ref={list}>
             {shown.map((o, i) => <li key={o.id} id={`${id}-${i}`} role="option" aria-selected={o.id === value} className={i === at ? 'at' : ''} onPointerMove={() => i !== at && setAt(i)} onClick={() => pick(o)}>{o.lead}<span className="grow"><span>{o.label}</span>{o.hint && <small>{o.hint}</small>}</span>{o.id === value && <Icon n="check" />}</li>)}
           </ul>

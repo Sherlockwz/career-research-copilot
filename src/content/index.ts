@@ -33,6 +33,18 @@ function create() {
     }
   }
 
+  /** 找到要填的控件。填写窗口可能在扫描之前就来要，页面也可能把控件整个换掉过 */
+  function find(id: string, like?: string): Control | undefined {
+    const c = controls.get(id)
+    if (c?.el.isConnected) return c
+    scan()
+    const again = controls.get(id)
+    if (again || like === undefined) return again
+    const files = [...controls.values()].filter((x) => x.kind === 'file')
+    const same = files.filter((x) => x.field.label === like)
+    return same.length === 1 ? same[0] : files.length === 1 ? files[0] : undefined
+  }
+
   const fire = (el: Element, ...types: string[]) => types.forEach((t) => el.dispatchEvent(new Event(t, { bubbles: true, composed: true })))
   const press = (el: Element) => {
     const o = { bubbles: true, composed: true, cancelable: true, view: window }
@@ -194,6 +206,7 @@ function create() {
     const dt = new DataTransfer()
     if (f) dt.items.add(new File([Uint8Array.from(atob(f.data), (x) => x.charCodeAt(0))], f.name, { type: f.mime }))
     input.files = dt.files
+    if (input.files?.length !== dt.files.length) return false
     fire(input, 'input', 'change')
     return true
   }
@@ -205,7 +218,12 @@ function create() {
   }
   const target = (c: Control) => (c.kind === 'file' && !visible(c.el) ? c.el.parentElement ?? c.el : c.box)
 
+  /** 上次填写之后用户自己动过的地方 */
+  const touched = new Set<EventTarget>()
   async function apply(items: ApplyItem[], tracks: Track[], vaultId: string, host: string): Promise<ApplyResult[]> {
+    // 用户刚改、还没来得及记下的，先记下，别被这次填写盖过去
+    void compare(true)
+    touched.clear()
     busy = true
     const out: ApplyResult[] = []
     try {
@@ -216,12 +234,12 @@ function create() {
         paint(c, review)
       }
       for (const t of tracks) {
-        const c = controls.get(t.fieldId)
+        const c = find(t.fieldId)
         for (const el of c ? [c.el, ...c.members] : []) tracked.set(el, { ...t, vaultId, host })
       }
       for (const it of items) {
-        const c = controls.get(it.fieldId)
-        if (!c?.el.isConnected) { out.push({ fieldId: it.fieldId, ok: false, shown: '' }); continue }
+        const c = find(it.fieldId, it.like)
+        if (!c) { out.push({ fieldId: it.fieldId, ok: false, shown: '' }); continue }
         const before = shownValue(c, c.field.options)
         let ok = false
         try { ok = it.file ? attach(c, it.file) : await set(c, it.value ?? '') } catch { ok = false }
@@ -241,8 +259,9 @@ function create() {
         }
       }
       focused?.focus?.({ preventScroll: true })
-      remember()
-      setTimeout(remember, 700)
+      remember(touched)
+      // 有的页面稍后才把内容改成自己的格式，那不算用户改的
+      setTimeout(() => remember(touched), 700)
     } finally { busy = false }
     return out
   }
@@ -290,32 +309,45 @@ function create() {
     return `${location.href}|${n}|${full}|${options}`
   }
 
-  const remember = () => { for (const c of controls.values()) if (tracked.has(c.el)) last.set(c.el, shownValue(c, c.field.options)) }
+  const remember = (skip?: Set<EventTarget>) => { for (const c of controls.values()) if (tracked.has(c.el) && ![...(skip ?? [])].some((t) => [c.el, target(c), ...c.members].some((el) => el.contains(t as Node)))) last.set(c.el, shownValue(c, c.field.options)) }
+
+  // 只认按键和点按：脚本自己填写时引发的 input、focusout 也带着可信标记，分不出来
+  for (const type of ['keydown', 'pointerdown', 'paste']) document.addEventListener(type, (e) => { if (e.isTrusted) touched.add(e.composedPath()[0]) }, true)
 
   // 自绘的下拉框和日历不会发出可信的 change 事件，所以在用户点过、改过之后统一比对一遍
   let timer: ReturnType<typeof setTimeout> | undefined
-  function compare() {
+  async function compare(typing = false) {
+    // 正在填写时用户也可能在打字，等填完再比对
+    for (let i = 0; busy && i < 60; i++) await sleep(100)
     if (busy) return
+    const sent: Promise<unknown>[] = []
     for (const c of controls.values()) {
       const t = tracked.get(c.el)
       if (!t || c.kind === 'file' || !c.el.isConnected) continue
       // 还在输入的先不算
-      if ((c.kind === 'text' || c.kind === 'long') && c.el.contains(document.activeElement)) continue
+      if (!typing && (c.kind === 'text' || c.kind === 'long') && c.el.contains(document.activeElement)) continue
       const now = shownValue(c, c.field.options)
       if (now === last.get(c.el)) continue
       last.set(c.el, now)
       target(c).style.outline = mine.get(c.el)?.outline ?? ''
       const { fieldId: _, ...rest } = t
-      void chrome.runtime.sendMessage({ type: 'edit', edit: { ...rest, long: c.kind === 'long', value: now } }).catch(() => {})
+      sent.push(chrome.runtime.sendMessage({ type: 'edit', edit: { ...rest, long: c.kind === 'long', value: now } }).catch(() => {}))
     }
+    await Promise.all(sent)
   }
   for (const type of ['change', 'click', 'focusout']) document.addEventListener(type, (e) => {
     if (!e.isTrusted) return
     clearTimeout(timer)
     timer = setTimeout(compare, 260)
   }, true)
+  // 停下来不打字了就算一次，不必等焦点离开；否则直接去点「存进资料」会没有反应
+  document.addEventListener('input', (e) => {
+    if (!e.isTrusted) return
+    clearTimeout(timer)
+    timer = setTimeout(() => void compare(true), 700)
+  }, true)
 
-  return { scan, apply, undo, locate, fingerprint, text: mainText, markdown: pageMarkdown }
+  return { scan, apply, flush: () => compare(true), undo, locate, fingerprint, text: mainText, markdown: pageMarkdown }
 }
 
 declare global { var __zhitian: ReturnType<typeof create> | undefined }

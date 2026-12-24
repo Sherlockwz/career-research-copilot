@@ -184,6 +184,17 @@ function fileLabel(el: HTMLElement, near: string, section: string, accept: strin
   return text || (/image|jpe?g|png/i.test(accept) ? '图片' : '附件')
 }
 
+/** 没写 accept 时，从旁边的说明里看要什么格式，例如「uploaded in PDF format」 */
+function hintedFormats(el: HTMLElement): string {
+  for (let p = parentOf(el), i = 0; p && i < 4 && p.querySelectorAll(FILLABLE).length <= 2; i++, p = parentOf(p)) {
+    const t = readable(p).toLowerCase()
+    if (!/格式|format|支持|only|仅限|类型/.test(t)) continue
+    const got = [...new Set(t.match(/\b(pdf|docx?|jpe?g|png|zip|xlsx?|pptx?)\b/g) ?? [])]
+    if (got.length) return got.map((x) => `.${x}`).join(',')
+  }
+  return ''
+}
+
 const isPlaceholderOption = (o: HTMLOptionElement) => o.disabled || (!o.value && (!o.text.trim() || PLACEHOLDER.test(o.text.trim())))
 
 function optionText(el: HTMLElement): string {
@@ -371,7 +382,7 @@ export function collect(): Control[] {
         field: {
           id: '', kind, label: label.slice(0, 120), section, name: name.slice(0, 60), placeholder: placeholder.slice(0, 80), autocomplete,
           inputType: type, options, required: (el as HTMLInputElement).required || el.getAttribute('aria-required') === 'true',
-          maxLength: (el as HTMLInputElement).maxLength > 0 ? (el as HTMLInputElement).maxLength : 0, accept: input?.accept ?? '', value: '', ours: false,
+          maxLength: (el as HTMLInputElement).maxLength > 0 ? (el as HTMLInputElement).maxLength : 0, accept: input?.accept || (kind === 'file' ? hintedFormats(el) : ''), value: '', ours: false,
         },
       }
       c.field.id = c.id

@@ -15,6 +15,8 @@ export function track(v: Vault, from: From, fn: () => void): Change[] {
   for (const g of v.groups) {
     const b = before.get(g.id)
     if (!b) { made.push({ ...base, id: uid(), kind: 'add', group: g.id }); continue }
+    const prior = { ...g.src }
+    for (const [k, x] of Object.entries(g.fields)) if (x.trim() && x.trim() !== (b.fields[k]?.trim() ?? '')) g.src = { ...g.src, [k]: from }
     // 整条都是这轮新增、还没确认的，不再逐字段记
     if (old.some((c) => c.group === g.id && c.kind === 'add')) continue
     for (const key of new Set([...Object.keys(b.fields), ...Object.keys(g.fields)])) {
@@ -23,7 +25,7 @@ export function track(v: Vault, from: From, fn: () => void): Change[] {
       const prev = old.find((c) => c.group === g.id && c.key === key)
       if (prev) old.splice(old.indexOf(prev), 1)
       const first = prev ? prev.old ?? '' : was
-      if (first !== now) made.push({ ...base, id: uid(), kind: 'set', group: g.id, key, old: first || undefined, now, was: prev ? prev.was : b.from ?? [] })
+      if (first !== now) made.push({ ...base, id: uid(), kind: 'set', group: g.id, key, old: first || undefined, now, was: prev ? prev.was : b.from ?? [], wasSrc: prev ? prev.wasSrc : prior[key] })
     }
   }
   const left = new Set(v.groups.map((g) => g.id))
@@ -66,6 +68,8 @@ export function reject(v: Vault, ids: string[]): void {
       const g = v.groups.find((x) => x.id === c.group)!
       if (c.old) g.fields[c.key!] = c.old
       else delete g.fields[c.key!]
+      const { [c.key!]: _, ...src } = g.src ?? {}
+      g.src = c.wasSrc ? { ...src, [c.key!]: c.wasSrc } : src
       if (c.was && !rest.some((x) => x.group === c.group && same(x.from, c.from))) g.from = c.was.length ? c.was : undefined
     }
   }
@@ -120,7 +124,7 @@ export function settle(v: Vault, answers: Answer[]): { ask: Ask; answer: Answer 
     if (!text && !answer.picks.length) continue
     const g = v.groups.find((x) => x.id === a.fix!.group)
     const value = text || [undefined, a.fix.incoming, `${a.fix.current}\n${a.fix.incoming}`][answer.picks[0]]
-    if (g && value) g.fields[a.fix.key] = value
+    if (g && value) { g.fields[a.fix.key] = value; g.src = { ...g.src, [a.fix.key]: text ? { kind: 'say', name: '你', at: Date.now() } : a.from } }
     v.asks = v.asks!.filter((x) => x !== a)
   }
   return rest

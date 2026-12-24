@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import type { Protocol, Provider, TaskKind, UsageEntry, Vault } from '../lib/types.ts'
 import { exportUsers, importUsers, listVaults } from '../lib/db.ts'
 import { endpointUrl, hostOf, listModels, refreshModels } from '../lib/llm.ts'
-import { changeModels, clearUsage, getFillStats, getModels, getUsage, setActiveVault } from '../lib/store.ts'
+import { changeModels, clearUsage, getFillStats, getModels, getUsage, setActiveVault, useModel } from '../lib/store.ts'
 import { uid } from '../lib/vault.ts'
-import { Avatar, dayStart, fmt, Icon, msg, Modal, sure, toast, useLive } from '../ui/kit.tsx'
+import { Avatar, dayStart, fmt, Icon, msg, sure, toast, useLive } from '../ui/kit.tsx'
 
 // ---- 模型 ----
 const PROTOCOL: Record<Protocol, string> = { openai: 'OpenAI 兼容', anthropic: 'Anthropic 兼容' }
@@ -14,62 +14,75 @@ export function Models() {
   const [editing, setEditing] = useState<string>()
   useEffect(() => { void refreshModels() }, [])
   if (!m) return null
+  const form = editing ?? (m.providers.length ? undefined : 'new')
   return (
     <>
-      <header className="head"><div><h1>模型</h1><p>在这里连接接口，用哪个模型到用的时候再选。</p></div></header>
-      {!m.providers.length && <p className="none">还没有连接。OpenAI 兼容和 Anthropic 兼容的地址都可以。</p>}
-      {m.providers.length > 0 && <ul className="list">{m.providers.map((p) => (
-        <li key={p.id}><Icon n="chip" /><div className="grow"><b>{hostOf(p.baseUrl)}</b><p className="dim small">{PROTOCOL[p.protocol]}，{p.models.length ? `${p.models.length} 个模型可用` : '没有提供模型列表，用的时候直接输入模型名'}</p></div>
-          <button className="link" onClick={() => setEditing(p.id)}>修改</button>
-          <button className="icon danger" title="删除这个接口" aria-label={`删除 ${hostOf(p.baseUrl)}`} onClick={async () => { if (await sure({ title: `删除「${hostOf(p.baseUrl)}」？`, body: '保存的 API Key 会一起删掉。', action: '删除' })) await changeModels((y) => { y.providers = y.providers.filter((z) => z.id !== p.id) }) }}><Icon n="trash" /></button></li>
-      ))}</ul>}
-      <p className="after"><button className={`btn ${m.providers.length ? '' : 'main'}`} onClick={() => setEditing('new')}><Icon n="plus" />{m.providers.length ? '连接另一个接口' : '连接接口'}</button></p>
-      {editing && <ProviderForm from={m.providers.find((p) => p.id === editing)} close={() => setEditing(undefined)} />}
-      <p className="dim small after">Key 只存在这台电脑，直接发往你填的地址。整理文件时发送文件内容；填表时只发送域名、字段标签和相关资料，不发送整个网页。</p>
+      <header className="head"><h1>模型</h1></header>
+      {m.providers.map((p) => form === p.id ? <ProviderForm key={p.id} from={p} close={() => setEditing(undefined)} /> : (
+        <section key={p.id} className="sec"><h2><b>{hostOf(p.baseUrl)}</b><small>{PROTOCOL[p.protocol]}</small></h2><div>
+          {(p.picked ?? []).map((x) => { const k = `${p.id}|${x}`; return <label key={k} className="opt"><input type="radio" name="model" checked={m.active === k} onChange={() => void useModel(k)} /><span className="grow">{x}</span><button className="icon" aria-label={`移除 ${x}`} title="移出常用" onClick={() => void changeModels((y) => { for (const z of y.providers) if (z.id === p.id) z.picked = z.picked?.filter((n) => n !== x) })}><Icon n="x" /></button></label> })}
+          <div className="row opt-foot"><span className="dim">{p.models.length ? `共 ${p.models.length} 个模型` : '没有模型列表'}</span><span className="grow" /><button className="link" onClick={() => setEditing(p.id)}>修改</button><button className="link danger" aria-label={`删除 ${hostOf(p.baseUrl)}`} onClick={async () => { if (await sure({ title: `删除「${hostOf(p.baseUrl)}」？`, body: '保存的 API Key 会一起删掉。', action: '删除' })) await changeModels((y) => { y.providers = y.providers.filter((z) => z.id !== p.id) }) }}>删除</button></div>
+        </div></section>
+      ))}
+      {form === 'new' ? <ProviderForm close={m.providers.length ? () => setEditing(undefined) : undefined} /> : <p className="after"><button className="btn" onClick={() => setEditing('new')}><Icon n="plus" />添加另一个接口</button></p>}
     </>
   )
 }
 
-function ProviderForm({ from, close }: { from?: Provider; close: () => void }) {
+function ProviderForm({ from, close }: { from?: Provider; close?: () => void }) {
   const [p, setP] = useState<Provider>(from ?? { id: uid(), protocol: 'openai', baseUrl: '', apiKey: '', models: [] })
+  const [q, setQ] = useState('')
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
-  const set = (x: Partial<Provider>) => { setP({ ...p, ...x }); setNote('') }
+  const set = (x: Partial<Provider>) => { setP((y) => ({ ...y, ...x })); setNote('') }
   let url = ''
   try { url = p.baseUrl.trim() ? endpointUrl(p.protocol, p.baseUrl) : '' } catch { /* 还没输完 */ }
+  // 填完地址和 Key 就取一次列表，好从里面挑常用的
+  const peek = async () => {
+    if (!p.apiKey.trim() || !url) return
+    const list = await listModels({ ...p, apiKey: p.apiKey.trim() }).catch(() => [])
+    if (list.length) setP((y) => ({ ...y, models: list }))
+  }
+  useEffect(() => { void peek() }, [p.protocol])
+  const picked = p.picked ?? []
+  const toggle = (x: string) => set({ picked: picked.includes(x) ? picked.filter((y) => y !== x) : [...picked, x] })
+  const typed = q.trim()
+  const shown = p.models.filter((x) => !picked.includes(x) && x.toLowerCase().includes(typed.toLowerCase()))
   const save = async () => {
-    const clean: Provider = { ...p, baseUrl: p.baseUrl.trim(), apiKey: p.apiKey.trim() }
+    const clean: Provider = { ...p, baseUrl: p.baseUrl.trim(), apiKey: p.apiKey.trim(), picked: !shown.length && typed && !picked.includes(typed) ? [...picked, typed] : picked }
     setBusy(true)
     setNote('')
     try {
-      let text = ''
-      try {
-        const list = await listModels(clean)
-        clean.models = [...new Set([...(from?.models ?? []), ...list])]
-        text = list.length ? `已连接 ${hostOf(clean.baseUrl)}，有 ${list.length} 个模型，用的时候再选。` : `已保存。${hostOf(clean.baseUrl)} 没有给出模型列表，用的时候直接输入模型名。`
-      } catch (e) {
+      let text = `已连接 ${hostOf(clean.baseUrl)}`
+      try { clean.models = [...new Set([...(await listModels(clean)), ...clean.picked!])] } catch (e) {
         const status = (e as { status?: number }).status
         // Key 不对或连不上就不存；只是没有列表接口的，照常可用
         if (!status || status === 401 || status === 403) throw e
-        text = `已保存。${hostOf(clean.baseUrl)} 不提供模型列表，Key 是否有效要到第一次使用时才知道；用的时候直接输入模型名。`
+        clean.models = [...new Set([...clean.models, ...clean.picked!])]
+        text = `已保存。${hostOf(clean.baseUrl)} 不提供模型列表，用的时候直接输入模型名`
       }
       clean.at = Date.now()
-      await changeModels((m) => { m.providers = m.providers.some((x) => x.id === clean.id) ? m.providers.map((x) => (x.id === clean.id ? clean : x)) : [...m.providers, clean] })
+      await changeModels((m) => {
+        m.providers = m.providers.some((x) => x.id === clean.id) ? m.providers.map((x) => (x.id === clean.id ? clean : x)) : [...m.providers, clean]
+        if (!m.active && clean.picked!.length) m.active = `${clean.id}|${clean.picked![0]}`
+      })
       toast(text)
-      close()
+      close?.()
     } catch (e) { setNote(`没有连上，未保存。${msg(e)}`) } finally { setBusy(false) }
   }
   return (
-    <Modal title={from ? '修改接口' : '连接接口'} close={close}>
-      <form className="form" onSubmit={(e) => { e.preventDefault(); void save() }}>
-        <label><span>地址</span><input className="input" required value={p.baseUrl} placeholder="https://api.example.com" onChange={(e) => { const u = e.target.value; set({ baseUrl: u, ...(/anthropic|\/messages\/?$/.test(u) ? { protocol: 'anthropic' as const } : {}) }) }} /></label>
-        <div className="seg" role="group" aria-label="接口协议">{(['openai', 'anthropic'] as Protocol[]).map((x) => <button key={x} type="button" aria-pressed={p.protocol === x} onClick={() => set({ protocol: x })}>{PROTOCOL[x]}</button>)}</div>
-        <p className="dim small clip" title={url}>{url ? `实际请求 ${url}` : '填域名或完整地址都可以'}</p>
-        <label><span>API Key</span><input className="input" type="password" required autoComplete="off" value={p.apiKey} onChange={(e) => set({ apiKey: e.target.value })} /></label>
-        <p className="oops small" role="alert" title={note}>{note}</p>
-        <div className="row"><button type="button" className="btn" onClick={close}>取消</button><button className="btn main" disabled={busy}>{busy ? <><span className="spin" />正在连接</> : '连接'}</button></div>
-      </form>
-    </Modal>
+    <form className="sec form" onSubmit={(e) => { e.preventDefault(); void save() }}>
+      <h2>{from ? '修改接口' : '添加接口'}</h2>
+      <div>
+        <label><span>地址</span><input className="input" required value={p.baseUrl} placeholder="https://api.example.com" onChange={(e) => { const u = e.target.value; set({ baseUrl: u, ...(/anthropic|\/messages\/?$/.test(u) ? { protocol: 'anthropic' as const } : {}) }) }} onBlur={() => void peek()} /></label>
+        <div className="row"><div className="seg" role="group" aria-label="接口协议">{(['openai', 'anthropic'] as Protocol[]).map((x) => <button key={x} type="button" aria-pressed={p.protocol === x} onClick={() => set({ protocol: x })}>{PROTOCOL[x]}</button>)}</div>
+          <span className="grow dim small clip" title={url}>{url}</span></div>
+        <label><span>API Key</span><input className="input" type="password" required autoComplete="off" value={p.apiKey} onChange={(e) => set({ apiKey: e.target.value })} onBlur={() => void peek()} /></label>
+        <label><span>常用模型</span><input className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder={p.models.length ? `搜索 ${p.models.length} 个可用模型` : '输入模型名后回车'} onKeyDown={(e) => { if (e.key === 'Enter' && typed && !e.nativeEvent.isComposing) { e.preventDefault(); toggle(shown.length === 1 ? shown[0] : typed); setQ('') } }} /></label>
+        <div className="tags">{picked.map((x) => <button key={x} type="button" aria-pressed="true" onClick={() => toggle(x)}>{x}<Icon n="x" /></button>)}{shown.map((x) => <button key={x} type="button" aria-pressed="false" onClick={() => { toggle(x); setQ('') }}>{x}</button>)}</div>
+        <div className="row"><button className="btn main" disabled={busy}>{busy ? <><span className="spin" />正在连接</> : '连接'}</button>{close && <button type="button" className="btn" onClick={close}>取消</button>}<span className="grow small bad" role="alert">{note}</span></div>
+      </div>
+    </form>
   )
 }
 
@@ -141,13 +154,13 @@ export function Backup() {
   })
   return (
     <>
-      <header className="head"><div><h1>导入与导出</h1><p>所有内容只存在这台电脑的浏览器里，卸载扩展会一并删除。</p></div></header>
+      <header className="head"><h1>导入与导出</h1></header>
       <section className="sec"><h2>导出</h2><div>
-        <p>每个用户一个 zip：资料、文件原件、连接器和它的目录、填写记忆。没有加密，请妥善保管。不含 API Key 和连接器授权。</p>
-        <ul className="list tight">{vaults.map((v) => <li key={v.id}><Avatar id={v.id} name={v.name} /><b className="grow clip">{v.name}</b><button className="link" disabled={busy} onClick={() => void run(async () => { await exportOne(v); return '' })}>导出</button></li>)}</ul>
+        <ul className="list tight">{vaults.map((v) => <li key={v.id}><Avatar v={v} /><b className="grow clip">{v.name}</b><button className="link" disabled={busy} onClick={() => void run(async () => { await exportOne(v); return '' })}>导出</button></li>)}</ul>
         {vaults.length > 1 && <p style={{ marginTop: 14 }}><button className="btn" disabled={busy} onClick={() => void run(async () => { saveFile(await exportUsers(), `顺手-全部用户-${today()}.zip`); return '' })}>全部导出到一个文件</button></p>}
+        <p className="dim small">zip 没有加密，不含 API Key 和连接器授权。</p>
       </div></section>
-      <section className="sec"><h2>导入</h2><div><p>作为新用户加进来，不会覆盖现有的。以前版本导出的 JSON 备份也能导入。</p><p><button className="btn" disabled={busy} onClick={() => pick.current?.click()}>{busy ? <><span className="spin" />正在处理</> : '选择文件'}</button></p></div></section>
+      <section className="sec"><h2>导入</h2><div><p><button className="btn" disabled={busy} onClick={() => pick.current?.click()}>{busy ? <><span className="spin" />正在处理</> : '选择文件'}</button></p></div></section>
       <input ref={pick} type="file" accept=".zip,.json" multiple hidden onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ''; if (fs.length) void load(fs) }} />
     </>
   )

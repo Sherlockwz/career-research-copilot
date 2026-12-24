@@ -24,7 +24,6 @@ export async function decide(vault: Vault, ids: string[], ok: boolean) {
   })
 }
 
-type Pane = '文件' | '提问' | '改动'
 interface Card { id: string; q: string; from: string; options: string[]; multi?: boolean; about?: string; write: boolean; doc?: Doc; ask?: Ask }
 const SKIP = '跳过这个问题'
 /** 本页面已经开始解析的文件由上层跟踪，其余处于 parsing 的是上次中断的 */
@@ -47,17 +46,9 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
   })
   const cards: Card[] = [...held, ...(vault.asks ?? []).map((a): Card => ({ id: a.id, ask: a, q: a.q, from: a.from.name, options: a.fix || a.hold ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold }))]
   const changes = live(vault)
-  const count: Record<Pane, number> = { 文件: queue.length, 提问: cards.length, 改动: changes.length }
-
-  // 当前这页空了，才换到还有事要做的那一页；正在看的时候只更新数字
-  const [pane, setPane] = useState<Pane>(() => (cards.length ? '提问' : changes.length ? '改动' : '文件'))
-  const [n1, n2, n3] = [count.文件, count.提问, count.改动]
-  useEffect(() => { if (!count[pane]) setPane(n2 ? '提问' : n3 ? '改动' : n1 ? '文件' : pane) }, [n1, n2, n3])
-
   const files = async (fs: File[]) => {
     if (!fs.length) return
-    const { ids, skipped } = await addFiles(vault.id, fs)
-    if (ids.length) setPane('文件')
+    const { skipped } = await addFiles(vault.id, fs)
     if (skipped.length) toast({ bad: true, text: skipped.join('；') })
   }
   const look = (t: string) => async (queries: string[]) => {
@@ -67,11 +58,7 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
     act.step('正在整理')
     return got
   }
-  const told = (r: { made: number; asked: number; reply: string }) => {
-    if (r.made) setPane('改动')
-    else if (r.asked) setPane('提问')
-    return r.made || r.asked ? [r.made ? `改了 ${r.made} 处` : '', r.asked ? `有 ${r.asked} 个问题要问你` : ''].filter(Boolean).join('，') : r.reply || '没有需要更新的内容'
-  }
+  const told = (r: { made: number; asked: number; reply: string }) => (r.made || r.asked ? '' : r.reply || '没有需要更新的内容')
   const submit = () => {
     const t = text.trim()
     if ((!t && !staged.length) || act.busy) return
@@ -84,7 +71,6 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
       if (t.length > 400) {
         const { ids, skipped } = await addFiles(vault.id, [textFile(t)])
         await confirmDocs(ids)
-        if (ids.length) setPane('文件')
         type('')
         return skipped.join('；')
       }
@@ -130,31 +116,26 @@ export function Dock({ vault, docs, sources, ready, act, started, parse, onTidy,
   return (
     <aside className="dock" aria-label="AI 整理">
       <header><h2>AI 整理</h2><ModelPicker /></header>
-      <div className="tabs" role="tablist">{(['文件', '提问', '改动'] as Pane[]).map((p) => <button key={p} role="tab" aria-selected={p === pane} onClick={() => setPane(p)}>{p}<small className={p === '提问' && count[p] ? 'hot' : ''}>{count[p] || ''}</small></button>)}</div>
-      <div className="dock-pane" role="tabpanel" key={pane}>
-        {pane === '文件' ? <>
-          <div className="dock-list">{queue.length ? <Flow items={queue} id={(d) => d.id}>{(d) => <FileRow d={d} ready={ready} on={started.has(d.id)} retry={() => parse(d.id)} />}</Flow> : <p className="none">把文件拖到页面任意位置，可以一次放很多份。每份都能单独写备注、决定留不留原件。扫描件和图片也能读。</p>}</div>
-          <footer><span className="grow dim small">{staged.length ? `${staged.length} 份待整理` : ''}</span>{staged.length > 0 && <button className="link small" onClick={() => void Promise.all(staged.map((d) => updateDoc(d.id, (x) => { x.once = !once })))}>{once ? '原件都留着' : '原件都不留'}</button>}</footer>
-        </> : pane === '提问' ? <>
-          <div className="dock-list">{cards.length ? <Flow items={cards} id={(c) => c.id}>{(c) => <Question c={c} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />}</Flow> : <p className="none">AI 拿不准，或新内容和现有资料对不上时，会在这里问你，不会自己决定。</p>}</div>
-          <footer><span className="grow dim small">{cards.length ? `已答 ${filled.length} / ${cards.length}，可以分几次提交` : ''}</span><button className="btn main" disabled={!filled.length || !!act.busy} onClick={send}>提交回答</button></footer>
-        </> : <>
-          <div className="dock-list">{changes.length ? <Flow items={blocks(vault)} id={(b) => b.id}>{(b) => <Diff b={b} vault={vault} jump={onJump} />}</Flow> : <p className="none">AI 每次改了资料的哪里，会一条条列在这里，由你接受或拒绝。</p>}</div>
-          <footer><span className="grow dim small">{changes.length ? '已先写入，拒绝就还原' : ''}</span>
-            <button className="btn" disabled={!changes.length} onClick={async () => { if (await sure({ title: `拒绝全部 ${changes.length} 处改动？`, body: '资料会还原成改动之前的样子。', action: '全部拒绝' })) await decide(vault, changes.map((c) => c.id), false) }}>全部拒绝</button>
-            <button className="btn main" disabled={!changes.length} onClick={() => void decide(vault, changes.map((c) => c.id), true)}>全部接受</button></footer>
-        </>}
-      </div>
-      <div className={`composer ${over ? 'over' : ''}`}>
-        <p className={`dock-state small ${act.note?.bad && !status ? 'bad' : ''}`} role="status" title={status || act.note?.text}>
-          {status ? <><span className="spin" /><span className="clamp">{status}</span></> : act.note ? <><span className="clamp">{act.note.text}</span>{act.note.tidy && <button className="link" onClick={() => onTidy(act.note!.tidy!)}>现在整理</button>}</> : <span className="clamp">{over ? '松手就收下' : staged.length ? '想统一说明的话写在下面，不写也行' : '文件、文字、网址、一句话都可以'}</span>}
-        </p>
+      <div className={`intake ${over ? 'over' : ''}`}>
         <textarea aria-label="添加资料" value={text} disabled={!!act.busy} onChange={(e) => type(e.target.value)} onBlur={later.flush}
-          placeholder={staged.length ? '例如：都是 2024 年之后的，只看获奖' : '例如：手机号换成 138…，上个月刚拿了软考证书'}
+          placeholder={over ? '松手就收下' : staged.length ? '对这些文件的说明，可以不写' : '拖入文件，粘贴文字或网址；也可以直接说：手机号换成 138…，上个月刚拿了软考证书'}
           onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); void files([...e.clipboardData.files]) } }}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }} />
-        <div className="row"><button className="btn" onClick={() => pick.current?.click()}><Icon n="clip" />选文件</button><span className="grow" /><button className="btn main" disabled={(!text.trim() && !staged.length) || !!act.busy} onClick={submit}>{staged.length ? `整理 ${staged.length} 份` : '交给 AI'}</button></div>
+        <div className="row"><button className="btn" onClick={() => pick.current?.click()}><Icon n="clip" />选文件</button><span className="grow" /><button className="btn main" disabled={(!text.trim() && !staged.length) || !!act.busy} onClick={submit}>{staged.length ? `整理 ${staged.length} 份` : '交给 AI 整理'}</button></div>
         <input ref={pick} type="file" multiple hidden onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ''; void files(fs) }} />
+      </div>
+      <p className={`dock-state small ${act.note?.bad && !status ? 'bad' : ''}`} role="status" title={status || act.note?.text}>
+        {status ? <><span className="spin" /><span className="clamp">{status}</span></> : act.note && <><span className="clamp">{act.note.text}</span>{act.note.tidy && <button className="link" onClick={() => onTidy(act.note!.tidy!)}>现在整理</button>}</>}
+      </p>
+      <div className="feed">
+        <Flow items={queue} id={(d) => d.id}>{(d) => <FileRow d={d} ready={ready} on={started.has(d.id)} retry={() => parse(d.id)} />}</Flow>
+        {staged.length > 1 && <p className="feed-more"><button className="link small" onClick={() => void Promise.all(staged.map((d) => updateDoc(d.id, (x) => { x.once = !once })))}>{once ? '原件都留着' : '原件都不留'}</button></p>}
+        {cards.length > 0 && <header><h3>{cards.length} 个问题</h3><button className="btn main slim" disabled={!filled.length || !!act.busy} onClick={send}>提交回答</button></header>}
+        <Flow items={cards} id={(c) => c.id}>{(c) => <Question c={c} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />}</Flow>
+        {changes.length > 0 && <header><h3>{changes.length} 处改动</h3>
+          <button className="btn slim" onClick={async () => { if (await sure({ title: `拒绝全部 ${changes.length} 处改动？`, body: '资料会还原成改动之前的样子。', action: '全部拒绝' })) await decide(vault, changes.map((c) => c.id), false) }}>全部拒绝</button>
+          <button className="btn main slim" onClick={() => void decide(vault, changes.map((c) => c.id), true)}>全部接受</button></header>}
+        <Flow items={blocks(vault)} id={(b) => b.id}>{(b) => <Diff b={b} vault={vault} jump={onJump} />}</Flow>
       </div>
     </aside>
   )
@@ -172,7 +153,7 @@ function FileRow({ d, ready, on, retry }: { d: Doc; ready: boolean; on: boolean;
     <div className="stage">
       <Icon n="file" /><b className="clip" title={d.name}>{d.name}</b><small className="dim">{size(d.size)}</small>
       <button className="icon" title="移走" aria-label={`移走 ${d.name}`} disabled={d.status === 'parsing' && on} onClick={() => void deleteDoc(d.id)}><Icon n="x" /></button>
-      {d.status === 'staged' ? <><input aria-label={`${d.name} 的备注`} value={v} placeholder="给 AI 的备注，例如：只看第二页" onChange={(e) => { set(e.target.value); later.set(e.target.value) }} onBlur={later.flush} />
+      {d.status === 'staged' ? <><input aria-label={`${d.name} 的备注`} value={v} placeholder="备注" onChange={(e) => { set(e.target.value); later.set(e.target.value) }} onBlur={later.flush} />
         <label className="check"><input type="checkbox" checked={keep} onChange={(e) => { const once = !e.target.checked; setKeep(!once); void updateDoc(d.id, (x) => { x.once = once }) }} />留原件</label></>
         : broken ? <><span className="bad clip small" title={d.error}>{d.error ?? '上次没有读完'}</span><button className="link small" disabled={!ready} onClick={retry}>重试</button></>
           : <span className="row dim small">{ready ? <><span className="spin" />正在阅读</> : '选好模型后自动开始'}</span>}
@@ -188,11 +169,10 @@ function Question({ c, a, set }: { c: Card; a: Omit<Answer, 'id'>; set: (a: Omit
   }
   return (
     <fieldset className="ask">
-      <legend>{c.q}</legend>
+      <legend>{c.q}<small className="dim clip" title={c.from}>{c.from}</small></legend>
       {c.about && <blockquote className="small">{c.about}</blockquote>}
       {c.options.map((o, i) => <label key={i}><input type={c.multi ? 'checkbox' : 'radio'} name={c.id} checked={a.picks.includes(i)} onChange={() => toggle(i)} /><span>{o}</span></label>)}
       {c.write && <input className="own" aria-label={`${c.q} 自己写`} placeholder="或者自己写" value={a.text} onChange={(e) => set({ picks: c.multi ? a.picks.filter((i) => c.options[i] !== SKIP) : [], text: e.target.value })} />}
-      <p className="dim small clip">来自 {c.from}</p>
     </fieldset>
   )
 }
@@ -216,7 +196,7 @@ function Diff({ b, vault, jump }: { b: Block; vault: Vault; jump: (group: string
         const label = keyLabel(type, c.key!, vault.kind)
         return <div key={c.id} className="line2"><button onClick={() => jump(b.id, c.key)} title="在资料里查看"><span className="dim">{label}</span><span>{c.old && <del>{c.old}</del>}{c.now ? <ins>{c.now}</ins> : <em className="dim">清空</em>}</span></button>{b.changes.length > 1 && <Two name={label} yes={() => void decide(vault, [c.id], true)} no={() => void decide(vault, [c.id], false)} />}</div>
       }) : b.fields.map(([k, x]) => <div key={k} className="line2"><button disabled={b.kind === 'del'} onClick={() => jump(b.id)}><span className="dim">{k}</span><span className="lines4">{b.kind === 'del' ? <del>{x}</del> : <ins>{x}</ins>}</span></button></div>)}
-      <footer><span className="grow dim small clip">来自 {b.from.name}</span><button className="link danger" onClick={() => void decide(vault, all, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, all, true)}>接受</button></footer>
+      <footer><span className="grow dim small clip" title={b.from.name}>{b.from.name}</span><button className="link danger" onClick={() => void decide(vault, all, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, all, true)}>接受</button></footer>
     </article>
   )
 }

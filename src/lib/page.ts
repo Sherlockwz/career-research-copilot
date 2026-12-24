@@ -4,6 +4,8 @@ import type { PageApi } from '../content/index.ts'
 
 export const canAccess = (url?: string) => !!url && /^https?:/.test(url) && !/^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/.test(url)
 
+/** 页面脚本还没就绪（刚更新过扩展等）时补上，已在的不受影响 */
+export const ready = (tabId: number) => inject(tabId)
 const inject = (tabId: number) => chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] })
 
 export async function scan(tabId: number): Promise<{ info: PageInfo; fields: PageField[] }> {
@@ -37,6 +39,10 @@ export async function apply(tabId: number, items: ApplyItem[], tracks: Track[], 
   return out
 }
 
+/** 让页面把还没报上来的修改马上报上来 */
+export async function flush(tabId: number): Promise<void> {
+  await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => globalThis.__zhitian?.flush() })
+}
 export async function undo(tabId: number): Promise<void> {
   await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => globalThis.__zhitian?.undo() })
 }

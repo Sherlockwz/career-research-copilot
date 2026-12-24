@@ -51,6 +51,9 @@ export const createVault = (name = '', kind: Kind = 'person') => putVault({ ...n
 export const updateVault = (id: string, fn: (v: Vault) => void) =>
   mutate<Vault>('vaults', id, (v) => { fn(v); v.updatedAt = Date.now() })
 
+/** 顺手记下的翻译，不算改了资料 */
+export const keepEnglish = (id: string, en: Record<string, string>) => mutate<Vault>('vaults', id, (v) => { v.en = { ...v.en, ...en } })
+
 export async function deleteVault(id: string): Promise<void> {
   const tx = (await db()).transaction(['vaults', 'docs'], 'readwrite')
   tx.objectStore('vaults').delete(id)
@@ -141,7 +144,7 @@ export async function importUsers(file: Blob): Promise<Vault[]> {
     const to = new Map<string, string>()
     for (const x of [...u.docs, ...(u.sources ?? [])]) to.set(x.id, uid())
     const moved = (f: From): From => ({ ...f, id: f.id && (to.get(f.id) ?? f.id) })
-    const vault: Vault = { ...u.vault, kind: u.vault.kind ?? 'person', id, name: freeName(u.vault.name, taken), createdAt: Date.now() + out.length, groups: u.vault.groups.map((g) => ({ ...g, ...(g.from ? { from: g.from.map(moved) } : {}) })) }
+    const vault: Vault = { ...u.vault, kind: u.vault.kind ?? 'person', id, name: freeName(u.vault.name, taken), createdAt: Date.now() + out.length, groups: u.vault.groups.map((g) => ({ ...g, ...(g.from ? { from: g.from.map(moved) } : {}), ...(g.src ? { src: Object.fromEntries(Object.entries(g.src).map(([k, f]) => [k, moved(f)])) } : {}) })) }
     vault.changes = vault.changes?.map((c) => ({ ...c, from: moved(c.from) }))
     vault.asks = vault.asks?.map((a) => ({ ...a, from: moved(a.from) }))
     for (const d of u.docs) {

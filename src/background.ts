@@ -23,6 +23,7 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
 
 // 每小时看一眼有没有到期该更新的连接器
 void chrome.alarms.get('refresh').then((a) => { if (!a) void chrome.alarms.create('refresh', { delayInMinutes: 5, periodInMinutes: 60 }) })
+chrome.runtime.onStartup.addListener(() => void refreshDue())
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'refresh') void refreshDue() })
 
 const inject = (tabId: number) => chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content.js'] })
@@ -52,6 +53,7 @@ type Msg =
   | { type: 'boot' }
   | { type: 'mute' }
   | { type: 'hello' }
+  | { type: 'size'; w: number; h: number }
 
 chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
   const tabId = sender.tab?.id
@@ -71,7 +73,9 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       case 'count':
         return chrome.tabs.sendMessage(tabId, { type: 'count', frameId: sender.frameId, count: m.count }, { frameId: 0 })
       case 'boot':
-        return { muted: (await getMuted()).includes(host) }
+        return { muted: (await getMuted()).includes(host), size: (await chrome.storage.local.get('size')).size }
+      case 'size':
+        return chrome.storage.local.set({ size: { w: m.w, h: m.h } })
       case 'mute':
         return setMuted(host, true)
       case 'hello': {
@@ -82,7 +86,7 @@ chrome.runtime.onMessage.addListener((m: Msg, sender, reply) => {
       }
     }
   }
-  if (!['edit', 'open', 'count', 'boot', 'mute', 'hello'].includes(m.type)) return
+  if (!['edit', 'open', 'count', 'boot', 'mute', 'hello', 'size'].includes(m.type)) return
   run().then((x) => reply(x ?? null), () => reply(null))
   return true
 })

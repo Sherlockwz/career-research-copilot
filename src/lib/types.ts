@@ -15,6 +15,8 @@ export interface Group {
   /** type 为 other 时的小标题，由模型拟定，如「资质证书」「产品」 */
   section?: string
   from?: From[]
+  /** 逐个字段的来源；没有时看 from */
+  src?: Record<string, From>
   /** 1.1 及以前的来源，只有名字 */
   source?: string
 }
@@ -22,7 +24,7 @@ export interface Group {
 export type Kind = 'person' | 'org'
 
 /** AI 的一处改动，已经写进资料。set 改一个字段，add 新增一条，del 删掉一条（snap 是删掉的内容） */
-export interface Change { id: string; from: From; at: number; kind: 'set' | 'add' | 'del'; group: string; key?: string; old?: string; now?: string; snap?: Group; /** 改动前的来源，全部拒绝时还原 */ was?: From[] }
+export interface Change { id: string; from: From; at: number; kind: 'set' | 'add' | 'del'; group: string; key?: string; old?: string; now?: string; snap?: Group; /** 改动前的来源，全部拒绝时还原 */ was?: From[]; wasSrc?: From }
 /** 模型提出的问题 */
 export interface Doubt { q: string; options: string[]; multi?: boolean; /** 相关的原文 */ about?: string }
 /** 等用户回答的问题。fix 为两处说法冲突，选了就直接改；hold 为主人对不上、先没存的内容 */
@@ -36,6 +38,10 @@ export interface Vault {
   kind: Kind
   /** 1.1 及以前的英文名，现在存在基本信息里 */
   nameEn?: string
+  /** 头像底色 */
+  color?: string
+  /** 翻译过的内容：中文原值 → 英文，英文表单直接用 */
+  en?: Record<string, string>
   /** 名称还没定，等第一份资料来命名 */
   unnamed?: boolean
   /** 用户改过的分区标题：类型 → 标题 */
@@ -66,8 +72,9 @@ export interface Doc {
   /** 文件的中英文短名，如「简历」/「Resume」，与姓名组成上传用的文件名 */
   title: string
   titleEn?: string
-  /** 上次自定义的上传文件名 */
-  custom?: string
+  /** 用户改过的上传文件名（不含后缀） */
+  file?: string
+  fileEn?: string
   /** 用户写给 AI 的说明 */
   remark?: string
   /** 只解析、不留原件 */
@@ -128,7 +135,7 @@ export interface PageInfo {
 }
 
 /** 随填写一并交给页面脚本，用户改动字段时原样带回 */
-export interface Track { fieldId: string; sig: string; label: string; ref?: string }
+export interface Track { fieldId: string; sig: string; label: string; ref?: string; /** 要求英文的字段 */ en?: boolean }
 
 /** 填入指令。value 用于普通字段；docId 用于文件字段 */
 export interface FillPlan {
@@ -139,25 +146,31 @@ export interface FillPlan {
   ref?: string
   confidence: number
   by: 'memory' | 'rule' | 'ai' | 'mcp'
+  /** 已经填上，但请用户看一眼的原因 */
+  check?: string
 }
+/** 拿不准时给用户选的一项。ref 为它在资料里的依据 */
+export interface Choice { value: string; ref?: string }
 
-export interface ApplyItem { fieldId: string; value?: string; file?: { name: string; mime: string; data: string }; review: boolean }
+export interface ApplyItem { fieldId: string; value?: string; file?: { name: string; mime: string; data: string }; review: boolean; /** 上传框被页面换掉时，按标签找回来 */ like?: string }
 /** options：点开自定义下拉框后看到的选项，没选中时用来再匹配一次 */
 export interface ApplyResult { fieldId: string; ok: boolean; shown: string; options?: string[] }
 
-export type Outcome = 'filled' | 'review' | 'empty'
+/** ask 为拿不准、没有填，等用户选 */
+export type Outcome = 'filled' | 'review' | 'ask' | 'empty'
 export interface FillResult {
   field: PageField
   outcome: Outcome
   value?: string
   note?: string
   ref?: string
+  choices?: Choice[]
 }
 
 // ---- 设置 ----
 export type Protocol = 'openai' | 'anthropic'
 /** 一个接口地址。models 是从接口取回的列表，加上用户手动输入过的；at 为取回时间 */
-export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[]; at?: number }
+export interface Provider { id: string; protocol: Protocol; baseUrl: string; apiKey: string; models: string[]; /** 常用的，排在最前面 */ picked?: string[]; at?: number }
 /** active 是上一次使用的模型，写作 `${providerId}|${model}` */
 export interface ModelSettings { active: string; providers: Provider[] }
 
@@ -203,7 +216,7 @@ export interface Source {
   signedIn?: boolean
   /** 导入来的连接器不带授权，要重新连接 */
   offline?: boolean
-  /** 每隔几天自动更新一次目录或网页内容；0 为不自动，没有时按 7 天 */
+  /** 什么时候更新目录或网页内容：正数为隔几天，-1 每次打开浏览器，-2 每次使用插件，0 只手动。没有时按 7 天 */
   every?: number
   /** 上次更新成功、上次尝试的时间，和失败的原因 */
   seen?: number
@@ -220,7 +233,7 @@ export interface IndexItem { id: string; title: string; parent?: string; space?:
 export interface SourceIndex { at: number; spaces: { id: string; name: string }[]; items: IndexItem[] }
 
 /** 页面上被用户改过的值，等待存入用户资料 */
-export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; vaultId: string; /** 用户取消了勾选，不存 */ off?: boolean }
+export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; en?: boolean; vaultId: string; /** 用户取消了勾选，不存 */ off?: boolean }
 
 /** 网页里的填写窗口要做什么 */
 export interface WidgetRequest { mode: 'fill' | 'pick'; go?: boolean; field?: PageField; at: number }
