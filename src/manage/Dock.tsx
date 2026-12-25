@@ -87,7 +87,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
   }
 
   const answered = (c: Q) => { const a = answers[c.id]; return !!a && (a.picks.length > 0 || !!a.text.trim()) }
-  const send = (t: Turn, filled: Q[]) => void startJob({ id: t.id, vaultId: vault.id, name: t.name, icon: t.icon, lane: `edit:${vault.id}`, step: '正在处理回答' }, async (h) => {
+  const send = (t: Turn, filled: Q[]) => void startJob({ id: t.id, vaultId: vault.id, name: t.name, icon: t.icon, reply: true, lane: `edit:${vault.id}`, step: '正在处理回答' }, async (h) => {
     const asks: Answer[] = []
     for (const c of filled) {
       const a = answers[c.id]
@@ -134,9 +134,9 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
               {t.doc?.status === 'staged' && !busy ? <Staged d={t.doc} /> : <>
                 <p className={`mine ${t.icon === 'user' ? 'said' : ''}`} title={t.name}>{t.icon !== 'user' && <Icon n={t.icon} />}<span>{t.name}</span></p>
                 {(t.doc || job || t.asks.length > 0 || t.blocks.length > 0) && <div className="reply">
-                  <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} />
+                  {!(busy && job.reply && t.asks.length > 0) && <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} />}
                   {t.asks.map((c) => <Question key={c.id} c={c} off={busy} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />)}
-                  {t.asks.length > 0 && <button className="btn main reply-go" disabled={!filled.length || busy} onClick={() => send(t, filled)}><span>提交回答</span>{t.asks.length > 1 && <small>{filled.length} / {t.asks.length}</small>}<Icon n="up" /></button>}
+                  {t.asks.length > 0 && (busy && job.reply ? <div className="btn reply-go is-busy"><Doing job={job} /></div> : <button className="btn main reply-go" disabled={!filled.length || busy} onClick={() => send(t, filled)}><span>提交回答</span>{t.asks.length > 1 && <small>{filled.length} / {t.asks.length}</small>}<Icon n="up" /></button>)}
                   {t.blocks.length > 0 && <div className="diffs">{t.blocks.map((b) => <Diff key={b.key} b={b} vault={vault} jump={onJump} />)}
                     {t.blocks.length > 1 && <footer><span className="grow dim small">{ids.length} 处改动</span><button className="link danger" onClick={() => void decide(vault, ids, false)}>拒绝</button><button className="link" onClick={() => void decide(vault, ids, true)}>接受</button></footer>}</div>}
                 </div>}
@@ -203,15 +203,17 @@ function Staged({ d }: { d: Doc }) {
   )
 }
 
+/** 做到哪了、用了多久、停止 */
+function Doing({ job }: { job: Job }) {
+  const [, tick] = useState(0)
+  useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t) }, [])
+  const s = Math.floor((Date.now() - job.at) / 1000)
+  return <><span className="spin" /><span className="clip grow" role="status" title={job.step}>{job.waiting ? '排队中' : job.step || '正在阅读'}</span>{!job.waiting && s > 2 && <time>{s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`}</time>}<button className="link" aria-label={`停止 ${job.name}`} onClick={job.stop}>停止</button></>
+}
+
 /** 进行中的一行：做到哪了、用了多久、停止。高度不变，内容在里面更新 */
 function State({ d, job, ready, retry, onTidy }: { d?: Doc; job?: Job; ready: boolean; retry: () => void; onTidy: (id: string) => void }) {
-  const [, tick] = useState(0)
-  const on = !!job && !job.end
-  useEffect(() => { if (!on) return; const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t) }, [on])
-  if (on) {
-    const s = Math.floor((Date.now() - job.at) / 1000)
-    return <p className="state" role="status"><span className="spin" /><span className="clip grow" title={job.step}>{job.waiting ? '排队中' : job.step || '正在阅读'}</span>{!job.waiting && s > 2 && <time>{s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`}</time>}<button className="link" aria-label={`停止 ${job.name}`} onClick={job.stop}>停止</button></p>
-  }
+  if (job && !job.end) return <p className="state"><Doing job={job} /></p>
   if (d) {
     const wait = d.status === 'pending' && !ready
     return <p className="state"><span className={`grow ${wait ? 'dim' : 'bad'}`}>{wait ? '选好模型后自动开始' : d.status === 'error' ? d.error : d.status === 'pending' ? '等待开始' : '上次没有读完'}</span>{!wait && <button className="link" onClick={retry}>重试</button>}<button className="icon" title="移走" aria-label={`移走 ${d.name}`} onClick={() => void deleteDoc(d.id)}><Icon n="x" /></button></p>

@@ -115,8 +115,13 @@ export async function fingerprint(tabId: number, all = true): Promise<string> {
   prints.set(tabId, had)
   return [...had].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('\n')
 }
+/** 点开才加载的栏目，先逐个点开读一遍再收回去。没成也不耽误读别的 */
+async function unfold(tabId: number): Promise<void> {
+  await within(chrome.scripting.executeScript({ target: { tabId }, func: () => globalThis.__zhitian?.unfold().then(() => 1) }), 16_000, SLOW).catch(() => {})
+}
 export async function pageMarkdown(tabId: number, limit: number, pics: string[] = []): Promise<string> {
   await ready(tabId)
+  await unfold(tabId)
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit, pics] as [number, string[]], func: (n, p) => globalThis.__zhitian?.markdown(n, p) ?? '' })
   return (r.result as string) ?? ''
 }
@@ -156,8 +161,9 @@ export async function snip(tabId: number): Promise<{ blob: Blob; near: string } 
     return { blob: await c.convertToBlob({ type: 'image/png' }), near: at.near }
   } finally { void chrome.tabs.sendMessage(tabId, { type: 'snipped' }, { frameId: 0 }).catch(() => {}) }
 }
-export async function pageText(tabId: number, limit: number): Promise<string> {
+export async function pageText(tabId: number, limit: number, /** 折叠着的也打开看 */ all = false): Promise<string> {
   await ready(tabId)
+  if (all) await unfold(tabId)
   const [r] = await chrome.scripting.executeScript({ target: { tabId }, args: [limit], func: (n) => globalThis.__zhitian?.text(n) ?? '' })
   return (r.result as string) ?? ''
 }

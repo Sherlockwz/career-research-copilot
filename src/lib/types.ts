@@ -268,7 +268,7 @@ export interface IndexItem { id: string; title: string; parent?: string; space?:
 export interface SourceIndex { at: number; spaces: { id: string; name: string }[]; items: IndexItem[] }
 
 /** 页面上被用户改过的值，等待存入用户资料 */
-export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; gid?: string; en?: boolean; vaultId: string; /** 用户取消了勾选，不存 */ off?: boolean }
+export interface Edit { host: string; sig: string; label: string; long: boolean; value: string; ref?: string; gid?: string; en?: boolean; vaultId: string }
 
 /** 网页里的填写窗口要做什么 */
 export interface WidgetRequest { mode: 'fill' | 'pick'; go?: boolean; field?: PageField; at: number }

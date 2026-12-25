@@ -160,9 +160,10 @@ async function put(vaultId: string, ops: Ops, from: From, origin: string): Promi
 }
 const told = (n: { made: number; asked: number }, reply: string): Said => ({ ...n, reply: n.made || n.asked ? '' : reply })
 /** 用户用一句话改资料。内容在上传过的文件里就去看文件，在连接器里就去找。返回改动数、提问数和模型的说明 */
-export async function say(vaultId: string, text: string, from: From, look: Look, origin = text, { signal, step }: Partial<Hand> = {}): Promise<Said> {
+export async function say(vaultId: string, text: string, from: From, look: Look, origin = text, { signal, step }: Partial<Hand> = {}, /** 是在回答提问，不是新说的一句话 */ reply = false): Promise<Said> {
   const vault = await getVault(vaultId)
-  const files = (await docsOf(vaultId)).filter((d) => !d.gone && !d.held && d.status !== 'staged')
+  // 整理文件时问的，文件刚读过，不用再读一遍
+  const files = reply && from.kind !== 'say' ? [] : (await docsOf(vaultId)).filter((d) => !d.gone && !d.held && d.status !== 'staged')
   const about = (id: string) => vault.groups.filter((g) => g.type !== 'basic' && g.from?.some((f) => f.id === id)).map(groupTitle).slice(0, 12).join('、')
   const refs = files.map((d): FileRef => ({ id: d.id, name: d.name, title: d.title, category: d.category, folder: d.folder, remark: d.remark, about: about(d.id) }))
   let ops = await edit(vault, text, { files: refs.map((f) => [f.folder ? `${f.folder}/${f.name}` : f.name, [f.title, f.about, f.remark].filter(Boolean).join('，').slice(0, 120)].join('|')) }, signal)
@@ -287,9 +288,10 @@ export async function answerAsks(vaultId: string, answers: Answer[], look: Look,
     sum.reply = [sum.reply, got.reply].filter(Boolean).join('；')
   }
   if (!rest.length) return sum
-  const got = await say(vaultId, answerText(rest), rest[0].ask.from, look, '', hand)
+  const got = await say(vaultId, answerText(rest), rest[0].ask.from, look, '', hand, true)
   const done = new Set(rest.map((r) => r.ask.id))
   await updateVault(vaultId, (v) => { v.asks = v.asks?.filter((x) => !done.has(x.id)) })
+  if (!got.made && !got.asked && !got.reply) got.reply = '按你的回答，不需要再改什么'
   return { made: sum.made + got.made, asked: sum.asked + got.asked, reply: [sum.reply, got.reply].filter(Boolean).join('；') }
 }
 

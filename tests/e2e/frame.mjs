@@ -1,0 +1,165 @@
+// 端到端：表单在内嵌框架里、换一步框架就换一页的网站（上一页的结果不能带过来，工作经历不填教育经历，选了哪场考试就只有那一场）；
+// 要点开才显示的栏目，分析和整理前先读全。不需要先跑别的。
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+const { chromium } = createRequire(import.meta.url)('playwright')
+const dist = new URL('../../dist', import.meta.url).pathname
+const shots = process.env.SHOTS
+const step = (s) => console.log('✓', s)
+const calls = []
+
+const css = '<!doctype html><meta charset="utf-8"><style>body{font:14px sans-serif;margin:20px}p{display:grid;grid-template-columns:220px 320px;margin:10px 0}</style>'
+const row = (id, label, ph = '') => `<p><label for="${id}">* ${label}：</label><input id="${id}" name="${id}" placeholder="${ph}"></p>`
+const sel = (id, label, xs) => `<p><label for="${id}">* ${label}：</label><select id="${id}"><option value="">Choose</option>${xs.map((x) => `<option>${x}</option>`).join('')}</select></p>`
+const HOST = `${css}<title>Application</title><h1>Application</h1><iframe name="f" src="/lang" style="width:900px;height:640px"></iframe>`
+const LANG = `${css}<h2>English Language Proficiency</h2>${row('d', 'Test Date', 'YYYY-MM-DD')}${row('ts', 'Total Score')}${row('rd', 'Reading')}${row('li', 'Listening')}${row('rc', 'Candidate reference')}`
+const WORK = `${css}<h2>Add Working Experience(Optional)</h2>${row('a', 'Participation Period (From)', 'YYYY-MM')}${row('b', 'Participation Period (To)', 'YYYY-MM')}${row('org', 'Name of Organization')}${row('loc', 'Location')}${row('pos', 'Position')}${sel('pt', 'Position Type', ['Full-time job', 'Part-time job', 'Internship'])}<p><label for="up">* Supporting Document(s)：</label><input type="file" id="up"></p>`
+const EDU = `${css}<h2>Academic Qualifications</h2><p style="display:block">Please add all your academic qualifications.</p><a role="button" id="plus" href="#" onclick="document.getElementById('dlg').hidden=false;return false">+ Add</a><div id="dlg" role="dialog" hidden style="position:fixed;inset:60px;background:#fff;border:1px solid"><h3>Academic Qualifications</h3>${row('s', 'Name of Institution')}${row('dg', 'Degree')}</div>`
+const FOLD = `${css}<style>.bd{display:none}.on .bd{display:block}.hd{cursor:pointer;padding:12px;border:1px solid #275}</style><title>Accounting</title>
+<div class="m-modal" style="display:none"><h3>Subscribe</h3><div>隐藏的弹窗不该读</div></div>
+<div class="g"><h1>Accounting and Business Management</h1>
+${[['STUDY MODE', 'Normal Period (Full-Time) - PhD Degree: 48 months'], ['TUITION FEE', 'RMB 60,000 per year'], ['ADMISSION REQUIREMENTS', 'IELTS 6.5 or above; a master degree is preferred']].map(([h, t], i) => `<div class="item ${i ? '' : 'on'}"><div class="hd">${h}</div><div class="bd"><p style="display:block">${t}</p></div></div>`).join('')}
+<h3><button aria-expanded="false" aria-controls="lz" id="lb">HOW TO APPLY</button></h3><div id="lz" hidden></div>
+<div role="tablist"><button role="tab" aria-selected="true">Contact</button><button role="tab" aria-selected="false">Supervisors</button></div><div role="tabpanel">gs@example.edu</div><div role="tabpanel" hidden>Prof. Example Li, corporate finance</div></div>
+<script>document.querySelectorAll('.hd').forEach((h)=>h.onclick=()=>{document.querySelectorAll('.item').forEach((x)=>x.classList.toggle('on',x===h.parentNode))})
+lb.onclick=()=>{const on=lb.getAttribute('aria-expanded')==='true';lb.setAttribute('aria-expanded',String(!on));lz.hidden=on;if(!on&&!lz.textContent)setTimeout(()=>{lz.innerHTML='<p style="display:block">Submit the online form before 31 March</p>'},300)}</script>`
+
+const reply = (system, user) => {
+  if (system.includes('翻译成指定的语言')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|.*\|"(.*)"$/gm)].map((x) => [x[1], { 星桥示例科技: 'Xingqiao Example Tech', 后端工程师: 'Backend Engineer' }[x[2]] ?? ''])) }
+  if (system.includes('对照个人资料分析')) return { summary: '博士项目介绍', match: ['有工作经历'], gap: [], advice: [] }
+  if (!system.includes('网页表单')) return {}
+  // 故意乱答：拿别的考试、教育经历来凑
+  const q = {}
+  const a = {}
+  for (const [, n, label] of user.matchAll(/^(\d+)\|([^|\n]*)/gm)) {
+    if (/reference/.test(label)) q[n] = ['7.0 (IELTS 2024-04-13)', '25 (TOEFL iBT 2025-01-18)']
+    if (/Location/.test(label)) a[n] = ['Shanghai', '@education.0.city']
+    if (/Position Type/.test(label)) q[n] = ['Full-time job']
+  }
+  return { a, q }
+}
+const server = createServer(async (req, res) => {
+  let b = ''
+  for await (const x of req) b += x
+  if (req.url.endsWith('/chat/completions')) {
+    const [{ content: system }, { content: user }] = JSON.parse(b).messages
+    calls.push({ system, user })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(reply(system, user)) } }], usage: {} }))
+  }
+  res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' })
+  res.end({ '/lang': LANG, '/work': WORK, '/edu': EDU, '/fold': FOLD }[req.url] ?? HOST)
+})
+await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
+const base = `http://127.0.0.1:${server.address().port}`
+const until = async (what, fn) => { for (let i = 0; i < 100; i++) { if (await fn()) return; await new Promise((ok) => setTimeout(ok, 100)) } throw new Error(`等不到：${what}`) }
+const ctx = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'zt-')), { channel: 'chromium', headless: true, viewport: null, args: ['--window-size=1360,900', ...(shots ? ['--force-device-scale-factor=2'] : []), `--disable-extensions-except=${dist}`, `--load-extension=${dist}`] })
+const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'))
+ctx.setDefaultTimeout(9000)
+const cv = [{ kind: 'doc', id: 'f1', name: '简历.pdf', at: 1735000000000 }]
+const VAULT = { id: 'v1', name: '林示例', kind: 'person', createdAt: 1, updatedAt: 1, groups: [
+  { id: 'b', type: 'basic', fields: { name: '林示例' }, from: cv },
+  { id: 'e', type: 'education', fields: { school: '复旦大学', degree: '硕士', city: '上海', startDate: '2023-09', endDate: '2026-06' }, alt: { school: 'Fudan University', degree: 'Master', city: 'Shanghai' }, from: cv },
+  { id: 'e2', type: 'education', fields: { school: '浙江大学', degree: '本科' }, alt: { school: 'Zhejiang University' }, from: cv },
+  { id: 'w', type: 'work', fields: { organization: '星桥示例科技', role: '后端工程师', startDate: '2022-01', endDate: '2023-06' }, from: cv },
+  { id: 'x1', type: 'exam', fields: { title: '雅思 IELTS', score: '7.0', date: '2024-04-13' }, from: cv },
+  { id: 'x2', type: 'exam', fields: { title: '雅思 IELTS', score: '6.5', reading: '6.0', date: '2023-04-15' }, from: cv },
+  { id: 'x3', type: 'exam', fields: { title: '托福 TOEFL iBT', score: '104', listening: '25', date: '2025-01-18' }, from: cv },
+] }
+let p, w
+try {
+  const m = await ctx.newPage()
+  await m.goto(`chrome-extension://${new URL(sw.url()).host}/manage.html`)
+  await m.getByLabel('添加资料').waitFor()
+  await m.evaluate(async ([v, base]) => {
+    const db = await new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => ok(r.result) })
+    const t = db.transaction(['vaults'], 'readwrite')
+    t.objectStore('vaults').clear(); t.objectStore('vaults').put(v)
+    await new Promise((ok) => { t.oncomplete = ok }); db.close()
+    await chrome.storage.local.set({ activeVault: 'v1', models: { active: 'p|m', providers: [{ id: 'p', protocol: 'openai', baseUrl: base, apiKey: 'k', models: ['m'], at: Date.now() }] } })
+  }, [VAULT, base])
+  p = await ctx.newPage()
+  const open = async (path) => {
+    await p.goto(base + path)
+    await p.waitForTimeout(800)
+    await sw.evaluate(async (u) => { const [t] = (await chrome.tabs.query({})).filter((x) => x.url?.startsWith(u)); chrome.action.onClicked.dispatch(t) }, base + path)
+    await until('填写窗口', () => (w = p.frames().find((f) => f.url().includes('widget.html') && !f.isDetached())))
+  }
+  const inner = () => p.frames().find((f) => f.name() === 'f')
+  const val = (s) => inner().locator(s).inputValue()
+  const idle = () => until('填完', async () => !(await w.locator('.spin').count()))
+  await open('/')
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.locator('.which label', { hasText: '6.5' }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  await idle()
+  assert.deepEqual([await val('#d'), await val('#ts'), await val('#rd'), await val('#li')], ['2023-04-15', '6.5', '6.0', ''])
+  const asked = calls.filter((c) => c.system.includes('网页表单')).at(-1).user
+  assert.ok(!/TOEFL|2024-04-13/.test(asked.split('资料：')[1]), asked)
+  assert.equal(await w.getByText(/TOEFL|IELTS 2024/).count(), 0)
+  await w.getByText('填的是「雅思 IELTS · 6.5」').waitFor()
+  step('选了填哪一场考试，别的考试不给模型看，也不出现在选项里')
+
+  await w.getByRole('tab', { name: /已填好/ }).click()
+  await w.locator('.res-list .one', { hasText: '6.5' }).hover()
+  await w.locator('.src-pop', { hasText: '简历.pdf' }).waitFor()
+  if (shots) await p.screenshot({ path: `${shots}/fr-src.png` })
+  await p.mouse.move(5, 5)
+  step('已填好的，鼠标移上去能看到来自哪份文件')
+
+  // 框架换一页，外面的网址不变
+  await inner().goto(`${base}/edu`)
+  await w.getByRole('button', { name: /添加并填写/ }).click()
+  await until('教育经历', async () => (await val('#s')) !== '')
+  await idle()
+  await w.getByText(/保存这一段教育经历后/).waitFor()
+  await inner().goto(`${base}/work`)
+  await w.getByRole('heading', { name: /项可填/ }).waitFor()
+  assert.equal(await w.getByText(/填的是|IELTS|TOEFL|保存这一段/).count(), 0)
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  await idle()
+  assert.deepEqual([await val('#a'), await val('#b'), await val('#org'), await val('#pos'), await val('#loc')], ['2022-01', '2023-06', 'Xingqiao Example Tech', 'Backend Engineer', ''])
+  assert.equal(await w.getByText(/Fudan|教育经历|IELTS|TOEFL/).count(), 0)
+  step('框架里换了一步：上一页的结果不带过来；工作经历只用工作经历填')
+
+  await w.getByRole('tab', { name: /文件上传/ }).click()
+  await w.getByRole('button', { name: '选择文件' }).waitFor()
+  await inner().locator('#loc').pressSequentially('Hangzhou')
+  await inner().locator('#pt').selectOption('Part-time job')
+  await w.getByRole('button', { name: /你补填了/ }).click()
+  await w.locator('.learn-row', { hasText: 'Hangzhou' }).waitFor()
+  await p.waitForTimeout(500)
+  if (shots) await p.screenshot({ path: `${shots}/fr-learn.png` })
+  const n = await w.locator('.learn-row').count()
+  await w.locator('.learn-row', { hasText: 'Hangzhou' }).getByRole('button', { name: /^不存/ }).click()
+  await until('叉掉一项', async () => (await w.locator('.learn-row').count()) === n - 1)
+  if (n > 1) await w.getByRole('button', { name: '都不存' }).click()
+  await until('都叉掉', async () => (await w.locator('.learn').count()) === 0)
+  await p.waitForTimeout(2500)
+  assert.equal(await w.locator('.learn').count(), 0)
+  assert.equal(await val('#loc'), 'Hangzhou')
+  step('不想存的能叉掉，叉掉就不再出现，网页上填的不动')
+
+  await open('/fold')
+  await w.getByRole('button', { name: '分析这个页面' }).click()
+  await w.getByText('博士项目介绍').waitFor({ timeout: 20000 })
+  const read = calls.find((c) => c.system.includes('对照个人资料分析')).user.split('\n资料：')[0]
+  for (const x of ['STUDY MODE', '48 months', 'RMB 60,000', 'IELTS 6.5 or above', 'HOW TO APPLY', 'before 31 March', 'Prof. Example Li']) assert.ok(read.includes(x), `没读到 ${x}\n${read}`)
+  assert.ok(!read.includes('隐藏的弹窗'), read)
+  assert.ok(read.indexOf('HOW TO APPLY') < read.indexOf('before 31 March') && read.indexOf('before 31 March') < read.indexOf('gs@example.edu'), read)
+  const md = await sw.evaluate(async (u) => { const [t] = (await chrome.tabs.query({})).filter((x) => x.url?.startsWith(u)); const [r] = await chrome.scripting.executeScript({ target: { tabId: t.id }, func: () => globalThis.__zhitian.markdown(9999) }); return r.result }, `${base}/fold`)
+  for (const x of ['### STUDY MODE', '### TUITION FEE', '### HOW TO APPLY', 'RMB 60,000', 'before 31 March']) assert.ok(md.includes(x), md)
+  assert.deepEqual(await p.evaluate(() => [document.querySelectorAll('.item.on').length, document.querySelector('.item').className, lb.getAttribute('aria-expanded'), lz.hidden]), [1, 'item on', 'false', true])
+  step('要点开的栏目都读到了：藏着的直接读，点开才加载的点一下再收回去，网页恢复原样；弹窗不读')
+  console.log('全部通过')
+} catch (e) {
+  console.error(e)
+  if (w) console.error('填写窗口：', await w.locator('body').innerText().catch(() => ''))
+  if (p && shots) await p.screenshot({ path: `${shots}/fr-fail.png` }).catch(() => {})
+  process.exitCode = 1
+} finally { await ctx.close(); server.close() }

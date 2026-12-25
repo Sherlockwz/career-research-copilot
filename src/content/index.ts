@@ -1,8 +1,9 @@
 // 页面脚本：挂在隔离环境的全局对象上，由填写窗口通过 scripting.executeScript 调用。从不提交表单。
+import { unfold } from './fold.ts'
 import type { Adder, ApplyItem, ApplyResult, Mark, PageField, PageInfo, Track } from '../lib/types.ts'
 import { sectionType } from '../lib/concepts.ts'
 import { matchOption, norm, squash } from '../lib/text.ts'
-import { adders, collect, DATE_BOX, openDialog, doing, isPlaceholderOption, langRules, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, unseen, type Control } from './dom.ts'
+import { adders, collect, DATE_BOX, openDialog, doing, isPlaceholderOption, langRules, mainRoot, mainText, onScreen, pageImages, pageMarkdown, shownValue, skinOf, unseen, type Control, plusId } from './dom.ts'
 import { startOverlay } from './overlay.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -73,7 +74,7 @@ function create() {
     }))
     // 页面上有表单时，看不出用途的「添加」多半和它无关
     const more = adders().filter((x) => !x.loose || !controls.size)
-    plus = new Map(more.map((x, i) => [`+${i}`, x.el]))
+    plus = new Map(more.map((x, i) => [plusId(i), x.el]))
     byEl.clear()
     const nth = new Map<string, number>()
     for (const c of controls.values()) if (c.kind === 'file') { const n = nth.get(c.field.label) ?? 0; nth.set(c.field.label, n + 1); if (!spots.has(c.id)) spots.set(c.id, [c.field.label, n]) }
@@ -81,7 +82,7 @@ function create() {
     for (const m of [mine, given, framed]) for (const el of m.keys()) if (!el.isConnected) m.delete(el)
     repaint()
     return {
-      adders: more.map((x, i) => ({ id: `+${i}`, type: x.type, text: x.text, title: x.section.slice(0, 80), ...(x.loose ? { loose: true } : {}), ...(x.off ? { off: true } : {}) })),
+      adders: more.map((x, i) => ({ id: plusId(i), type: x.type, text: x.text, title: x.section.slice(0, 80), ...(x.loose ? { loose: true } : {}), ...(x.off ? { off: true } : {}) })),
       info: { load: performance.timeOrigin, host: location.host, path: location.pathname, title: squash(document.title).slice(0, 100), heading: squash(document.querySelector('h1')?.textContent ?? '').slice(0, 100), rules: langRules() },
       fields: [...controls.values()].map((c) => {
         const auto = given.has(c.el) ? 'linked' as const : untouched(c) ? 'first' as const : undefined
@@ -570,7 +571,7 @@ function create() {
     return new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(String(f.result)); f.onerror = no; f.readAsDataURL(b) })
   }
 
-  return { scan, apply, flush: () => compare(true, 5), undo, confirm, locate, nudge, add, marks, fingerprint, text: mainText, markdown: pageMarkdown, images: pageImages, bytes }
+  return { scan, apply, flush: () => compare(true, 5), undo, confirm, locate, nudge, add, marks, fingerprint, text: mainText, unfold: () => unfold(mainRoot()), markdown: pageMarkdown, images: pageImages, bytes }
 }
 
 declare global { var __zhitian: ReturnType<typeof create> | undefined }

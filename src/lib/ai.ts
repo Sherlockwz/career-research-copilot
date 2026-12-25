@@ -5,6 +5,7 @@ import { ORG_CONCEPTS, TEMPLATE, TYPE_LABEL } from './concepts.ts'
 import { hasCjk, type Lang } from './lang.ts'
 import { askJson, Blind, Cut, type ImagePart } from './llm.ts'
 import { DOC_CATEGORIES, type DocRef } from './match.ts'
+import { stray } from './judge.ts'
 import { groupTitle, owner, toExtraction, toOps, vaultContext, type Ops } from './vault.ts'
 
 // ---- 解析资料 ----
@@ -209,7 +210,14 @@ export interface Answered { text: string; ref?: string }
 export interface FillAnswer { answers: Map<string, Answered>; options: Map<string, Answered[]>; searches: Map<string, string> }
 const LANG: Record<Lang, string> = { zh: '填写语言：中文', en: '填写语言：英文' }
 
-export async function askFill(info: PageInfo, fields: PageField[], vault: Vault, docs: DocRef[], note: string, lang: Lang, signal?: AbortSignal, /** 这一批字段说的都是这一条，例如 publication.1 */ slot?: string): Promise<FillAnswer> {
+export async function askFill(info: PageInfo, fields: PageField[], vault: Vault, docs: DocRef[], note: string, lang: Lang, signal?: AbortSignal, /** 这一批字段说的是哪几条，例如 publication.1；only 里的几类，别的条目不给模型看 */ slots: (string | undefined)[] = [], only: GroupType[] = []): Promise<FillAnswer> {
+  const slot = slots.length === 1 ? slots[0] : undefined
+  const about = slot?.split('.')[0] as GroupType | undefined
+  const hide = (ref: string) => {
+    const [t, i] = ref.split('.')
+    if (about && !note && stray(about, t as GroupType)) return true
+    return (t === about || only.includes(t as GroupType)) && !slots.includes(`${t}.${i}`)
+  }
   const long = !!note || fields.some((f) => f.kind === 'long')
   const onlyFiles = fields.every((f) => f.kind === 'file')
   const user = [
@@ -219,7 +227,7 @@ export async function askFill(info: PageInfo, fields: PageField[], vault: Vault,
     note ? `用户备注：${note}` : '',
     `字段：\n${fields.map((f, i) => fieldLine(f, i + 1)).join('\n')}`,
     slot ? `这张表只填一条：${slot}，每个字段说的都是它` : '',
-    onlyFiles ? '' : `资料：\n${vaultContext(vault, long, { lang, skip: (ref) => !!slot && ref.startsWith(`${slot.split('.')[0]}.`) && !ref.startsWith(`${slot}.`) })}`,
+    onlyFiles ? '' : `资料：\n${vaultContext(vault, long, { lang, skip: hide })}`,
     fields.some((f) => f.kind === 'file') && docs.length ? `文件：\n${docs.map((d, i) => `#${i + 1} ${d.category} ${d.title || d.name}`).join('\n')}` : '',
   ].filter(Boolean).join('\n\n')
   const j = await askJson({ task: 'fill', target: info.host, system: FILL_SYSTEM, user, signal })

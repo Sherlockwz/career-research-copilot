@@ -19,6 +19,7 @@ const reply = (system, content) => {
   // 小模型常常只会说「去找」，不会挑编号
   if (/身份证日期/.test(user)) return doc ? { set: { 'document.0.issueDate': '2024-05-06', 'document.0.expiryDate': '2034-05-05', 'document.0.number': '999999' } } : { search: ['身份证'] }
   if (/把微信补上/.test(user)) return images ? { set: { 'basic.wechat': 'xy_card' } } : { reply: '没有写微信号' }
+  if (/籍贯写错了/.test(user)) return /我的回答/.test(user) ? {} : { ask: [{ q: '正确的籍贯是哪里？', options: ['杭州', '上海'] }] }
   if (/电话改成/.test(user)) return { set: { 'basic.phone': '13911112222' } }
   return {}
 }
@@ -26,6 +27,7 @@ const server = createServer(async (req, res) => {
   let b = ''
   for await (const x of req) b += x
   const j = JSON.parse(b || '{}')
+  if (/我的回答/.test(b)) await new Promise((ok) => setTimeout(ok, 1500))
   res.writeHead(200, { 'content-type': 'application/json' })
   res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(reply(j.messages[0].content, j.messages.at(-1).content)) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
 })
@@ -88,14 +90,26 @@ try {
   assert.equal(await dock.locator('.turn', { hasText: '把微信补上' }).locator('.diff', { hasText: 'xy_card' }).count(), 1, '改动列在自己那句话下面')
   step('不知道是哪份就问，选了图片就把图片给模型看')
 
+  await tell('籍贯写错了')
+  const t2 = dock.locator('.turn', { hasText: '籍贯写错了' })
+  await t2.getByLabel('杭州').check()
+  const size = await t2.locator('.reply-go').boundingBox()
+  await t2.getByRole('button', { name: /提交回答/ }).click()
+  await t2.locator('.reply-go.is-busy .spin').waitFor()
+  assert.equal(await t2.locator('.state').count(), 0, '进度只在按钮里')
+  assert.equal((await t2.locator('.reply-go').boundingBox()).height, size.height)
+  if (shots) await m.screenshot({ path: `${shots}/f-busy.png` })
+  await t2.getByText('按你的回答，不需要再改什么').waitFor()
+  step('提交回答：进度显示在按钮里，高度不变')
+
   await m.getByRole('tab', { name: /^文件/ }).click()
   const tree = m.locator('.nodes')
   assert.equal(await tree.locator('.node').count(), 4)
-  await m.getByRole('button', { name: '按类别归好' }).click()
+  await m.getByRole('button', { name: '按类别', exact: true }).click()
   await until('归好', async () => (await tree.locator('.node').count()) === 7)
   await m.getByRole('button', { name: '撤销' }).click()
   await until('撤销', async () => (await tree.locator('.node').count()) === 4)
-  await m.getByRole('button', { name: '按类别归好' }).click()
+  await m.getByRole('button', { name: '按类别', exact: true }).click()
   await until('归好', async () => (await tree.locator('.node').count()) === 7)
   step('一键按类别归好，能撤销')
 

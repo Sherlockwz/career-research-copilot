@@ -3,7 +3,7 @@ import type { Adder, ApplyItem, Conflict, Choice, Edit, FillPlan, From, FillResu
 import { askFill, askLookup, askTranslate, shortTitles } from './ai.ts'
 import { docsOf, getDoc, keepWords, listVaults, toBase64, updateVault } from './db.ts'
 import { fieldLang, hasCjk, needsZh, pageLang } from './lang.ts'
-import { judge, keepTo, SURE } from './judge.ts'
+import { judge, keepTo, stray, SURE } from './judge.ts'
 import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, tidySections, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
 import * as page from './page.ts'
 import { refreshDue } from './refresh.ts'
@@ -73,7 +73,9 @@ export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []
   // 弹窗后面原来就有的字段照旧，只有新出来的才是这一条的
   const old = new Set(queue?.load === info.load ? queue?.old : [])
   const fresh = fields.filter((f) => !old.has(f.id))
-  if (queue?.now && fresh.some((f) => f.kind !== 'file') && !usable({ adders, loose }, queue.type)) {
+  // 网页写明了是另一类经历的，不是刚才点「添加」打开的那张表
+  const elsewhere = fresh.filter((f) => { const t = f.kind !== 'file' && sectionType(f.section); return t && queue && stray(queue.type, t) }).length
+  if (queue?.now && fresh.some((f) => f.kind !== 'file') && elsewhere * 2 < fresh.filter((f) => f.kind !== 'file').length && !usable({ adders, loose }, queue.type)) {
     // 只为一条打开的表单：没写明是哪一块的，都算这一类
     const here = fields.map((f) => { if (old.has(f.id)) return f; const t = sectionType(f.section); return t === queue.type || t === 'family' || QUALIFIED.test(f.section) ? f : { ...f, section: TYPE_LABEL[queue.type] } })
     const got = match(here, [{ type: queue.type, ids: [queue.now], alone: true }])
@@ -276,6 +278,8 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     local += todo.filter((f) => plans.has(f.id)).length
 
     // ---- 本地认不出的交给模型 ----
+    // 用户选定了填哪一条的，或者这一批字段都说得清是哪一条的
+    const pointed = (at: (string | undefined)[]) => [...new Set([...chosen.map((c) => c.type), ...(pre.alone ? [pre.queue!.type] : []), ...(at.includes(undefined) ? [] : at.map((x) => x!.split('.')[0] as GroupType))])].filter((t) => at.some((x) => x?.startsWith(`${t}.`)))
     const memory = await siteMemory(vault.id, info.host)
     const searches = new Map<string, string>()
     // 有备注时，本地能填的也交给模型按备注重新判断，模型没给答案的仍用本地结果
@@ -299,7 +303,7 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
         for (let i = 0; i < asks.length; i += 50) {
           const batch = asks.slice(i, i + 50)
           const at = [...new Set(batch.map((f) => pre.match.slot.get(f.id)))]
-          const got = await askFill(info, batch, vault, docs, note, lang, signal, at.length === 1 ? at[0] : undefined)
+          const got = await askFill(info, batch, vault, docs, note, lang, signal, at, pointed(at))
           got.searches.forEach((q, id) => searches.set(id, q))
           for (const f of batch) {
             const slot = pre.match.slot.get(f.id)

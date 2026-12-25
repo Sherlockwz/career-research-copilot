@@ -17,6 +17,7 @@ import { norm } from '../lib/text.ts'
 import { shortTitles } from '../lib/ai.ts'
 import { startJob } from '../lib/jobs.ts'
 import { Avatar, Src, Combobox, day, HUES, hueOf, Icon, Modal, Pop, sure, toast, useLive, type Origin } from '../ui/kit.tsx'
+import { origins, view } from '../ui/cite.ts'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 import { Dock, Mark, size, useJobs } from './Dock.tsx'
 import { exportOne } from './Settings.tsx'
@@ -155,15 +156,7 @@ function Facts({ vault, docs, spot }: { vault: Vault; docs: Doc[]; spot?: Spot }
     const parts = (k: string) => Object.values(g.parts?.[k] ?? {}).flat()
     const all = item !== undefined ? g.parts?.[key!]?.[item] ?? originOf(g, key)
       : key ? (g.parts?.[key] ? parts(key) : originOf(g, key)) : [...originOf(g), ...everyField(g).flatMap(([k]) => [...(g.src?.[k] ? [g.src[k]] : []), ...parts(k)])]
-    const out = new Map<string, Origin>()
-    for (const f of all) {
-      // 自己写的、自己改过的没有出处
-      if (f.kind === 'say') continue
-      const d = f.kind === 'doc' ? docs.find((x) => (f.id ? x.id === f.id : x.name === f.name || x.title === f.name) && !x.gone) : undefined
-      const k = `${f.kind}:${d?.id ?? f.id ?? f.name}`
-      if (!out.has(k)) out.set(k, { from: f, ...(d ? { open: () => view(d, d.name) } : f.url ? { open: () => void open(f.url, '_blank', 'noopener') } : {}) })
-    }
-    return [...out.values()].sort((a, b) => a.from.at - b.from.at)
+    return origins(all, docs, (d) => view(d, d.name))
   }
   const basic = vault.groups.find((g) => g.type === 'basic')
   const facts = basic ? inOrder(basic) : []
@@ -250,14 +243,6 @@ function Entry({ vault, g, cite, pending }: { vault: Vault; g: Group; cite: Cite
 }
 
 // ---- 文件 ----
-const view = (d: Doc, name: string) => {
-  const u = URL.createObjectURL(d.blob)
-  const a = Object.assign(document.createElement('a'), { href: u })
-  if (/^(application\/pdf|image\/(?!svg)|text\/plain)/.test(d.mime)) a.target = '_blank'
-  else a.download = name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(u), 60_000)
-}
 
 const DRAG = 'text/x-shunshou'
 /** 左边是文件夹和文件，右边是选中的那一个。拖到文件夹上就放进去 */
@@ -304,7 +289,7 @@ function Files({ vault, docs }: { vault: Vault; docs: Doc[] }) {
   return (
     <div className="shelf">
       <section aria-label="文件夹" className={over === '' ? 'over' : ''} {...drop('')}>
-        <header><button className="btn slim" onClick={() => void add(dir ?? '')}><Icon n="plus" />新建文件夹</button><button className="btn slim plain" disabled={!loose.length} onClick={() => void sort()}>按类别归好</button></header>
+        <header><button className="btn slim" onClick={() => void add(dir ?? '')}><Icon n="plus" />新建文件夹</button><button className="btn slim plain" disabled={!loose.length} onClick={() => void sort()}>按类别</button></header>
         <div className="nodes">{level(root, 0)}</div>
       </section>
       <section aria-label="详情" className="detail">{dir !== undefined ? <FolderInfo key={dir} vault={vault} path={dir} count={docs.filter((d) => d.folder === dir || d.folder?.startsWith(`${dir}/`)).length} dirs={dirs} go={(p) => setAt(p && `dir:${p}`)} move={(to) => void put(`dir:${dir}`, to)} />

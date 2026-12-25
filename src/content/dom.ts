@@ -1,4 +1,5 @@
 // 在任意网页上找出可填写的控件，并推断它们的标签与所属区块
+import { foldsOf, late } from './fold.ts'
 import { mark } from '../lib/pics.ts'
 import type { FieldKind, GroupType, PageField } from '../lib/types.ts'
 import { QUALIFIED, sectionType } from '../lib/concepts.ts'
@@ -242,9 +243,12 @@ function optionText(el: HTMLElement): string {
 
 const ids = new WeakMap<Element, string>()
 let next = 0
+/** 内嵌的框架换了一页，编号不能又从头来：不然上一页的结果会安到这一页的字段上 */
+const salt = `${Math.round(performance.timeOrigin % 1e10).toString(36)}-`
 /** 认出过的自绘下拉框：选好以后不再显示「请选择」，仍要认得 */
 const drawn = new WeakSet<Element>()
-const idOf = (el: Element) => ids.get(el) ?? (ids.set(el, String(next++)), String(next - 1))
+export const plusId = (i: number) => `+${salt}${i}`
+const idOf = (el: Element) => ids.get(el) ?? (ids.set(el, salt + next++), ids.get(el)!)
 
 /** 画出来的下拉框上现在写着什么；看不出来返回 null */
 function faceOf(skin: HTMLElement): string | null {
@@ -568,11 +572,14 @@ function readRules(): string[] {
 export function mainText(limit: number): string {
   const pick = [document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]
   const texts = pick.map((r) => {
+    const { panels, titles } = foldsOf(r)
     const drop = new Set(r.querySelectorAll('nav,header,footer,aside'))
     const walk = (n: Node): string => {
       if (n.nodeType === Node.TEXT_NODE) return n.textContent ?? ''
-      if (!(n instanceof HTMLElement) || SKIP_TAG.has(n.tagName) || drop.has(n) || getComputedStyle(n).display === 'none') return ''
-      const t = [...n.childNodes].map(walk).join('')
+      if (!(n instanceof HTMLElement) || (SKIP_TAG.has(n.tagName) && !titles.has(n)) || drop.has(n) || (getComputedStyle(n).display === 'none' && !panels.has(n))) return ''
+      const more = late.get(n)
+      const t = [...n.childNodes].map(walk).join('') + (more ? `\n${walk(more)}` : '')
+      if (titles.has(n)) return `\n${t}\n`
       return /^(P|DIV|LI|SECTION|ARTICLE|H[1-6]|TR|BR|DD|DT|UL|OL)$/.test(n.tagName) ? `\n${t}\n` : t
     }
     return walk(r).replace(/[ \t\u00a0]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim()
@@ -581,7 +588,7 @@ export function mainText(limit: number): string {
 }
 
 /** 整理页面用：保留标题、列表、表格、代码和链接的层次，去掉导航与控件 */
-const mainRoot = () => ([document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]).find((r) => r.innerText.trim().length > 200) ?? document.body
+export const mainRoot = () => ([document.querySelector('main'), document.querySelector('article'), document.body].filter(Boolean) as HTMLElement[]).find((r) => r.innerText.trim().length > 200) ?? document.body
 /** 正文里值得留下的图片：够大，不是图标、头像、广告条 */
 export function pageImages(): { src: string; alt: string; w: number; h: number; main: boolean }[] {
   const seen = new Set<string>()
@@ -604,10 +611,15 @@ export function pageImages(): { src: string; alt: string; w: number; h: number; 
 /** pics 是要标出位置的图片地址，按顺序编号 */
 export function pageMarkdown(limit: number, pics: string[] = []): string {
   const root = mainRoot()
+  const { panels, titles } = foldsOf(root)
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'svg', 'NAV', 'FOOTER', 'ASIDE', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME', 'DIALOG'])
   const walk = (n: Node, depth = 0): string => {
     if (n.nodeType === Node.TEXT_NODE) return (n.textContent ?? '').replace(/\s+/g, ' ')
-    if (!(n instanceof HTMLElement) || skip.has(n.tagName) || n.getAttribute('aria-hidden') === 'true' || n.dataset.zhitian !== undefined || getComputedStyle(n).display === 'none') return ''
+    if (!(n instanceof HTMLElement) || (skip.has(n.tagName) && !titles.has(n)) || (n.getAttribute('aria-hidden') === 'true' && !panels.has(n)) || n.dataset.zhitian !== undefined || (getComputedStyle(n).display === 'none' && !panels.has(n))) return ''
+    const more = late.get(n)
+    if (more) { late.delete(n); try { return `${walk(n, depth)}\n${walk(more, depth)}\n` } finally { late.set(n, more) } }
+    // 展开用的标题，写成小标题
+    if (titles.has(n) && !/^H[1-6]$/.test(n.tagName) && !n.closest('h1,h2,h3,h4,h5,h6') && !n.querySelector('h1,h2,h3,h4,h5,h6')) return `\n### ${squash(n.textContent ?? '')}\n`
     const tag = n.tagName
     if (tag === 'PRE') return `\n\`\`\`\n${n.innerText.trim()}\n\`\`\`\n`
     if (tag === 'BR') return '\n'

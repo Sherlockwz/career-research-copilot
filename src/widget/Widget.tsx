@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type { Choice, Edit, FillResult, Group, GroupType, Mark, Doc, Outcome, PageField, Vault, WidgetRequest } from '../lib/types.ts'
 import { ADDABLE, analyze, type Analysis } from '../lib/ai.ts'
-import { docsOf, listVaults, updateDoc } from '../lib/db.ts'
+import { docsOf, getDoc, listVaults, updateDoc } from '../lib/db.ts'
 import { approve, attachDoc, choose, nameFields, nameOf, done, picked, preview, runFill, saveEdits, unsave, usable, waiting, watch, type AddPlan, type FillReport, type Preview, type Which } from '../lib/fill.ts'
 import { findRef } from '../lib/judge.ts'
 import { hasCjk } from '../lib/lang.ts'
@@ -12,7 +12,8 @@ import { changeEdits, getActiveVault, getModels, getSources, getUsage, modelRead
 import { live } from '../lib/review.ts'
 import { groupsOf, groupTitle, owner, pinned, resolveRef, sameEdit as same, vaultSize } from '../lib/vault.ts'
 import { within } from '../lib/wait.ts'
-import { Avatar, Combobox, Flow, fmt, Icon, msg, openManage, useLive, type Option } from '../ui/kit.tsx'
+import { Avatar, Combobox, Flow, fmt, Icon, msg, openManage, Src, useLive, type Option } from '../ui/kit.tsx'
+import { originsAt, view } from '../ui/cite.ts'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 import { canonicalKey, QUALIFIED, sectionType, TYPE_LABEL } from '../lib/concepts.ts'
 import { Clip } from './Clip.tsx'
@@ -271,7 +272,9 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const canAdd = !!pre && [...pre.adders, ...pre.loose].some((a) => !a.off)
   const title = !pre ? '正在识别' : report ? `已填 ${good} / ${total}` : n ? `${n} 项可填` : room && total ? '还能添加' : total ? '都填好了' : wait ? `${wait} 个文件待上传` : rows?.files.length ? '文件都传好了' : canAdd ? '添加到这个页面' : '这个页面没有表单'
   const ready = modelReady(models)
-  const using = pre && mine.current ? mine.current.list.flatMap((c) => c.ids.flatMap((id) => vault.groups.find((g) => g.id === id) ?? [])).map(groupTitle).join('、') : ''
+  // 只说和眼前这张表有关的
+  const types = new Set([...(pre?.match.slot.values() ?? [])].map((x) => x.split('.')[0] as GroupType))
+  const using = pre && mine.current ? mine.current.list.filter((c) => types.has(c.type) || types.has(COUSIN[c.type]!)).flatMap((c) => c.ids.flatMap((id) => vault.groups.find((g) => g.id === id) ?? [])).map(groupTitle).join('、') : ''
   // 说明都在按钮下面固定的一行里，不会把下面的内容顶下去
   const asked = vault.asks?.length ?? 0
   const line: { text: string; bad?: boolean; do?: { label: string; run: () => unknown } } =
@@ -355,7 +358,7 @@ function sorted(pre: Preview, r?: FillReport) {
     // 换了用户后没清掉的旧内容，也算没填上
     if (open.has(field.id) || (field.ours && x?.outcome === 'empty')) return { field, outcome: 'empty', note: x?.outcome === 'empty' ? x.note : x?.outcome === 'filled' && x.value ? `填过「${x.value.slice(0, 20)}」，被网页清空了` : '' }
     if (x?.outcome === 'ask' && x.value && field.ours) return { ...x, field, value }
-    return { field, outcome: 'filled', value, note: field.ours && x?.outcome === 'filled' ? x.note : '' }
+    return { field, outcome: 'filled', value, note: field.ours && x?.outcome === 'filled' ? x.note : '', ...(field.ours && (x?.ref ?? pre.match.home.get(field.id)) ? { ref: x?.ref ?? pre.match.home.get(field.id) } : {}) }
   })
   const files = list.filter((x) => x.field.kind === 'file').map((x): FillResult => {
     if (x.field.value) return { ...x, outcome: 'filled', value: x.field.value }
@@ -415,6 +418,8 @@ function Results({ pre, r, vault, onEdit, onLocate, onChoose, onApprove, onPick,
   const head = (x: FillResult) => { const i = xs.indexOf(x); const t = tell.part(x.field); return t && (i <= 0 || tell.part(xs[i - 1].field) !== t) ? <h3>{t}</h3> : null }
   const run = async (f: () => Promise<void>) => { setBusy(true); try { await f() } finally { setBusy(false) } }
   const put = by.ask.filter((x) => x.value)
+  /** 鼠标移上去看来源。自己在网页上填的没有 */
+  const cite = (x: FillResult) => (x.field.ours && x.value ? originsAt(vault, x.ref ?? findRef(vault, x.value) ?? undefined, pre?.docs ?? [], (d) => void getDoc(d.id).then((y) => y && view(y, y.name))) : [])
   return (
     <section className="res">
       <div className="segs" role="tablist">{SEGS.filter((k) => k !== 'file' || by.file.length || seg === 'file').map((k) => <button key={k} role="tab" aria-selected={seg === k} onClick={() => setSeg(k)}>{name(k)}<b>{size(k)}</b></button>)}<span className="grow" /><button className="link small" title="撤销填写" style={{ visibility: ours ? 'visible' : 'hidden' }} onClick={onUndo}>撤销</button></div>
@@ -423,14 +428,14 @@ function Results({ pre, r, vault, onEdit, onLocate, onChoose, onApprove, onPick,
           seg === 'file' ? <div className="pickone"><div className="upl"><button className="where" title="选文件" onClick={() => onPick(x.field)}>{tell.label(x.field)}</button><em className={x.outcome === 'filled' ? 'ok' : 'bad'}>{x.outcome === 'filled' ? '已上传' : '待上传'}</em></div>
             {x.outcome === 'filled' ? <div className="now"><b className="grow" title={x.value}>{x.value}</b><button className="link small" onClick={() => onPick(x.field)}>换一个</button></div>
             : x.choices?.length ? x.choices.map((c) => <button key={c.value} className="choice" disabled={busy} title={c.value} onClick={() => void run(() => onChoose(x.field, c))}><Icon n="file" /><span className="grow"><span>{c.value}</span></span><em>上传</em></button>) : null}
-            {x.outcome !== 'filled' && <button className="link small" onClick={() => onPick(x.field)}>{x.choices?.length ? '换一个文件' : '选择文件'}</button>}</div>
+            {x.outcome !== 'filled' && <button className="choice more" onClick={() => onPick(x.field)}><Icon n={x.choices?.length ? 'dots' : 'plus'} /><span>{x.choices?.length ? '选别的文件' : '选择文件'}</span></button>}</div>
           : x.outcome === 'ask' ? <div className="pickone"><div className="upl"><button className="where" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{tell.label(x.field)}</button>{!x.value && <button className="link small" onClick={() => onEdit(x.field)}>自己填</button>}</div>
-            {x.value && <button className="full" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{x.value.replace(/\|/g, '、')}</button>}
+            {x.value && <Src list={cite(x)}><button className="full" onClick={() => onLocate(x.field.id)}>{x.value.replace(/\|/g, '、')}</button></Src>}
             {x.note && x.value && <small className="why">{x.from ? translated(x.from, 400) : x.note}</small>}
             {x.value && <div className="now do"><button className="btn slim" disabled={busy} aria-label={`接受${nameOf(x.field, steps)}`} onClick={() => void run(() => onApprove([x]))}>接受</button><button className="btn slim quiet" aria-label={`修改${nameOf(x.field, steps)}`} onClick={() => onEdit(x.field)}>修改</button></div>}
             {x.note && !x.value && (!x.choices?.length || /不够详细/.test(x.note)) && <small className="why">{x.note}</small>}
             {x.choices?.filter((c) => c.value !== x.value).map((c) => <button key={c.value} className="choice" disabled={busy} title={c.value} onClick={() => void run(() => onChoose(x.field, c))}><span className="grow"><span>{c.value.replace(/\|/g, '、')}</span>{why(c, x.field.kind === 'long') && <small>{why(c, x.field.kind === 'long')}</small>}</span></button>)}</div>
-          : <button onClick={() => onLocate(x.field.id)} title="在页面中定位">{tell.label(x.field)}<span>{x.outcome !== 'empty' && <b title={x.value}>{x.value}</b>}{(x.note || (x.outcome === 'empty' && r)) && <small>{x.note || (r!.results.some((y) => y.field.id === x.field.id) ? '还空着' : '刚出现，点继续填写')}</small>}</span></button>}</>}</Flow> : <p className="none">{pre ? '没有' : ''}</p>}
+          : <Src list={cite(x)}><button className="one" onClick={() => onLocate(x.field.id)} title={x.outcome === 'empty' ? '在页面中定位' : undefined}>{tell.label(x.field)}<span>{x.outcome !== 'empty' && <b title={x.value}>{x.value}</b>}{(x.note || (x.outcome === 'empty' && r)) && <small>{x.note || (r!.results.some((y) => y.field.id === x.field.id) ? '还空着' : '刚出现，点继续填写')}</small>}</span></button></Src>}</>}</Flow> : <p className="none">{pre ? '没有' : ''}</p>}
       </div>
       <div className="res-foot">{seg === 'ask' && put.length > 1 && <button className="link small" disabled={busy} onClick={() => void run(() => onApprove(put))}>全部接受（{put.length} 项）</button>}</div>
     </section>
@@ -573,8 +578,8 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
       await drop(known.map((k) => k.e))
     })()
   }, [known])
-  const tick = (e: Edit, off: boolean) => { setAll((xs) => xs.map((x) => (same(x, e) ? { ...x, off } : x))); void changeEdits((xs) => xs.map((x) => (same(x, e) ? { ...x, off } : x))) }
-  const chosen = show.filter((e) => !e.off)
+  /** 不想存的叉掉，之后不再提 */
+  const skip = (es: Edit[]) => { setAll((xs) => xs.filter((x) => !es.some((e) => same(x, e)))); void drop(es) }
   /** 用户改过的去处：原来的一块 → 存到哪里 */
   const [to, setTo] = useState<Record<string, string>>({})
   // 从「修改」过来的，改好就把清单打开，看一眼存到哪里
@@ -594,7 +599,7 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
       // 刚打完字就点过来的，也要算上
       await page.flush(tabId)
       const { edits = [] } = (await chrome.storage.session.get('edits')) as { edits?: Edit[] }
-      const chosen = pinned(vault, edits).filter((e) => !e.off && e.vaultId === vault.id && e.host === host && !foundAt(vault, e))
+      const chosen = pinned(vault, edits).filter((e) => e.vaultId === vault.id && e.host === host && !foundAt(vault, e))
       if (!chosen.length) { setOpen(true); return }
       // 说清楚存到了哪一条
       const where = [...Map.groupBy(chosen, spotOf)].map(([at, es]) => `${places(vault, at).find((o) => o.id === (to[at] ?? homeOf(vault, at, es, here)))?.label ?? TYPE_LABEL.basic}：${es.map((e) => zh.get(e.sig)?.zh ?? zh.get(e.sig)?.own ?? e.label).join('、')}`).join('；')
@@ -608,10 +613,11 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
     <section className="learn">
       {open && show.length > 0 && <div className="learn-list">{parts.map(([at, es]) => <section key={at}>
         <div className="learn-to"><span>存到</span><Combobox inline label="存到哪里" search="搜索" value={to[at] ?? homeOf(vault, at, es, here)} options={places(vault, at)} onChange={(x) => setTo((y) => ({ ...y, [at]: x }))} /></div>
-        {es.map((e) => <label key={`${e.sig}|${at}`}><input type="checkbox" checked={!e.off} onChange={(x) => tick(e, !x.target.checked)} /><Label zh={zh.get(e.sig)?.zh} own={zh.get(e.sig)?.own ?? e.label} /><b title={e.value}>{e.value}</b></label>)}
+        {es.map((e) => <div className="learn-row" key={`${e.sig}|${at}`}><Label zh={zh.get(e.sig)?.zh} own={zh.get(e.sig)?.own ?? e.label} /><b title={e.value}>{e.value}</b><button className="icon" title="不存" aria-label={`不存 ${e.label}`} onClick={() => skip([e])}><Icon n="x" /></button></div>)}
       </section>)}</div>}
       {said ? <p className={`clip ${said.bad ? 'bad' : ''}`} role="status" title={said.text}>{said.text}</p> : <button className="learn-n" aria-expanded={open} onClick={() => setOpen(!open)}>你补填了 {show.length} 项<Icon n="down" /></button>}
-      {show.length > 0 && <button className="btn main slim" disabled={busy} onClick={() => void save()}>{busy ? '正在存' : chosen.length && chosen.length < show.length ? `存 ${chosen.length} 项` : '存进资料'}</button>}
+      {show.length > 0 && <button className="btn main slim" disabled={busy} onClick={() => void save()}>{busy ? '正在存' : '存进资料'}</button>}
+      {show.length > 0 && <button className="icon" title="都不存" aria-label="都不存" disabled={busy} onClick={() => { setOpen(false); skip(show) }}><Icon n="x" /></button>}
     </section>
   )
 }
@@ -629,7 +635,7 @@ function Read({ tabId, vault, info, a, setA, onClip, buttons, children }: { tabI
     setErr('')
     void (async () => {
       try {
-        const text = await page.pageText(tabId, 7000)
+        const text = await page.pageText(tabId, 24_000, true)
         if (text.length < 60 && !buttons.length) throw new Error('页面上没有足够的文字')
         const got = await analyze(info, text, vault, buttons.map((b) => ({ id: b.id, title: b.title ?? '' })))
         if (on) setA(got)

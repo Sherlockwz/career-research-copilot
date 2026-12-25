@@ -1,13 +1,17 @@
 // 模型给的答案能不能直接填：有依据、对得上才填，拿不准的交给用户选，凭空的丢掉
 import type { Answered } from './ai.ts'
+import { examOf } from './concepts.ts'
 import { hasCjk, needsZh, toChinese, toEnglish, type Lang } from './lang.ts'
 import { accepts, adapt, ASPECT, COUSIN, IDENT, translated, vague, type DocRef } from './match.ts'
-import { norm } from './text.ts'
-import type { Choice, FillPlan, GroupType, PageField, Vault } from './types.ts'
+import { norm, parseDate } from './text.ts'
+import type { Choice, FillPlan, Group, GroupType, PageField, Vault } from './types.ts'
 import { basicOf, everyField, groupsOf, resolveRef, variant } from './vault.ts'
 
 /** 本地匹配的把握低于这个数就不直接填 */
 export const SURE = 0.72
+
+const DATE_BOX = /y{2,4}\W?m{1,2}|年.?月/i
+const MONTH = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b,?/gi
 
 interface Ground { vault: Vault; docs: DocRef[]; known: string; note: string; lang: Lang }
 /** 判断模型的回答能不能直接填。有依据、对得上的才填；其余只作为选项交给用户；凭空的数字、语言不对的丢掉 */
@@ -35,6 +39,8 @@ function ground(f: PageField, a: Answered, { vault, known, note, lang }: Ground)
   }
   const value = text && adapt(f, text)
   if (!value || vague(f, value)) return null
+  // 只收年月的框，别的内容不列出来
+  if (!f.options.length && f.kind !== 'long' && DATE_BOX.test(f.placeholder) && (!parseDate(value) || /[^\d\s./\-~年月日至]/.test(value.replace(MONTH, '')))) return null
   if (!f.options.length && lang === 'en' && hasCjk(value)) return null
   // 要求中文的框，不收没翻译的外文
   if (!f.options.length && lang === 'zh' && ref && needsZh(ref, value)) return null
@@ -56,20 +62,34 @@ function ground(f: PageField, a: Answered, { vault, known, note, lang }: Ground)
   return { value, ref, sure: false }
 }
 
+/** 能互相参照的几类。填工作经历时，教育经历不沾边 */
+const KIN: GroupType[][] = [['education'], ['work', 'internship'], ['project', 'research', 'publication'], ['exam', 'language', 'certificate'], ['certificate', 'award']]
+export const stray = (type: GroupType, other: GroupType): boolean => type !== other && KIN.some((k) => k.includes(type)) && KIN.some((k) => k.includes(other)) && !KIN.some((k) => k.includes(type) && k.includes(other))
+const numbers = (s: string) => (s.match(/\d+(\.\d+)?/g) ?? []).map((x) => String(+x))
+
 /** 这个字段说的是 slot 这一条：模型拿别的条目来答的不要，把名称填进「编号」「状态」这类字段的也不要 */
 export function keepTo(f: PageField, slot: string | undefined, a: Answered | undefined, v: Vault): Answered | undefined {
   if (!slot || !a) return a
   const type = slot.split('.')[0] as GroupType
-  const away = (ref: string) => { const [t, i, ...k] = ref.split('.'); return (t === type || t === COUSIN[type]) && `${t}.${i}` !== slot ? k.join('.') : '' }
+  const away = (ref: string) => { const [t, i, ...k] = ref.split('.'); return stray(type, t as GroupType) || ((t === type || t === COUSIN[type]) && `${t}.${i}` !== slot) ? k.join('.') : '' }
   const said = a.ref ?? a.text.match(/^@(\w+\.\d+\..+)$/)?.[1]
   if (said) {
     return away(said) || (!f.options.length && said === `${slot}.${IDENT[type]}` && ASPECT.test(f.label.toLowerCase())) ? undefined : a
   }
+  const own0 = groupsOf(v, type)[+slot.split('.')[1]]
+  // 选了填哪一场考试，别的考试就不要出现
+  if (type === 'exam') { const [x, y] = [examOf(a.text), examOf(own0?.fields.title ?? '')]; if (x && y && x !== y) return undefined }
   if (f.options.length) return a
+  // 混进了别的条目里的数字
+  if (f.kind !== 'long') {
+    const nums = (gs: Group[]) => new Set(gs.flatMap((x) => everyField(x).flatMap(([, y]) => numbers(y))))
+    const mine = nums(v.groups.filter((x) => x === own0 || x.type === 'basic'))
+    const theirs = nums(v.groups.filter((x) => x !== own0 && x.type !== 'basic'))
+    if (numbers(a.text).some((n) => !mine.has(n) && theirs.has(n))) return undefined
+  }
   const at = findRef(v, a.text)
   if (!at || !away(at)) return a
-  const g = groupsOf(v, type)[+slot.split('.')[1]]
-  const own = g && everyField(g).find(([, x]) => norm(x) === norm(a.text))
+  const own = own0 && everyField(own0).find(([, x]) => norm(x) === norm(a.text))
   return own ? { text: a.text, ref: `${slot}.${own[0].replace(/^~/, '')}` } : undefined
 }
 

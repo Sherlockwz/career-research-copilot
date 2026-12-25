@@ -231,11 +231,14 @@ type Blocks = Map<GroupType, { value: string; ours: boolean }[]>
 
 const PAPER = /期刊|刊物|刊名|会议名|作者|\bdoi\b|影响因子|收录|卷号?$|期号|论文|\bissn\b|journal|\bauthors?\b|authorship|impact factor|conference (name|title)|publication|publisher|citation/i
 const NOT_PAPER = /学校|院校|学院|公司|单位名|雇主|\bschool\b|university|college|employer|company|导师|立项|经费|funding|budget|principal investigator/i
+/** 要填分数、考试日期的，说的是一场考试 */
+const MARKS = /听力|阅读(?!并)|写作|口语|总分|考试(日期|时间)|出分|listening|reading|writing|speaking|(total|overall|test|result) (score|band)|test date|date of (the )?test/i
 /** 区块标题写的是「科研项目」「研究成果」，里面填的却是期刊、作者，那就是论文，不能存到项目经历里 */
 export function tidySections(fields: PageField[]): PageField[] {
   const to = new Map<string, string>()
   for (const [section, all] of Map.groupBy(fields, (f) => f.section)) {
     const t = sectionType(section)
+    if (t === 'language' && !examOf(section) && new Set(all.flatMap((f) => (f.options.length ? [] : f.label.match(MARKS)?.[0].toLowerCase() ?? []))).size > 1) { to.set(section, `考试成绩${to.size ? ` ${to.size + 1}` : ''}`); continue }
     if (t && !['project', 'research', 'work', 'award', 'publication'].includes(t)) continue
     const own = [...new Set(all.map((f) => f.label))]
     if (t === 'publication' || own.length > 30 || own.filter((l) => PAPER.test(l)).length < 2 || own.some((l) => NOT_PAPER.test(l))) continue

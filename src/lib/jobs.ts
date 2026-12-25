@@ -9,6 +9,8 @@ export interface Job {
   /** 正在做什么 */
   step: string
   at: number
+  /** 正在处理用户的回答，进度显示在「提交回答」里 */
+  reply?: boolean
   /** 排队中 */
   waiting?: boolean
   /** 结束后的一句说明；没有说明的直接消失 */
@@ -43,10 +45,10 @@ async function enter(lane: string, size: number, signal: AbortSignal): Promise<(
 
 type Out = Job['end'] | string | void
 /** 开始一件事。返回是否做成；停止的不算出错，直接消失 */
-export async function startJob(j: Pick<Job, 'id' | 'vaultId' | 'name' | 'icon'> & { step?: string; lane?: string; size?: number }, run: (h: Hand) => Promise<Out>): Promise<boolean> {
+export async function startJob(j: Pick<Job, 'id' | 'vaultId' | 'name' | 'icon' | 'reply'> & { step?: string; lane?: string; size?: number }, run: (h: Hand) => Promise<Out>): Promise<boolean> {
   if (all.some((x) => x.id === j.id && !x.end)) return false
   const ctl = new AbortController()
-  put([...all.filter((x) => x.id !== j.id), { id: j.id, vaultId: j.vaultId, name: j.name, icon: j.icon, step: j.step ?? '', at: Date.now(), waiting: true, stop: () => ctl.abort() }])
+  put([...all.filter((x) => x.id !== j.id), { id: j.id, vaultId: j.vaultId, name: j.name, icon: j.icon, reply: j.reply, step: j.step ?? '', at: Date.now(), waiting: true, stop: () => ctl.abort() }])
   let leave: (() => void) | undefined
   try {
     leave = await enter(j.lane ?? j.id, j.size ?? 1, ctl.signal)
