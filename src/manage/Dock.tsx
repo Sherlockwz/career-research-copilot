@@ -7,7 +7,7 @@ import { dropJob, jobs, onJobs, startJob, type Hand, type Job } from '../lib/job
 import { accept, blocks, live, reject, type Answer, type Block } from '../lib/review.ts'
 import { gather, named } from '../lib/sources.ts'
 import { getDraft, setActiveVault, setDraft } from '../lib/store.ts'
-import { fieldName, owner } from '../lib/vault.ts'
+import { fieldName, whose } from '../lib/vault.ts'
 import { Flow, Icon, msg, sure, toast, useLater } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 
@@ -47,6 +47,15 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
   // 新来的在最下面，挨着输入框
   const last = turns.at(-1)?.id
   const had = useRef(last)
+  // 提问都答完、改动都处理完的，这一段整个消失，不留一句话在那里
+  const open = useRef(new Set<string>())
+  useEffect(() => {
+    for (const t of turns) {
+      if (t.asks.length || t.blocks.length) open.current.add(t.id)
+      else if (t.job && !t.job.end) open.current.delete(t.id)
+      else if (open.current.has(t.id) && t.job?.end && !t.job.end.bad && !t.job.end.tidy) dropJob(t.id)
+    }
+  })
   useEffect(() => { if (last && last !== had.current) setTimeout(() => feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: 'smooth' }), 240); had.current = last }, [last])
   const files = async (fs: File[]) => {
     if (!fs.length) return
@@ -102,7 +111,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
     if (open && !ready) throw new Error('先选一个模型，回答要交给它更新资料')
     const r = asks.length ? await answerAsks(vault.id, asks, look('', h), h) : null
     setAnswers((x) => Object.fromEntries(Object.entries(x).filter(([id]) => !filled.some((c) => c.id === id))))
-    return r?.reply || ''
+    if (r?.reply) toast(r.reply)
   })
 
   // 整个页面都能接文件
@@ -172,11 +181,11 @@ function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
     return t
   }
   for (const d of docs) {
-    const other = d.held?.groups.find((g) => g.type === 'basic')?.fields.name
+    const other = d.held && (d.who?.name ?? d.held.groups.find((g) => g.type === 'basic')?.fields.name)
     if (!QUEUED.includes(d.status) && !other) continue
     const t = at({ kind: 'doc', id: d.id, name: d.name, at: d.createdAt })
     if (QUEUED.includes(d.status)) t.doc = d
-    if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${owner(vault).name}」。怎么处理？`, options: ['是同一个，存进来', `放到「${other}」名下`, '内容不要'] })
+    if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${whose(vault)[0] ?? vault.name}」。怎么处理？`, options: ['是同一个，存进来', `放到「${other}」名下`, '内容不要'] })
   }
   for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: local(a) ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold && !a.join && !a.read })
   for (const b of blocks(vault)) at(b.from).blocks.push(b)

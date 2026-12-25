@@ -4,6 +4,7 @@ import { share } from './whole.ts'
 import { closeness, packs, tokens } from './room.ts'
 import { canonicalKey, CONCEPTS, examOf, QUALIFIED, isKnown, keyLabel, PAPER_NAMES, paperOf, TYPE_LABEL } from './concepts.ts'
 import { hasCjk, type Lang } from './lang.ts'
+import { likePerson, samePerson } from './person.ts'
 import { norm, parseDate, placeOf, sameWord } from './text.ts'
 
 export const uid = () => crypto.randomUUID().slice(0, 8)
@@ -526,14 +527,16 @@ export function applyOps(v: Vault, ops: Ops, from: From): Conflict[] {
 
 /** 解析出的姓名与用户资料不同：多半传错了人的文件 */
 export function nameMismatch(v: Vault, ex: Extraction): string | null {
-  const mine = basicOf(v)
   const theirs = ex.groups.find((g) => g.type === 'basic')?.fields
-  if (!mine.name || !theirs?.name) return null
-  const known = [mine.name, mine.nameEn].filter(Boolean).map((x) => norm(x!))
-  // 中英文写法不同无法判断真伪，不拦
-  const cjk = (s: string) => /[\u4e00-\u9fff]/.test(s)
-  if (known.includes(norm(theirs.name)) || cjk(theirs.name) !== cjk(mine.name)) return null
-  return theirs.name
+  const name = theirs?.name || theirs?.nameEn
+  if (!name) return null
+  return samePerson(whose(v), [theirs!.name, theirs!.nameEn, ex.nameEn]) === false ? name : null
+}
+/** 这份资料是谁的：资料里的姓名；还没有姓名时，用户名看着像人名也算 */
+export function whose(v: Vault): string[] {
+  const { name, nameEn } = owner(v)
+  if (name || nameEn) return [name, nameEn].filter(Boolean)
+  return !v.unnamed && v.kind === 'person' && likePerson(v.name) ? [v.name] : []
 }
 
 /** 就地合并：只补空缺、不覆盖已有值；对不上的以冲突形式返回，由用户决定 */

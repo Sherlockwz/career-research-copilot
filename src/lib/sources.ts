@@ -13,7 +13,7 @@ import { BROAD } from './refresh.ts'
 import { absorbInto } from './review.ts'
 import { getIndex, getModels, modelReady, patchSource, saveIndex, saveSource, sourcesOf } from './store.ts'
 import { norm } from './text.ts'
-import { basicOf, identify, nameMismatch, owner, uid } from './vault.ts'
+import { identify, nameMismatch, owner, uid, whose } from './vault.ts'
 import { fetchPage, signIn } from './web.ts'
 
 const DAY = 86_400_000
@@ -200,7 +200,7 @@ export async function absorbSource(vault: Vault, s: Source, note: string, { step
   await updateVault(vault.id, (v) => {
     const n = v.asks?.length ?? 0
     other = nameMismatch(v, ex)
-    if (other) v.asks = [...(v.asks ?? []), { id: uid(), from, at: Date.now(), q: `「${s.name}」里写的主人是「${other}」，现有资料是「${basicOf(v).name}」，要存进来吗？`, options: ['是同一个，存进来', '不存'], hold: ex }]
+    if (other) v.asks = [...(v.asks ?? []), { id: uid(), from, at: Date.now(), q: `「${s.name}」里写的主人是「${other}」，现有资料是「${whose(v)[0]}」，要存进来吗？`, options: ['是同一个，存进来', '不存'], hold: ex }]
     else { identify(v, ex.groups.find((g) => g.type === 'basic')?.fields.name, ex.kind, taken); made = absorbInto(v, ex, from).length }
     asked = (v.asks?.length ?? 0) - n
     if (loose && !other && mayChange(s.url) && !v.asks?.some((a) => a.join && same(a.join.url, s.url))) v.asks = [...(v.asks ?? []), { id: uid(), from, at: Date.now(), q: '这个网页以后可能会更新，要加进连接器吗？', options: JOIN.map(([t]) => t), join: { ...s, at: Date.now() } }]

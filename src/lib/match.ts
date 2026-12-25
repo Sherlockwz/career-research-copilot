@@ -610,16 +610,18 @@ export function accepts(accept: string, name: string, mime: string): boolean {
   return list.some((a) => a === '*' || a === '*/*' || a === ext || a === mime || (a.endsWith('/*') && mime.startsWith(a.slice(0, -1))) || (a === '.jpeg' && ext === '.jpg') || (a === '.jpg' && ext === '.jpeg'))
 }
 
-export interface DocRef { id: string; name: string; mime: string; category: string; title: string; titleEn: string; createdAt: number; file?: string; fileEn?: string }
+export interface DocRef { id: string; name: string; mime: string; category: string; title: string; titleEn: string; createdAt: number; file?: string; fileEn?: string; who?: { name: string; nameEn?: string } }
 
 export const cleanName = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110)
 export const extOf = (name: string) => name.match(/\.[A-Za-z0-9]{1,5}$/)?.[0].toLowerCase() ?? ''
 /** 上传用的文件名：默认是 姓名_文件名，中英文各一版；用户改过的照用户的 */
-export function fileName(v: { name: string; nameEn?: string }, d: Pick<DocRef, 'name' | 'title' | 'titleEn' | 'file' | 'fileEn'>, lang: 'zh' | 'en'): string {
+export function fileName(v: { name: string; nameEn?: string }, d: Pick<DocRef, 'name' | 'title' | 'titleEn' | 'file' | 'fileEn' | 'who'>, lang: 'zh' | 'en'): string {
   const ext = extOf(d.name)
   const own = lang === 'zh' ? d.file : d.fileEn
   if (own) return cleanName(own) + ext
   const base = d.name.slice(0, d.name.length - ext.length)
+  // 是别人的文件就写别人的姓名
+  if (d.who) v = d.who
   const parts = lang === 'zh' ? [v.name, d.title || base] : [v.nameEn || v.name, d.titleEn || d.title || base]
   return cleanName(parts.filter(Boolean).join('_')) + ext
 }

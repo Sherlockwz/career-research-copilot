@@ -99,7 +99,8 @@ try {
   assert.equal(await t2.locator('.state').count(), 0, '进度只在按钮里')
   assert.equal((await t2.locator('.reply-go').boundingBox()).height, size.height)
   if (shots) await m.screenshot({ path: `${shots}/f-busy.png` })
-  await t2.getByText('按你的回答，不需要再改什么').waitFor()
+  await t2.waitFor({ state: 'detached' })
+  await m.locator('.toast', { hasText: '资料没有变化' }).waitFor()
   step('提交回答：进度显示在按钮里，高度不变')
 
   await m.getByRole('tab', { name: /^文件/ }).click()

@@ -2,7 +2,7 @@
 import { norm } from './text.ts'
 import type { Ask, Change, Conflict, Extraction, From, Group, Vault } from './types.ts'
 import { paperOf, TYPE_LABEL } from './concepts.ts'
-import { applyOps, askPapers, moveStray, everyField, fieldName, groupTitle, itemize, LIST, mergeExtraction, byHand, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
+import { applyOps, askPapers, moveStray, everyField, fieldName, groupTitle, itemize, itemKey, itemsOf, LIST, mergeExtraction, byHand, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
 
 const same = (a: From, b: From) => a.kind === b.kind && (a.id ?? a.name) === (b.id ?? b.name)
 
@@ -60,6 +60,24 @@ export function accept(v: Vault, ids: string[]): void {
   // 接受过其中一处，来源就保留
   for (const c of live(v)) if (on.has(c.id)) for (const x of rest) if (x.group === c.group && same(x.from, c.from)) x.was = undefined
   v.changes = rest
+}
+
+/** 这份文件不是这个人的：以前从它写进来的内容列成待确认的删除；别处也写过的、手动改过的留着 */
+export function pullOut(v: Vault, from: From): Change[] {
+  const own = (xs: From[]) => xs.length > 0 && xs.every((f) => f.kind === from.kind && f.id === from.id)
+  // 还没接受的直接还原
+  reject(v, live(v).filter((c) => c.from.kind === from.kind && c.from.id === from.id).map((c) => c.id))
+  v.asks = v.asks?.filter((a) => !(a.from.kind === from.kind && a.from.id === from.id))
+  return track(v, from, () => {
+    for (const g of v.groups) for (const [k, x] of everyField(g)) {
+      const parts = g.parts?.[k]
+      if (!parts) { if (own(originOf(g, k))) putField(g, k, undefined); continue }
+      const list = LIST.test(k)
+      const keep = (list ? itemsOf(x) : x.split('\n')).filter((i) => !own(parts[list ? itemKey(i) : norm(i)] ?? originOf(g, k)))
+      putField(g, k, keep.join(list ? '、' : '\n') || undefined)
+    }
+    v.groups = v.groups.filter((g) => g.type === 'basic' || everyField(g).length)
+  })
 }
 
 export function reject(v: Vault, ids: string[]): void {

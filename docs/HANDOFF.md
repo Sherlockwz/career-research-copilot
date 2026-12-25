@@ -20,6 +20,7 @@ src/lib/fill.ts            ★ 一键填写的完整流程
 src/lib/judge.ts           ★ 模型的答案能不能直接填（纯函数）；keepTo 保证答案只出自选中的那一条
 src/lib/whole.ts           ★ 读文件时照原文补齐正文，找出漏掉的内容（纯函数）
 src/lib/pics.ts            ★ 图片在笔记里的位置：占位、找位置、把正文切成几段（纯函数）
+src/lib/person.ts          两个名字是不是同一个人：中文对拼音看姓（纯函数）
 src/lib/room.ts            ★ 内容太长时怎么分：估大小、按段落切、相关的排前面（纯函数）；模型一次能读多少在 llm.ts 的 room / refit
 src/lib/shelf.ts           ★ 文件夹的增删改移、按用户的话找文件、核对数字是不是原文里有的（纯函数）
 src/content/fold.ts        点开才显示的栏目：找出来、读全、点开的再收回去

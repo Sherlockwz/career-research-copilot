@@ -103,6 +103,10 @@ export interface Doc {
   conflicts?: { key: string; current: string; incoming: string }[]
   /** 文件上的姓名与用户资料不一致时，先存在这里等用户确认 */
   held?: Extraction
+  /** 文件上写的是另一个人的姓名，文件名用这个 */
+  who?: { name: string; nameEn?: string }
+  /** 用户确认过：姓名虽不同，就是这个用户的 */
+  same?: boolean
   createdAt: number
 }
 export type DocMeta = Omit<Doc, 'blob'>

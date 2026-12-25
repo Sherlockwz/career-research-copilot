@@ -11,8 +11,8 @@ import { norm } from './text.ts'
 import { keepWhole } from './whole.ts'
 import { getModels, modelReady, saveSource, sourcesOf } from './store.ts'
 import { foldersOf, freePath, grounded, join as path, moved, nameOf, parentOf, SAYS_FILE, whichFiles, type FileRef } from './shelf.ts'
-import { absorbInto, answerText, applyTracked, ask, settle, type Answer } from './review.ts'
-import { basicOf, groupTitle, identify, nameMismatch, uid, type Ops } from './vault.ts'
+import { absorbInto, answerText, applyTracked, ask, pullOut, settle, type Answer } from './review.ts'
+import { basicOf, groupTitle, identify, nameMismatch, owner, uid, whose, type Ops } from './vault.ts'
 
 export const MAX_FILE = 25 * 1024 * 1024
 
@@ -91,20 +91,44 @@ async function parse(id: string, { signal, step }: Hand): Promise<string | undef
   }
 }
 
+const docFrom = (d: DocMeta): From => ({ kind: 'doc', id: d.id, name: d.name, at: d.createdAt })
+/** 文件名上写着另一个用户的姓名，而没有写这个用户的 */
+function writtenOn(file: string, v: Vault, others: Vault[]): Doc['who'] {
+  const on = (x: Vault) => whose(x).some((n) => n.length > 1 && norm(file).includes(norm(n)))
+  const o = v.kind === 'org' || on(v) ? undefined : others.find((x) => x.kind !== 'org' && on(x))
+  return o && owner(o).name ? owner(o) : undefined
+}
+/** 以前存的文件，文件名上写着别人的，不再套上这个用户的姓名 */
+export async function nameOthers(vaultId: string): Promise<void> {
+  const all = await listVaults()
+  const v = all.find((x) => x.id === vaultId)
+  if (!v) return
+  for (const d of await docsOf(vaultId)) {
+    if (d.who || d.same || d.status !== 'done') continue
+    const who = writtenOn(d.name, v, all.filter((x) => x !== v))
+    if (who) await updateDoc(d.id, (x) => { x.who = who })
+  }
+}
 const nameIn = (ex: Extraction) => ex.groups.find((g) => g.type === 'basic')?.fields.name
 async function absorb(d: DocMeta, ex: Extraction, force = false): Promise<number> {
   let held = false
   let made = 0
-  const taken = (await listVaults()).filter((v) => v.id !== d.vaultId).map((v) => v.name)
-  const from = { kind: 'doc' as const, id: d.id, name: d.name, at: d.createdAt }
+  let who: Doc['who']
+  const others = (await listVaults()).filter((v) => v.id !== d.vaultId)
+  const taken = others.map((v) => v.name)
+  const from = docFrom(d)
   await updateVault(d.vaultId, (v) => {
-    held = !force && !!nameMismatch(v, ex)
+    const b = ex.groups.find((g) => g.type === 'basic')?.fields
+    const other = nameMismatch(v, ex)
+    // 里面没写姓名的，看文件名上是不是写着别的用户
+    who = other ? { name: other, nameEn: b?.nameEn } : b?.name ? undefined : writtenOn(d.name, v, others)
+    held = !force && !d.same && !!who
     if (held) return
     identify(v, nameIn(ex), ex.kind, taken)
     const asks = v.asks?.length ?? 0
     made = absorbInto(v, ex, from).length + (v.asks?.length ?? 0) - asks
   })
-  await updateDoc(d.id, (x) => { x.status = 'done'; x.held = held ? ex : undefined })
+  await updateDoc(d.id, (x) => { x.status = 'done'; x.held = held ? ex : undefined; x.who = held ? who : undefined })
   if (d.once) await dropOriginal(d.id)
   return held ? 1 : made
 }
@@ -120,21 +144,28 @@ export async function dropOriginal(id: string) {
 /** 用户确认：姓名虽不同，仍属于这个用户资料 */
 export async function acceptHeld(id: string) {
   const d = await getDoc(id)
-  if (d?.held) await absorb(d, d.held, true)
+  if (!d?.held) return
+  await updateDoc(id, (x) => { x.same = true })
+  await absorb(d, d.held, true)
 }
 /** 用户确认：内容不要，文件留着（选了不留原件的一起删掉） */
 export async function refuseHeld(id: string) {
+  const d = await getDoc(id)
+  if (d) await updateVault(d.vaultId, (v) => { pullOut(v, docFrom(d)) })
   await updateDoc(id, (x) => { x.held = undefined })
   await dropOriginal(id)
 }
 /** 用户确认：这是另一个人的文件，移到（或新建）对应的用户资料 */
 export async function moveHeld(id: string): Promise<Vault | null> {
   const d = await getDoc(id)
-  const name = d?.held && nameIn(d.held)
+  const name = d?.held && (d.who?.name ?? nameIn(d.held))
   if (!d?.held || !name) return null
   const v = (await listVaults()).find((x) => x.name === name || x.groups.some((g) => g.type === 'basic' && g.fields.name === name)) ?? (await createVault(name, d.held.kind))
   const ex = d.held
-  await updateDoc(id, (x) => { x.vaultId = v.id })
+  await updateVault(d.vaultId, (x) => { pullOut(x, docFrom(d)) })
+  // 那边已经有同一份、也整理过了，这份就不要了
+  if ((await docsOf(v.id)).some((x) => x.id !== id && x.hash === d.hash && x.status === 'done')) { await deleteDoc(id); return v }
+  await updateDoc(id, (x) => { x.vaultId = v.id; x.folder = undefined })
   await absorb({ ...d, vaultId: v.id }, ex, true)
   return v
 }
@@ -280,6 +311,7 @@ export async function answerAsks(vaultId: string, answers: Answer[], look: Look,
     for (const h of held) absorbInto(v, h.ex, h.from)
   })
   for (const s of join) await saveSource(s)
+  const only = rest.length === answers.length
   const sum: Said = { made: 0, asked: 0, reply: '' }
   for (const { q, ids } of read) {
     const got = await readFor(vaultId, q.read!.text, ids, q.from, q.read!.text, hand)
@@ -291,7 +323,7 @@ export async function answerAsks(vaultId: string, answers: Answer[], look: Look,
   const got = await say(vaultId, answerText(rest), rest[0].ask.from, look, '', hand, true)
   const done = new Set(rest.map((r) => r.ask.id))
   await updateVault(vaultId, (v) => { v.asks = v.asks?.filter((x) => !done.has(x.id)) })
-  if (!got.made && !got.asked && !got.reply) got.reply = '按你的回答，不需要再改什么'
+  if (only && !got.made && !got.asked && !got.reply) got.reply = '资料没有变化'
   return { made: sum.made + got.made, asked: sum.asked + got.asked, reply: [sum.reply, got.reply].filter(Boolean).join('；') }
 }
 

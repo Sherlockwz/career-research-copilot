@@ -46,7 +46,7 @@ export interface Preview {
 export interface Which { type: GroupType; /** 放得下几条 */ room: number; ids: string[]; /** 还一项都没填 */ blank: boolean }
 
 const docRefs = async (vaultId: string): Promise<DocRef[]> =>
-  (await docsOf(vaultId)).filter((d) => !d.held && !d.gone && d.status !== 'staged').map(({ id, name, mime, category, title, titleEn = '', createdAt, file, fileEn }) => ({ id, name, mime, category, title, titleEn, createdAt, file, fileEn }))
+  (await docsOf(vaultId)).filter((d) => !d.held && !d.gone && d.status !== 'staged').map(({ id, name, mime, category, title, titleEn = '', createdAt, file, fileEn, who }) => ({ id, name, mime, category, title, titleEn, createdAt, file, fileEn, who }))
 const EARLY = /(start|begin)\w* (with|from) .{0,24}(bachelor|earliest|first|lowest)|earliest .{0,12}first|bachelor.{0,40}(first|followed by).{0,30}master|从(本科|高中|最早|最低).{0,8}(开始|起|填)|由(远|低)(及|到)(近|高)|(^|[^倒])(正序|时间顺序)/i
 
 /** 只读页面并做本地匹配，不联网、不花 token。填写窗口打开时自动调用 */

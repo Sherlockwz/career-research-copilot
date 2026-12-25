@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'rea
 import type { Change, Doc, Group, GroupType, Source, SourceIndex, Vault } from '../lib/types.ts'
 import { BASIC_PARTS, basicPart, TYPE_LABEL } from '../lib/concepts.ts'
 import { deleteDoc, deleteVault, docsOf, updateDoc, updateVault } from '../lib/db.ts'
-import { adoptConflicts, dropFolder, newFolder, parseDoc, placeDoc, placeFolder, sortDocs } from '../lib/ingest.ts'
+import { adoptConflicts, dropFolder, nameOthers, newFolder, parseDoc, placeDoc, placeFolder, sortDocs } from '../lib/ingest.ts'
 import { cleanFolder, foldersOf, nameOf as dirName, parentOf, shelve, type Shelf } from '../lib/shelf.ts'
 import { cleanName, extOf, fileName } from '../lib/match.ts'
 import { pathOf } from '../lib/mcp.ts'
@@ -44,10 +44,11 @@ export function Dossier({ vault }: { vault: Vault }) {
     if (ready) for (const d of docs ?? []) if (d.status === 'pending') parse(d)
   }, [docs, ready])
   useTitles(vault, ready)
+  useEffect(() => { void nameOthers(id) }, [id])
   useEffect(() => { void sourcesOf(id).then((s) => refreshDue(s, true)) }, [id])
   // 都读到了再一起显示，避免一块一块跳出来
   if (!models || !docs || !sources) return <><main className="page" /><aside className="dock" /></>
-  const kept = docs.filter((d) => !d.held && !d.gone && d.status !== 'staged')
+  const kept = docs.filter((d) => !d.gone && d.status !== 'staged')
   const count: Record<Tab, number> = { 资料: 0, 文件: kept.length, 连接器: sources.length, 填写记忆: 0 }
   const connect = (address: string, token: string, every?: number) =>
     startJob({ id: `link:${address}`, vaultId: id, name: address.replace(/^https?:\/\//, ''), icon: 'plug', step: '正在连接' }, async (h) => {
