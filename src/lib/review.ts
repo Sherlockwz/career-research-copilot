@@ -2,7 +2,7 @@
 import { norm } from './text.ts'
 import type { Ask, Change, Conflict, Extraction, From, Group, Vault } from './types.ts'
 import { paperOf, TYPE_LABEL } from './concepts.ts'
-import { applyOps, askPapers, moveStray, everyField, fieldName, groupTitle, itemize, LIST, mergeExtraction, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
+import { applyOps, askPapers, moveStray, everyField, fieldName, groupTitle, itemize, LIST, mergeExtraction, byHand, originOf, putField, readField, sectionTitle, uid, type Ops } from './vault.ts'
 
 const same = (a: From, b: From) => a.kind === b.kind && (a.id ?? a.name) === (b.id ?? b.name)
 
@@ -21,7 +21,7 @@ export function track(v: Vault, from: From, fn: () => void): Change[] {
       const was = readField(b, k)
       if (x.trim() === was) continue
       if (LIST.test(k) && was) itemize(g, k, was, originOf(b, k), from)
-      else g.src = { ...g.src, [k]: from }
+      else g.src = { ...g.src, [k]: from.kind === 'say' ? byHand(was ? originOf(b, k) : [], from) : from }
     }
     // 整条都是这轮新增、还没确认的，不再逐字段记
     if (old.some((c) => c.group === g.id && c.kind === 'add')) continue
@@ -153,7 +153,7 @@ export function settle(v: Vault, answers: Answer[]): { ask: Ask; answer: Answer 
       putField(g, a.fix.key, value)
       // 两段都留：每一行还能看出是哪份文件写的
       if (both) g.parts = { ...g.parts, [a.fix.key]: { ...Object.fromEntries(a.fix.current.split('\n').map((x) => [norm(x), g.parts?.[a.fix!.key]?.[norm(x)] ?? prior])), ...Object.fromEntries(a.fix.incoming.split('\n').map((x) => [norm(x), [a.from]])) } }
-      else g.src = { ...g.src, [a.fix.key]: text ? { kind: 'say', name: '你', at: Date.now() } : a.from }
+      else g.src = { ...g.src, [a.fix.key]: text ? byHand([...prior, a.from], { kind: 'say', name: '你', at: Date.now() }) : a.from }
     }
     v.asks = v.asks!.filter((x) => x !== a)
   }

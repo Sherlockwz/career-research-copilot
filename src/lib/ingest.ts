@@ -1,7 +1,7 @@
 // 文件入库：先保存原件，再解析合并。解析失败不影响文件保存与后续作为附件上传。
 import type { Ask, Doc, DocMeta, Extraction, From, Source, Vault } from './types.ts'
 import { chunks, edit, extract, pairLine, PER_CALL, remarkLine } from './ai.ts'
-import type { ImagePart } from './llm.ts'
+import { room, type ImagePart } from './llm.ts'
 import { startJob, type Hand } from './jobs.ts'
 import { createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, updateVault } from './db.ts'
 import { readDoc, sha } from './docs.ts'
@@ -218,7 +218,7 @@ export async function readFor(vaultId: string, text: string, ids: string[], said
     try {
       const c = await readDoc(d.name, d.mime, d.blob, { signal, on: step })
       if (!c) { notes.push(`「${d.name}」这种格式读不了`); continue }
-      const parts: { text: string; images: ImagePart[] }[] = c.text.replace(/\s/g, '').length >= 40 || !c.images.length ? chunks(c.text).map((t) => ({ text: t, images: [] })) : []
+      const parts: { text: string; images: ImagePart[] }[] = c.text.replace(/\s/g, '').length >= 40 || !c.images.length ? chunks(c.text, Math.max(1200, Math.min(9000, Math.floor(await room(8000) * 0.5)))).map((t) => ({ text: t, images: [] })) : []
       for (let k = 0; k < c.images.length; k += PER_CALL) parts.push({ text: '', images: c.images.slice(k, k + PER_CALL) })
       if (!parts.length) { notes.push(`「${d.name}」里没有读到内容`); continue }
       let lost = 0

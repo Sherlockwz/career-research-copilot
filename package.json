@@ -1,6 +1,6 @@
 {
   "name": "shunshou",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "private": true,
   "description": "顺手：网页填写与整理助手，多用户资料、文件解析、连接器",
   "type": "module",

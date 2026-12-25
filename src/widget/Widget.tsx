@@ -53,8 +53,6 @@ export function Widget() {
     <div className="w">
       {!vault || !vaults.some((v) => vaultSize(v) || linked(v)) ? (
         <><Top title="还没有资料" close={close} /><div className="w-body"><button className="btn main big" onClick={() => openManage()}>去添加资料</button></div></>
-      ) : at.req.mode === 'pick' && at.req.field ? (
-        <Pick key={at.req.at} tabId={at.tabId} field={at.req.field} vaults={users} vault={vault} close={close} />
       ) : (
         <Fill tabId={at.tabId} req={at.req} vaults={users} vault={vault} close={close} />
       )}
@@ -72,7 +70,7 @@ const UserLine = ({ vaults, vault }: { vaults: Vault[]; vault: Vault }) => (
 )
 
 // ---- 上传框：先选文件，再定上传时用什么名字 ----
-function Pick({ tabId, field: f, vaults, vault, close, back }: { tabId: number; field: PageField; vaults: Vault[]; vault: Vault; close: () => void; /** 从填写结果里进来的，传完回到结果 */ back?: () => void }) {
+function Pick({ tabId, field: f, vaults, vault, close, back, done }: { tabId: number; field: PageField; vaults: Vault[]; vault: Vault; close: () => void; back: () => void; /** 传好了 */ done: () => void }) {
   const docs = useLive(() => docsOf(vault.id), [vault.id])
   const [id, setId] = useState('')
   const [way, setWay] = useState<'zh' | 'en'>(hasCjk(f.label) || !f.label ? 'zh' : 'en')
@@ -100,12 +98,12 @@ function Pick({ tabId, field: f, vaults, vault, close, back }: { tabId: number; 
       // 等网页反应的工夫，用户可能已经去点了另一个上传框
       if (!alive.current) return
       if (why) setNote(why)
-      else (back ?? close)()
+      else done()
     } catch (e) { setNote(msg(e)) } finally { setBusy(false) }
   }
   const row = (k: 'zh' | 'en') => (
     <div className={`name ${way === k ? 'on' : ''}`}><input type="radio" name="name" aria-label={k === 'zh' ? '用中文名' : '用英文名'} checked={way === k} onChange={() => setWay(k)} />
-      <input className="own" aria-label={k === 'zh' ? '中文文件名' : '英文文件名'} value={names[k] ?? preset(k)} onFocus={() => setWay(k)} onChange={(e) => { const x = e.target.value; setNames((y) => ({ ...y, [k]: x })) }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void use() }} /><span className="dim">{ext}</span></div>
+      <textarea className="own tall" rows={1} spellCheck={false} aria-label={k === 'zh' ? '中文文件名' : '英文文件名'} value={names[k] ?? preset(k)} onFocus={() => setWay(k)} onChange={(e) => { const x = e.target.value.replace(/\n+/g, ' '); setNames((y) => ({ ...y, [k]: x })) }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void use() } }} /><span className="dim">{ext}</span></div>
   )
   return (
     <>
@@ -145,7 +143,9 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const kept = useRef<Which[]>([])
   if (pre?.which.length) kept.current = pre.which
   /** 正在为哪个上传框另选文件 */
-  const [pick, setPick] = useState<PageField>()
+  const [pick, setPick] = useState<{ field: PageField; /** 从网页上的按钮点进来的，传完就收起 */ once?: boolean } | undefined>(() => (req.mode === 'pick' && req.field ? { field: req.field, once: true } : undefined))
+  /** 眼前这一页有哪些字段，用来发现换了一页 */
+  const seen = useRef<{ load: PageLoad; path: string; ids: string[] }>(undefined)
   // 分析结果留着，切走再回来不用重新分析；换了用户或页面才作废
   const [read, setRead] = useState<{ key: string; a: Analysis }>()
   const abort = useRef<AbortController>(null)
@@ -169,6 +169,18 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
       const p = await see()
       print.current = await page.fingerprint(tabId)
       setPre(p)
+      // 换了一页：正在做的那一步说的是上一页，回到眼前这一页
+      const was = seen.current
+      const ids = p.fields.map((f) => f.id)
+      seen.current = { load: p.info.load, path: p.info.path, ids }
+      const turned = !!was && (was.load !== p.info.load || was.path !== p.info.path || (was.ids.length > 0 && !was.ids.some((x) => ids.includes(x))))
+      setPick((x) => {
+        if (!x || p.fields.some((f) => f.id === x.field.id)) return x
+        // 上传组件自己重画了一遍，还是同一个框
+        const same = turned ? undefined : p.fields.find((f) => f.kind === 'file' && f.label === x.field.label && f.section === x.field.section)
+        return same ? { ...x, field: same } : undefined
+      })
+      if (turned) { setView((v) => (v === 'which' || v === 'add' ? 'fill' : v)); toPage(tabId, { type: 'status', text: '' }) }
       // 多步表单换了一页：上次的结果不再对应眼前的字段
       const here = new Set(p.fields.map((f) => f.id))
       setReport((r) => (r && r.info.load === p.info.load && r.results.filter((x) => here.has(x.field.id)).length * 2 >= r.results.length ? r : undefined))
@@ -260,6 +272,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
     } else if (looks.current++ < 4) { const t = setTimeout(() => void look(), 900); return () => clearTimeout(t) }
     else { looks.current = 0; void setQueue(tabId, { ...rest, now: undefined, left: [q.now, ...q.left] }).then(look) }
   }, [pre, step])
+  useEffect(() => { setPick(req.mode === 'pick' && req.field ? { field: req.field, once: true } : undefined) }, [req.at])
   useEffect(() => { if (req.go && Date.now() - req.at < 10_000) void start() }, [req.at])
   useEffect(() => () => abort.current?.abort(), [])
 
@@ -294,7 +307,8 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const run = (add: AddPlan[], off: string[]) => { setView('fill'); setReport(undefined); void picked(tabId, vault.id, pre!.info.host, add.flatMap((x) => x.ids), off).then(() => fill(undefined, add)) }
   const acts = <><button className="btn" aria-pressed={view === 'read'} disabled={!pre || !ready} title={ready ? undefined : '先选一个模型'} onClick={() => setView('read')}>分析这个页面</button>
     <button className="btn" aria-pressed={view === 'clip'} disabled={!pre} onClick={() => setView('clip')}>整理到连接器</button></>
-  if (pick) return <Pick tabId={tabId} field={pick} vaults={vaults} vault={vault} close={close} back={() => { setPick(undefined); void look() }} />
+  const leave = () => { setPick(undefined); void look() }
+  if (pick) return <Pick key={req.at} tabId={tabId} field={pick.field} vaults={vaults} vault={vault} close={close} back={leave} done={() => { leave(); if (pick.once) close() }} />
   /** 改掉几项的结果，再看一眼页面 */
   const settle = async (xs: FillResult[]) => {
     const by = new Map(xs.map((x) => [x.field.id, x]))
@@ -335,7 +349,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
           } catch (e) { setError(msg(e)) }
         }} onApprove={async (xs) => {
           try { await approve(tabId, vault, pre!, xs); await settle(xs.map((x) => ({ ...x, outcome: 'filled', note: '', choices: undefined }))) } catch (e) { setError(msg(e)) }
-        }} onPick={(f) => { void page.locate(tabId, f.id); setPick(f) }} onUndo={async () => { await page.undo(tabId); if (pre) await done(tabId, vault.id, pre.info.host, [], [...(mine.current?.list.flatMap((c) => c.ids) ?? []), ...(pre.alone ? [pre.queue!.now!] : [])]); mine.current = undefined; setReport(undefined); toPage(tabId, { type: 'status', text: '' }); await look() }} />
+        }} onPick={(f) => { void page.locate(tabId, f.id); setPick({ field: f }) }} onUndo={async () => { await page.undo(tabId); if (pre) await done(tabId, vault.id, pre.info.host, [], [...(mine.current?.list.flatMap((c) => c.ids) ?? []), ...(pre.alone ? [pre.queue!.now!] : [])]); mine.current = undefined; setReport(undefined); toPage(tabId, { type: 'status', text: '' }); await look() }} />
       </div>
       {view === 'fill' && !bare && <Learn tabId={tabId} vault={vault} host={pre?.info.host ?? ''} pre={pre} fixing={fixing} />}
       {!(bare && view === 'fill') && <footer className="w-foot">{acts}</footer>}
@@ -629,23 +643,26 @@ function Read({ tabId, vault, info, a, setA, onClip, buttons, children }: { tabI
   const [err, setErr] = useState('')
   const [copied, setCopied] = useState(false)
   const [again, setAgain] = useState(0)
+  const [step, setStep] = useState('')
   useEffect(() => {
     if (a) return
     let on = true
+    const ctl = new AbortController()
     setErr('')
+    setStep('正在读网页')
     void (async () => {
       try {
-        const text = await page.pageText(tabId, 24_000, true)
+        const text = await page.pageText(tabId, page.ALL, true)
         if (text.length < 60 && !buttons.length) throw new Error('页面上没有足够的文字')
-        const got = await analyze(info, text, vault, buttons.map((b) => ({ id: b.id, title: b.title ?? '' })))
+        const got = await analyze(info, text, vault, buttons.map((b) => ({ id: b.id, title: b.title ?? '' })), { signal: ctl.signal, step: (s) => on && setStep(s) })
         if (on) setA(got)
       } catch (e) { if (on) setErr(msg(e)) }
     })()
-    return () => { on = false }
+    return () => { on = false; ctl.abort() }
   }, [again])
   const list = (t: string, xs: string[]) => xs.length > 0 && <section><h2>{t}</h2><ul className="dots">{xs.map((x) => <li key={x}>{x}</li>)}</ul></section>
   if (err) return <p className="say bad" role="alert">{err}<button className="link" onClick={() => setAgain(again + 1)}>重试</button></p>
-  if (!a) return <p className="say"><span className="spin" />正在对照资料分析</p>
+  if (!a) return <p className="say"><span className="spin" />{step}</p>
   return (
     <div className="read">
       <p>{a.summary}</p>{children}{list('契合点', a.match)}{list('差距', a.gap)}{list('建议', a.advice)}

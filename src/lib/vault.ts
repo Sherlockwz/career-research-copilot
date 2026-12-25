@@ -1,6 +1,7 @@
 // 用户资料的纯数据操作：取值、排序、合并、冲突检测
 import type { Conflict, Doubt, Edit, Extraction, From, Group, GroupType, Kind, Vault } from './types.ts'
 import { share } from './whole.ts'
+import { closeness, packs, tokens } from './room.ts'
 import { canonicalKey, CONCEPTS, examOf, QUALIFIED, isKnown, keyLabel, PAPER_NAMES, paperOf, TYPE_LABEL } from './concepts.ts'
 import { hasCjk, type Lang } from './lang.ts'
 import { norm, parseDate, placeOf, sameWord } from './text.ts'
@@ -278,7 +279,11 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
   }
   for (const type of new Set(v.groups.map((g) => g.type))) groupsOf(v, type).forEach((g, i) => slots.set(`${type}.${i}`, g))
 
-  const seen = (g: Group | undefined, key: string, host: string) => { if (g) g.src = { ...g.src, [key]: { kind: 'page', name: host, at: Date.now() } } }
+  const write = (g: Group, key: string, value: string, host: string) => {
+    const was = g.fields[key]?.trim()
+    g.fields[key] = value
+    if (was !== value.trim()) g.src = { ...g.src, [key]: byHand(was ? originOf(g, key) : [], { kind: 'page', name: host, at: Date.now() }) }
+  }
   // 写入日期后顺序可能变了，返回的引用按改完之后的顺序算
   const made: (() => string)[] = []
   const at = (g: Group, key: string) => made.push(() => `${g.type}.${groupsOf(v, g.type).indexOf(g)}.${key}`)
@@ -289,8 +294,7 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
     if (test) {
       let g = groupsOf(v, 'exam').find((x) => examOf(x.fields.title ?? '') === test[1])
       if (!g) v.groups.push((g = { id: uid(), type: 'exam', fields: { title: test[1] }, from: [{ kind: 'page', name: e.host, at: Date.now() }] }))
-      g.fields[test[2]] = e.value
-      seen(g, test[2], e.host)
+      write(g, test[2], e.value, e.host)
       at(g, test[2])
       continue
     }
@@ -300,22 +304,20 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
     if (spot) {
       let g = paper(v, spot.title)
       if (!g) v.groups.push((g = { id: uid(), type: 'document', fields: { title: spot.title }, from: [{ kind: 'page', name: e.host, at: Date.now() }] }))
-      g.fields[spot.key] = e.value
-      seen(g, spot.key, e.host)
+      write(g, spot.key, e.value, e.host)
       at(g, spot.key)
       continue
     }
     const m = e.ref?.match(/^(\w+)\.(\d+)\.(.+)$/)
     if (m) {
       const g = slot(m[1] as GroupType, +m[2])
-      g.fields[m[3]] = e.value
-      seen(g, m[3], e.host)
+      write(g, m[3], e.value, e.host)
       at(g, m[3])
       continue
     }
     if (e.ref) {
-      writeRef(v, e.ref, e.value)
-      seen(ensureBasic(v), e.ref.slice(e.ref.indexOf('.') + 1), e.host)
+      if (e.ref.startsWith('basic.')) write(ensureBasic(v), e.ref.slice(6), e.value, e.host)
+      else writeRef(v, e.ref, e.value)
       made.push(() => e.ref!)
       continue
     }
@@ -328,8 +330,7 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
       continue
     }
     const key = ensureBasic(v).aka?.[e.label.trim()] ?? canonicalKey('basic', e.label, v.kind)
-    ensureBasic(v).fields[key] = e.value
-    seen(ensureBasic(v), key, e.host)
+    write(ensureBasic(v), key, e.value, e.host)
     made.push(() => `basic.${key}`)
   }
   return made.map((f) => f())
@@ -337,17 +338,26 @@ export function applyEdits(v: Vault, edits: Edit[]): string[] {
 
 /** 这个字段的内容从哪里来 */
 export const originOf = (g: Group, key?: string): From[] =>
-  (key && g.src?.[key] ? [g.src[key]] : g.from ?? (g.source ? [{ kind: 'doc', name: g.source, at: 0 }] : []))
+  (key && g.src?.[key] ? [g.src[key].kind === 'say' ? { was: [], ...g.src[key] } : g.src[key]] : g.from ?? (g.source ? [{ kind: 'doc', name: g.source, at: 0 }] : []))
+/** 用户手动改了一项：记下改的日期，原来从哪里来的也留着 */
+export function byHand(prior: From[], from: From): From {
+  const was = prior.flatMap((f) => (f.kind === 'say' ? f.was ?? [] : [...(f.was ?? []), { ...f, was: undefined }])).map(({ was: _, ...f }) => f)
+  return { ...from, was: was.filter((f, i) => was.findIndex((x) => x.kind === f.kind && (x.id ?? x.name) === (f.id ?? f.name)) === i) }
+}
 /** 用户自己在资料页改的一个字段 */
 export function setField(g: Group, key: string, value: string): void {
-  if (!value) { putField(g, key, undefined); if (g.src) delete g.src[key]; return }
+  if (!value) { putField(g, key, undefined); if (g.src) delete g.src[key]; if (g.parts) delete g.parts[key]; return }
   const was = readField(g, key)
-  const you: From = { kind: 'say', name: '你', at: Date.now() }
+  const you: From = { kind: 'say', name: '你', at: Date.now(), was: [] }
   const prior = originOf(g, key)
+  const lines = Object.values(g.parts?.[key] ?? {}).flat()
   putField(g, key, value)
   // 一项一项的内容只把新加的那几项记成自己写的
   if (LIST.test(key) && was) itemize(g, key, was, prior, you)
-  else g.src = { ...g.src, [key]: you }
+  else {
+    g.src = { ...g.src, [key]: byHand(was ? (lines.length ? lines : prior) : [], you) }
+    if (g.parts) delete g.parts[key]
+  }
 }
 
 /** 一项一项列出来的内容：技能、课程、爱好 */
@@ -366,9 +376,12 @@ export const vaultSize = (v: Vault) => v.groups.reduce((n, g) => n + everyField(
 
 /** 给模型看的紧凑文本。长文本默认截断，只有需要撰写长答案时才给全 */
 /** lang：有这种语言的版本时只给这一种；both：两种语言都给，键前面带 ~ 的是另一种 */
-export function vaultContext(v: Vault, full: boolean, { skip = () => false, lang, both }: { skip?: (ref: string) => boolean; lang?: Lang; both?: boolean } = {}): string {
+type Shown = { skip?: (ref: string) => boolean; lang?: Lang; both?: boolean }
+export const vaultContext = (v: Vault, full: boolean, how: Shown = {}): string => vaultLines(v, full, how).join('\n')
+/** 一条资料一行 */
+export function vaultLines(v: Vault, full: boolean, { skip = () => false, lang, both }: Shown = {}): string[] {
   const lines: string[] = []
-  const cut = full ? 600 : 48
+  const cut = full ? Infinity : 48
   const types = [...new Set(v.groups.map((g) => g.type))]
   for (const type of types) {
     const gs = type === 'basic' ? [ensureBasic(v)] : groupsOf(v, type)
@@ -381,7 +394,26 @@ export function vaultContext(v: Vault, full: boolean, { skip = () => false, lang
       if (kv.length) lines.push(`[${pre}] ${kv.join(' | ')}`)
     })
   }
-  return lines.join('\n')
+  return lines
+}
+/** 资料太多时，和 about 有关的写全，其余的只列名称 */
+export function vaultBrief(v: Vault, room: number, about: string, how: Shown = {}): string {
+  const lines = vaultLines(v, true, how)
+  if (tokens(lines.join('\n')) <= room) return lines.join('\n')
+  const near = closeness(lines, about)
+  const short = lines.map((l) => {
+    const [, type, i] = l.match(/^\[(\w+)(?:\.(\d+))?\]/) ?? []
+    return i === undefined ? '' : `[${type}.${i}] ${groupTitle(groupsOf(v, type as GroupType)[+i]).slice(0, 60)}（没有写全）`
+  })
+  const on = new Set<number>()
+  let left = room - tokens(short.join('\n'))
+  for (const i of lines.map((_, i) => i).sort((a, b) => +(b === 0) - +(a === 0) || near[b] - near[a])) {
+    const size = tokens(lines[i]) - tokens(short[i])
+    if (size > left) continue
+    left -= size
+    on.add(i)
+  }
+  return lines.map((l, i) => (on.has(i) ? l : short[i] || packs([l], Math.max(200, left))[0].join('\n'))).filter(Boolean).join('\n')
 }
 
 // ---- 解析结果合并 ----

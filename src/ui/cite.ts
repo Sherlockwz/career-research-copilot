@@ -17,16 +17,17 @@ export const view = (d: Doc, name: string) => {
 export const fromsOf = (g: Group, key: string): From[] => (g.parts?.[key] ? Object.values(g.parts[key]).flat() : originOf(g, key))
 
 type Ref = { id: string; name: string; title?: string; gone?: boolean }
-/** 同一个来源只列一次，早的在前。自己写的、自己改过的没有出处 */
+/** 同一个来源只列一次，早的在前。手动改过的，原来的来源照列，最后写改的日期 */
 export function origins<D extends Ref>(all: From[], docs: D[], open: (d: D) => void): Origin[] {
   const out = new Map<string, Origin>()
-  for (const f of all) {
-    if (f.kind === 'say') continue
+  let hand: From | undefined
+  for (const f of all.flatMap((x) => [...(x.was ?? []), x])) {
+    if (f.kind === 'say') { if (f.was && f.at > (hand?.at ?? 0)) hand = f; continue }
     const d = f.kind === 'doc' ? docs.find((x) => (f.id ? x.id === f.id : x.name === f.name || x.title === f.name) && !x.gone) : undefined
     const k = `${f.kind}:${d?.id ?? f.id ?? f.name}`
     if (!out.has(k)) out.set(k, { from: f, ...(d ? { open: () => open(d) } : f.url ? { open: () => void window.open(f.url, '_blank', 'noopener') } : {}) })
   }
-  return [...out.values()].sort((a, b) => a.from.at - b.from.at)
+  return [...[...out.values()].sort((a, b) => a.from.at - b.from.at), ...(hand ? [{ from: hand }] : [])]
 }
 
 /** 填进网页的这一项来自哪里。没有文件之类的出处，就写是资料里的哪一条 */

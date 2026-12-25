@@ -11,6 +11,9 @@ const dist = new URL('../../dist', import.meta.url).pathname
 const shots = process.env.SHOTS
 const step = (s) => console.log('✓', s)
 const calls = []
+/** 模型一次最多装多少，0 是不限 */
+let tiny = 0
+let over = 0
 
 const css = '<!doctype html><meta charset="utf-8"><style>body{font:14px sans-serif;margin:20px}p{display:grid;grid-template-columns:220px 320px;margin:10px 0}</style>'
 const row = (id, label, ph = '') => `<p><label for="${id}">* ${label}：</label><input id="${id}" name="${id}" placeholder="${ph}"></p>`
@@ -28,8 +31,11 @@ ${[['STUDY MODE', 'Normal Period (Full-Time) - PhD Degree: 48 months'], ['TUITIO
 <script>document.querySelectorAll('.hd').forEach((h)=>h.onclick=()=>{document.querySelectorAll('.item').forEach((x)=>x.classList.toggle('on',x===h.parentNode))})
 lb.onclick=()=>{const on=lb.getAttribute('aria-expanded')==='true';lb.setAttribute('aria-expanded',String(!on));lz.hidden=on;if(!on&&!lz.textContent)setTimeout(()=>{lz.innerHTML='<p style="display:block">Submit the online form before 31 March</p>'},300)}</script>`
 
+const LONG = `${css}<title>很长的介绍</title><main>${Array.from({ length: 40 }, (_, i) => `<h2>第 ${i} 节</h2><p style="display:block">要点${i}：第 ${i} 项要求</p><p style="display:block">${'这一段是普通的介绍文字，没有要紧的内容。'.repeat(14)}</p>`).join('')}</main>`
 const reply = (system, user) => {
   if (system.includes('翻译成指定的语言')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|.*\|"(.*)"$/gm)].map((x) => [x[1], { 星桥示例科技: 'Xingqiao Example Tech', 后端工程师: 'Backend Engineer' }[x[2]] ?? ''])) }
+  if (system.includes('网页很长，分几部分读')) return { text: (user.match(/要点\d+：[^\n]*/g) ?? []).join('\n') }
+  if (system.includes('整理成一篇便于以后查阅的笔记')) return { title: 'T', markdown: (user.match(/要点\d+：[^\n]*/g) ?? []).join('\n') }
   if (system.includes('对照个人资料分析')) return { summary: '博士项目介绍', match: ['有工作经历'], gap: [], advice: [] }
   if (!system.includes('网页表单')) return {}
   // 故意乱答：拿别的考试、教育经历来凑
@@ -46,13 +52,14 @@ const server = createServer(async (req, res) => {
   let b = ''
   for await (const x of req) b += x
   if (req.url.endsWith('/chat/completions')) {
-    const [{ content: system }, { content: user }] = JSON.parse(b).messages
+    const { messages: [{ content: system }, { content: user }], max_tokens = 0 } = JSON.parse(b)
+    if (tiny && (system.length + user.length) * 0.6 + max_tokens > tiny) { over++; res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: `This model's maximum context length is ${tiny} tokens. However, you requested ${max_tokens} output tokens (max_tokens).` } })) }
     calls.push({ system, user })
     res.writeHead(200, { 'content-type': 'application/json' })
     return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(reply(system, user)) } }], usage: {} }))
   }
   res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' })
-  res.end({ '/lang': LANG, '/work': WORK, '/edu': EDU, '/fold': FOLD }[req.url] ?? HOST)
+  res.end({ '/lang': LANG, '/work': WORK, '/edu': EDU, '/fold': FOLD, '/long': LONG }[req.url] ?? HOST)
 })
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
@@ -80,7 +87,9 @@ try {
     const t = db.transaction(['vaults'], 'readwrite')
     t.objectStore('vaults').clear(); t.objectStore('vaults').put(v)
     await new Promise((ok) => { t.oncomplete = ok }); db.close()
-    await chrome.storage.local.set({ activeVault: 'v1', models: { active: 'p|m', providers: [{ id: 'p', protocol: 'openai', baseUrl: base, apiKey: 'k', models: ['m'], at: Date.now() }] } })
+    // 很早的版本把工作经历里的公司名记成了本人的一项，那一项后来没了
+    const by = (k) => ({ ref: `basic.工作经历${k}`, at: 1, by: 'user' })
+    await chrome.storage.local.set({ 'memory:v1': { [new URL(base).host]: { 'nameoforganization|work|text': by('Name of Organization') } }, activeVault: 'v1', models: { active: 'p|m', providers: [{ id: 'p', protocol: 'openai', baseUrl: base, apiKey: 'k', models: ['m'], at: Date.now() }] } })
   }, [VAULT, base])
   p = await ctx.newPage()
   const open = async (path) => {
@@ -128,7 +137,24 @@ try {
   step('框架里换了一步：上一页的结果不带过来；工作经历只用工作经历填')
 
   await w.getByRole('tab', { name: /文件上传/ }).click()
-  await w.getByRole('button', { name: '选择文件' }).waitFor()
+  await w.getByRole('button', { name: '选择文件' }).click()
+  await w.getByRole('heading', { name: /^选文件/ }).waitFor()
+  // 正在选文件时换了一页
+  await inner().goto(`${base}/lang`)
+  await w.getByRole('heading', { name: /项可填/ }).waitFor()
+  assert.equal(await w.getByText(/Position|选文件/).count(), 0)
+  await inner().goto(`${base}/work`)
+  await inner().getByRole('button', { name: '从这里选择' }).click().catch(() => {})
+  await w.getByRole('heading', { name: /^选文件|项可填/ }).waitFor()
+  await inner().goto(`${base}/lang`)
+  await until('认出换了页', async () => (await w.locator('.res-list').innerText().catch(() => '')).includes('Listening'))
+  await inner().goto(`${base}/work`)
+  await until('回到工作经历', async () => (await w.locator('.res-list').innerText().catch(() => '')).includes('Organization'))
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  await idle()
+  assert.equal(await val('#org'), 'Xingqiao Example Tech')
+  step('选文件时网页换了一步，窗口马上回到眼前这一页')
   await inner().locator('#loc').pressSequentially('Hangzhou')
   await inner().locator('#pt').selectOption('Part-time job')
   await w.getByRole('button', { name: /你补填了/ }).click()
@@ -156,6 +182,28 @@ try {
   for (const x of ['### STUDY MODE', '### TUITION FEE', '### HOW TO APPLY', 'RMB 60,000', 'before 31 March']) assert.ok(md.includes(x), md)
   assert.deepEqual(await p.evaluate(() => [document.querySelectorAll('.item.on').length, document.querySelector('.item').className, lb.getAttribute('aria-expanded'), lz.hidden]), [1, 'item on', 'false', true])
   step('要点开的栏目都读到了：藏着的直接读，点开才加载的点一下再收回去，网页恢复原样；弹窗不读')
+
+  // 装不下的模型
+  tiny = 6000
+  await open('/long')
+  calls.length = 0
+  await w.getByRole('button', { name: '分析这个页面' }).click()
+  await w.getByText('博士项目介绍').waitFor({ timeout: 30000 })
+  const last = calls.find((c) => c.system.includes('对照个人资料分析')).user
+  for (let i = 0; i < 40; i++) assert.ok(last.includes(`要点${i}：`), `漏了第 ${i} 节`)
+  assert.ok(last.includes('星桥示例科技'))
+  assert.ok(over > 0 && over < 4, `超了 ${over} 次`)
+  assert.ok(calls.length > 2)
+  step(`网页太长、模型装不下：分 ${calls.length - 1} 部分读完再分析，一节不漏；装得下多少只问一次`)
+  over = 0
+  await p.reload(); await p.waitForTimeout(500)
+  await open('/work')
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  await idle()
+  assert.equal(over, 0)
+  assert.equal(await p.locator('#org').inputValue(), 'Xingqiao Example Tech')
+  step('记住了模型能装多少，填写时不再超')
   console.log('全部通过')
 } catch (e) {
   console.error(e)

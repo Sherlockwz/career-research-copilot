@@ -64,7 +64,8 @@ export function Src({ list, children }: { list: Origin[]; children: ReactNode })
       {children}
       {at && <span className="src-pop" style={at} role="tooltip" onPointerOver={(e) => { e.stopPropagation(); clearTimeout(t.current) }} onClick={(e) => e.stopPropagation()}>
         {list.map((o, i) => {
-          const line = <><small>来源{list.length > 1 ? ` ${i + 1}` : ''}</small><b className="clip" title={o.from.name}>{o.from.name}</b>{o.from.at > 0 && <time>{day(o.from.at)}</time>}</>
+          const said = o.from.kind === 'say'
+          const line = <><small>{said ? '手动更新' : `来源${list.filter((x) => x.from.kind !== 'say').length > 1 ? ` ${i + 1}` : ''}`}</small><b className="clip" title={said ? undefined : o.from.name}>{said ? '' : o.from.name}</b>{o.from.at > 0 && <time>{day(o.from.at)}</time>}</>
           return o.open ? <button key={i} type="button" title="打开" onClick={o.open}>{line}</button> : <span key={i}>{line}</span>
         })}
       </span>}

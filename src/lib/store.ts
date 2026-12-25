@@ -179,5 +179,8 @@ export async function getQueue(tabId: number): Promise<Queue | null> {
 export const setQueue = (tabId: number, q: Omit<Queue, 'at'> | null): Promise<void> => (q ? chrome.storage.session.set({ [queueKey(tabId)]: { ...q, at: Date.now() } }) : chrome.storage.session.remove(queueKey(tabId)))
 
 /** 外文字段名的中文叫法，认过一次就记住 */
+/** 每个模型一次能读多少 token：接口报的，或者超了以后从报错里知道的 */
+export const getSpans = () => get<Record<string, number>>('spans', {})
+export const addSpans = (x: Record<string, number>) => serial(async () => set('spans', { ...(await getSpans()), ...x }))
 export const getZh = () => get<Record<string, string>>('zhNames', {})
 export const addZh = (x: Record<string, string>) => serial(async () => set('zhNames', Object.fromEntries(Object.entries({ ...(await getZh()), ...x }).slice(-1500))))

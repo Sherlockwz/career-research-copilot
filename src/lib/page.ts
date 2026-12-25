@@ -5,6 +5,8 @@ import { Late, within } from './wait.ts'
 
 export const canAccess = (url?: string) => !!url && /^https?:/.test(url) && !/^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/.test(url)
 
+/** 网页正文全部读下来，太长的由后面分批处理 */
+export const ALL = 1_000_000
 type Got<T> = { frameId: number; result?: T }
 /** 上次见过表单的框架。网页里嵌着一直加载不完的广告、地图时，只问这几个 */
 const useful = new Map<number, number[]>()
@@ -109,8 +111,9 @@ const prints = new Map<number, Map<number, string>>()
 export async function fingerprint(tabId: number, all = true): Promise<string> {
   const func = () => globalThis.__zhitian?.fingerprint() ?? location.href
   const whole = all || turn++ % 5 === 0 || !prints.has(tabId)
-  const rs = whole ? await everywhere(tabId, func) : await within(chrome.scripting.executeScript({ target: { tabId, frameIds: useful.get(tabId) ?? [0] }, func, injectImmediately: true }), 3000, SLOW)
-  const had = whole ? new Map<number, string>() : prints.get(tabId)!
+  // 换了一步，原来的框架可能已经不在了：重新全部问一遍
+  const rs = whole ? await everywhere(tabId, func) : await within(chrome.scripting.executeScript({ target: { tabId, frameIds: useful.get(tabId) ?? [0] }, func, injectImmediately: true }), 3000, SLOW).catch((e) => { if (e instanceof Late) throw e; prints.delete(tabId); return everywhere(tabId, func) })
+  const had = (!whole && prints.get(tabId)) || new Map<number, string>()
   for (const r of rs) had.set(r.frameId, String(r.result))
   prints.set(tabId, had)
   return [...had].sort((a, b) => a[0] - b[0]).map(([, x]) => x).join('\n')

@@ -185,7 +185,7 @@ export async function importBackup(b: Incoming, replace: boolean): Promise<Vault
     const to = new Map<string, string>()
     for (const d of u.docs) to.set(d.id, here.docs.find((x) => x.hash === d.hash)?.id ?? ((await getDoc(d.id)) ? uid() : d.id))
     for (const s of u.sources ?? []) to.set(s.id, here.sources.find((x) => x.id === s.id || x.url === s.url)?.id ?? (used.has(s.id) ? uid() : s.id))
-    const moved = (f: From): From => ({ ...f, id: f.id && (to.get(f.id) ?? f.id) })
+    const moved = (f: From): From => ({ ...f, id: f.id && (to.get(f.id) ?? f.id), ...(f.was ? { was: f.was.map(moved) } : {}) })
     const each = <T, R>(o: Record<string, T> | undefined, f: (x: T) => R) => o && Object.fromEntries(Object.entries(o).map(([k, x]) => [k, f(x)]))
     const vault: Vault = {
       ...u.vault, kind: u.vault.kind ?? 'person', id, name: old || !hit ? u.vault.name : freeName(u.vault.name, all.map((v) => v.name)), createdAt: old?.createdAt ?? (hit ? Date.now() + out.length : u.vault.createdAt), updatedAt: Date.now(),

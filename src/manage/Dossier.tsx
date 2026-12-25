@@ -327,11 +327,11 @@ function FileInfo({ vault, d, dirs, move }: { vault: Vault; d: Doc; dirs: string
       <button className="icon danger" title="删除文件" aria-label={`删除 ${d.name}`} onClick={async () => { if (await sure({ title: `删除「${full('zh')}」？`, body: '原件会被删掉，已经整理出的资料会保留。', action: '删除' })) await deleteDoc(d.id) }}><Icon n="trash" /></button></div>
   </>
 }
-/** 一行输入，离开时保存 */
+/** 写不下就换行、长高，内容始终看得全；离开时保存 */
 function Line({ value, save, label, empty }: { value: string; save: (s: string) => void; label: string; empty?: boolean }) {
   const [v, set] = useState(value)
   useEffect(() => set(value), [value])
-  return <input className="input" aria-label={label} value={v} onChange={(e) => set(e.target.value)} onBlur={() => { const x = v.trim(); if (!x && !empty) set(value); else if (x !== value) save(x) }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur() }} />
+  return <textarea className="input tall" rows={1} spellCheck={false} aria-label={label} value={v} onChange={(e) => set(e.target.value.replace(/\n+/g, ' '))} onBlur={() => { const x = v.trim(); if (!x && !empty) set(value); else if (x !== value) save(x) }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.blur() } }} />
 }
 
 // ---- 连接器 ----

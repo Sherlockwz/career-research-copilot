@@ -7,7 +7,7 @@ import type { Hand } from './jobs.ts'
 import { docCategory } from './match.ts'
 import { attachmentLinks, buildIndex, columnsOf, connect, idIn, readBody, urlOf, use, download, login, NeedsLogin, pathOf, read, refreshTools, search, writePage, type McpHit } from './mcp.ts'
 import { fitRow, JOIN, keepMedia, mayChange } from './note.ts'
-import { pageMarkdown } from './page.ts'
+import { ALL, pageMarkdown } from './page.ts'
 import { arrange, besides, onlyMarks, type Part, type Pic } from './pics.ts'
 import { BROAD } from './refresh.ts'
 import { absorbInto } from './review.ts'
@@ -179,7 +179,7 @@ export async function absorbSource(vault: Vault, s: Source, note: string, { step
     if (!read_.length) return note ? `${s.name} 的目录里没有找到和说明相关的页面` : `${s.name} 里没有看到适合填表的内容，可以在备注里说说要整理什么`
     step(`正在阅读 ${read_.length} 个页面`)
     const pages = await Promise.all(read_.map(async (h) => ({ h, t: await read(h).catch(() => '') })))
-    text = pages.filter((p) => p.t).map((p) => `## ${p.h.title}\n${p.t.slice(0, 6000)}`).join('\n\n')
+    text = pages.filter((p) => p.t).map((p) => `## ${p.h.title}\n${p.t}`).join('\n\n')
     const links = pages.flatMap((p) => attachmentLinks(p.t, s.url)).filter((l) => docCategory(l.name)).slice(0, 8)
     for (const l of links) try { files.push(await download(s, l)) } catch { /* 个别附件失败不影响整理 */ }
   }
@@ -250,7 +250,7 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
   const smart = modelReady(await getModels())
   if (!smart && (how === 'merge' || how === 'row' || how === 'rowEdit')) throw new Error('先选一个模型')
   step('正在读取页面')
-  let text = await pageMarkdown(c.tabId, 40_000, c.srcs)
+  let text = await pageMarkdown(c.tabId, ALL, c.srcs)
   const beside = besides(text)
   for (const p of c.images) if (p.n) p.near ||= beside.get(p.n)
   text = onlyMarks(text, c.images.flatMap((p) => p.n ?? []))
@@ -262,7 +262,7 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
   const base = async () => {
     if (!smart || text.length < 20) return { title: info.title || info.host, markdown: text }
     step('正在整理内容')
-    return clip(info, text, note, signal)
+    return clip(info, text, note, signal, step)
   }
   let out: Clipped
   let page = item?.id ?? ''
@@ -308,9 +308,8 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
   } else if (how === 'merge') {
     step(`正在读「${item!.title}」`)
     const { body } = await readBody(s, page, item!.title)
-    if (body.length > 40_000) throw new Error('这一页太长，不能整页改写，请改用「接在末尾」')
     step('正在合并内容')
-    const next = keepMedia(body, await revise(info.host, item!.title, body, text, note, signal), new URL(s.url).origin)
+    const next = keepMedia(body, await revise(info.host, item!.title, body, text, note, signal, step), new URL(s.url).origin)
     // 没说要删减，结果却短了一大截，多半是模型漏了内容
     if (body.length > 400 && next.length < body.length * 0.7 && !/删|精简|缩短|只留|只要|去掉|重写/.test(note)) throw new Error('模型合并时丢了原来的内容，没有写入。换一个模型，或改用「接在末尾」')
     signal.throwIfAborted()
@@ -332,7 +331,7 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
     const cols = await columnsOf(s, db)
     const now = how === 'rowEdit' && s.readTool ? (await readBody(s, page, item!.title)).head.values as Record<string, unknown> | undefined ?? {} : undefined
     step('正在整理内容')
-    const got = await rowFrom(info, cols, now, text, note, signal)
+    const got = await rowFrom(info, cols, now, text, note, signal, step)
     const values = fitRow(cols, got.values)
     signal.throwIfAborted()
     if (!Object.keys(values).length) throw new Error('页面里没有能填进这些列的内容')

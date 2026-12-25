@@ -13,7 +13,7 @@ Chrome 扩展，做两件事：
 
 需要 Chrome 123 或更高版本（Edge 等同内核浏览器也可尝试）。
 
-1. 下载 **[shunshou-v1.11.0.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.11.0.zip)** 并解压。
+1. 下载 **[shunshou-v1.12.0.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.12.0.zip)** 并解压。
 2. 打开 `chrome://extensions`，开启右上角「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的那个文件夹。
 
@@ -84,7 +84,7 @@ Chrome 扩展，做两件事：
 - 文件上的名字和这个用户对不上；
 - 模型自己拿不准。
 
-鼠标移到内容上就能看到它来自哪份文件、哪个连接器或哪个网页，以及日期；好几个来源分行列出，原件还在的可以直接点开。你自己填写、改过的不显示。
+鼠标移到内容上就能看到它来自哪份文件、哪个连接器或哪个网页，以及日期；好几个来源分行列出，原件还在的可以直接点开。你手动改过的，原来的来源照样列出，再加一行手动更新的日期。
 
 每一项的标题都可以改。从网页存进来的，会自动换成简短的标题，原来的网页字段下次照样认得。
 

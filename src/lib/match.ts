@@ -1,6 +1,6 @@
 // 本地匹配：不花 token，先把能确定的字段都解决掉；剩下的才交给模型。
 import type { Adder, Choice, FillPlan, Group, GroupType, PageField, Vault } from './types.ts'
-import { canonicalKey, conceptsFor, examOf, keyLabel, paperOf, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
+import { canonicalKey, conceptsFor, examOf, isKnown, keyLabel, paperOf, QUALIFIED, QUALIFIED_ORG, sectionType, TYPE_LABEL, type Concept } from './concepts.ts'
 import { fieldLang, hasCjk, needsZh, pageLang, toChinese, toEnglish, unread, type Lang } from './lang.ts'
 import { datePart, formatDate, matchOption, norm, placeOf, provinceNames, provinceOf, regions } from './text.ts'
 import { basicOf, fieldName, groupsOf, resolveRef, variant } from './vault.ts'
@@ -227,6 +227,8 @@ export const IDENT: Partial<Record<GroupType, string>> = { education: 'school', 
 export const COUSIN: Partial<Record<GroupType, GroupType>> = { work: 'internship', internship: 'work', project: 'research', research: 'project' }
 /** 写明是第几段的：第一单位、前一份工作 */
 const ORDER = /第?[\d一二三四五六七八九十]+[段份个]?|首个|上一|前一|上份|最近|current|previous|former|latest|first|second|third|last/g
+/** 随便哪一条里写着这一项 */
+const resolvable = (v: Vault, x: { type: GroupType; key: string }): boolean => groupsOf(v, x.type).some((g) => g.fields[x.key]?.trim() || g.alt?.[x.key]?.trim())
 type Blocks = Map<GroupType, { value: string; ours: boolean }[]>
 
 const PAPER = /期刊|刊物|刊名|会议名|作者|\bdoi\b|影响因子|收录|卷号?$|期号|论文|\bissn\b|journal|\bauthors?\b|authorship|impact factor|conference (name|title)|publication|publisher|citation/i
@@ -403,9 +405,14 @@ function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: s
     // 以前错记到另一类里的（论文的一项记成了项目经历）不算数
     const old = known?.ref?.match(/^(\w+)\.\d+\.(.+)$/)
     const told = old && sect && sect !== 'basic' && IDENT[sect] && old[1] !== sect && COUSIN[sect] !== old[1] && IDENT[old[1] as GroupType] ? null : old
-    const wrong = !!old && !told
+    // 在工作经历里、标题写的就是公司名：以前记成本人信息的不算数；记的那一项已经没有了的也不算
+    const plain = !org && sect && IDENT[sect] && !qualified.test(f.label) && !qualified.test(f.section) ? findConcept(f, sect, concepts) : null
+    const sure = plain && plain.score >= 0.75 && (plain.concept.generic || plain.concept.type === (sect === 'internship' ? 'work' : sect)) ? plain.concept : null
+    const mine = known?.ref?.startsWith('basic.') ? known.ref.slice(6) : ''
+    const wrong = (!!old && !told) || (!!mine && (!!sure || (!isKnown('basic', mine, vault.kind) && !resolveRef(vault, `basic.${mine}`))))
     let many = told && IDENT[told[1] as GroupType] && ((sect && sect !== 'basic') || chosen.length > 0 || adders.some((a) => a.type === told[1])) ? { type: told[1] as GroupType, key: told[2] } : null
-    if (known?.ref && !many && !wrong) {
+    if (many && sure && many.key !== sure.key && !resolvable(vault, many)) many = null
+    if (known?.ref && !many && !wrong && !(told && sure && told[2] !== sure.key && !resolvable(vault, { type: told[1] as GroupType, key: told[2] }))) {
       const type = known.ref.split('.')[0] as GroupType
       if (type !== 'basic') lastType = type
       const [, , at, key] = known.ref.match(/^(\w+)\.(?:(\d+)\.)?(.+)$/) ?? []
@@ -418,7 +425,7 @@ function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: s
     const auto = AUTOCOMPLETE[f.autocomplete.toLowerCase().split(/\s+/).at(-1) ?? '']
     const other = qualified.test(f.label) || (sect !== 'family' && qualified.test(f.section))
     const byLabel = many ? undefined : custom.get(norm(fullLabel(f))) ?? (other || sect === 'family' ? undefined : custom.get(norm(f.label)))
-    if (byLabel) { propose(f, byLabel, 0.95, 'rule', f.label); continue }
+    if (byLabel && !(sure && byLabel.startsWith('basic.'))) { propose(f, byLabel, 0.95, 'rule', f.label); continue }
     if (auto && !many && !org && !other && (!sect || sect === 'basic')) { propose(f, `basic.${auto}`, 0.95, 'rule', f.label || auto); continue }
 
     const giveUp = () => {

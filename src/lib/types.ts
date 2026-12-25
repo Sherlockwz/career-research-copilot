@@ -5,7 +5,7 @@ export type GroupType =
   | 'award' | 'certificate' | 'publication' | 'exam' | 'language' | 'skill' | 'family' | 'qa' | 'other'
 
 /** 内容从哪里来：哪份文件、哪个连接器，或用户自己说的 */
-export interface From { kind: 'doc' | 'conn' | 'say' | 'page'; id?: string; name: string; at: number; /** 网页的地址 */ url?: string; /** 因为用户的哪句话去看的，进度和改动列在那句话下面 */ said?: { name: string; at: number } }
+export interface From { kind: 'doc' | 'conn' | 'say' | 'page'; id?: string; name: string; at: number; /** 网页的地址 */ url?: string; /** 用户手动改之前，内容是从哪里来的 */ was?: From[]; /** 因为用户的哪句话去看的，进度和改动列在那句话下面 */ said?: { name: string; at: number } }
 
 /** 一组信息：基本信息一组；每段教育/实习/获奖各一组。fields 的键是标准键（见 concepts.ts）或中文自定义标签。 */
 export interface Group {

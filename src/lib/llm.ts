@@ -1,6 +1,7 @@
 // 两种通用协议：OpenAI Chat Completions 与 Anthropic Messages。地址任意，兼容官方、中转站和自部署。
 import type { Protocol, Provider, TaskKind } from './types.ts'
-import { activeModel, addUsage, changeModels, getModels } from './store.ts'
+import { tokens } from './room.ts'
+import { activeModel, addSpans, addUsage, changeModels, getModels, getSpans } from './store.ts'
 
 export interface ImagePart { mime: string; data: string }
 export interface Ask {
@@ -58,8 +59,7 @@ const OPTIONAL = ['response_format', 'reasoning_effort', 'output_config', 'chat_
 /** 抽取和匹配不需要长篇思考；自己部署的这几类模型默认会先想一大段，又慢又容易把输出挤断 */
 const THINKS = /qwen|qwq|glm|deepseek|hunyuan|minimax/i
 
-function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>): Body {
-  const max = a.maxTokens ?? 8000
+function buildBody(p: Protocol, e: Endpoint, a: Ask, off: Set<string>, max: number): Body {
   if (p === 'openai') {
     const official = new URL(endpointUrl(p, e.baseUrl)).host === 'api.openai.com'
     const content = a.images?.length
@@ -141,6 +141,25 @@ const guess = (s: string) => { const cjk = s.match(/[\u3400-\u9fff]/g)?.length ?
 
 /** 输出写到一半被截断 */
 export class Cut extends Error {}
+/** 一次给得太多，模型装不下 */
+export class Full extends Error {}
+const FULL = /context.{0,24}(length|window|size|limit)|(prompt|input|messages?).{0,24}(too long|exceed)|too many (input )?tokens|exceeds?.{0,30}context|上下文|n_ctx/i
+const spanKey = (e: Pick<Endpoint, 'baseUrl' | 'model'>) => `${hostOf(e.baseUrl)}|${e.model}`
+/** 没说一次能读多少的，先当成这么多，超了再按报错里写的改 */
+const SPAN = 32_000
+/** 再能装，一次给得太多也会读漏、变慢 */
+const MOST = 60_000
+/** 眼下的模型一次最多给多少，已经留出了写回答的 */
+export async function room(out: number): Promise<number> {
+  const e = activeModel(await getModels())
+  const span = e ? (await getSpans())[spanKey(e)] ?? (e.protocol === 'anthropic' ? 200_000 : SPAN) : SPAN
+  // 模型本身就小的，回答也只能短一点
+  return Math.max(800, Math.min(span, MOST) * 0.92 - Math.min(out, span * 0.4))
+}
+/** 装不下时已经记住了它能装多少，重新分一次再来 */
+export async function refit<T>(run: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) try { return await run() } catch (e) { if (!(e instanceof Full) || i >= 3) throw e }
+}
 /** 模型看不了图片 */
 export class Blind extends Error {}
 const BLIND = '这个模型看不了图片，换一个能看图的模型再试'
@@ -156,6 +175,12 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
   const off = unsupported.get(memo) ?? new Set<string>()
   unsupported.set(memo, off)
 
+  const key = spanKey(e)
+  const want = a.maxTokens ?? 8000
+  const need = tokens(a.system + a.user) + (a.images?.length ?? 0) * 1200
+  let span: number | undefined = (await getSpans())[key]
+  let tight = false
+
   let j: any
   for (let tries = 0; ; tries++) {
     const stop = new AbortController()
@@ -163,7 +188,7 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
     // 有的服务要等模型读完全部内容才回应
     let late = false
     const t = setTimeout(() => { late = true; stop.abort() }, FIRST)
-    const r = await post(url, { method: 'POST', headers: headers(p, e.apiKey), body: JSON.stringify(buildBody(p, e, a, off)), signal }).catch((x) => { throw late ? new Error('等了四分钟，模型还没有开始回答') : x }).finally(() => clearTimeout(t))
+    const r = await post(url, { method: 'POST', headers: headers(p, e.apiKey), body: JSON.stringify(buildBody(p, e, a, off, span ? Math.max(600, Math.min(want, Math.floor(span * 0.97 - need))) : want)), signal }).catch((x) => { throw late ? new Error('等了四分钟，模型还没有开始回答') : x }).finally(() => clearTimeout(t))
     if (r.ok) {
       const raw = await receive(r, a, stop)
       try { j = JSON.parse(raw) } catch { j = unstream(raw) }
@@ -173,6 +198,15 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
       break
     }
     const err = await explain(r, url) as Error & { status: number; detail: string }
+    if (err.status !== 401 && err.status !== 429 && FULL.test(err.detail)) {
+      const told = Number(err.detail.replace(/(\d),(?=\d{3})/g, '$1').match(/(?:context[ _](?:length|window|size|limit)|n_ctx|上下文|maximum)\D{0,40}(\d{4,7})/i)?.[1])
+      const most: number = Math.min(span ?? Infinity, need)
+      span = told || Math.floor(most * 0.7)
+      await addSpans({ [key]: span })
+      // 只是给回答留的地方太大，缩小就行
+      if (told && !tight && need + 600 < span * 0.97) { tight = true; continue }
+      throw new Full('内容太长，这个模型一次读不完，换一个能读更长内容的模型再试')
+    }
     const said = (k: string) => new RegExp(`\\b${k}\\b`).test(err.detail)
     if ((err.status === 400 || err.status === 422) && !off.has('stream') && said('stream') && !said('stream_options')) { off.add('stream'); continue }
     const bad = OPTIONAL.find((k) => !off.has(k) && (err.detail.includes(k) || (k === 'output_config' && /effort/.test(err.detail))))
@@ -259,7 +293,10 @@ export async function listModels({ protocol: p, ...e }: Pick<Provider, 'protocol
   const r = await post(url, { headers: headers(p, e.apiKey) })
   if (!r.ok) throw await explain(r, url)
   const j = await r.json().catch(() => ({}))
-  return (Array.isArray(j.data) ? j.data : []).map((m: { id: string }) => m.id).filter(Boolean)
+  const list: Record<string, any>[] = Array.isArray(j.data) ? j.data : []
+  const spans = Object.fromEntries(list.flatMap((m) => { const n = Number(m.max_model_len ?? m.context_length ?? m.context_window ?? m.max_context_length ?? m.max_input_tokens ?? m.meta?.n_ctx); return m.id && n >= 1000 ? [[spanKey({ baseUrl: e.baseUrl, model: m.id }), n]] : [] }))
+  if (Object.keys(spans).length) await addSpans(spans)
+  return list.map((m) => m.id).filter(Boolean)
 }
 
 /** 重新取一次某个接口的模型列表。正在用的模型不在列表里时也留着 */
