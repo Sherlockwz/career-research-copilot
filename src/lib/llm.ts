@@ -12,6 +12,8 @@ export interface Ask {
   images?: ImagePart[]
   maxTokens?: number
   signal?: AbortSignal
+  /** 要的是一段文字，不是 JSON：只写了思考、没写正文的不算 */
+  plain?: boolean
   /** 模型写到哪了：已经写出的全部文字；还在思考时 text 为空 */
   on?: (text: string) => void
   /** 测试连接时指定，平时用当前选中的模型 */
@@ -225,7 +227,7 @@ export async function ask(a: Ask): Promise<{ text: string; input: number; output
 
   const stop = p === 'openai' ? j.choices?.[0]?.finish_reason : j.stop_reason
   const text: string = p === 'openai'
-    ? flat(j.choices?.[0]?.message?.content) || j.choices?.[0]?.message?.reasoning_content || ''
+    ? flat(j.choices?.[0]?.message?.content) || (a.plain ? '' : j.choices?.[0]?.message?.reasoning_content) || ''
     : (j.content ?? []).filter((b: { type: string }) => b.type === 'text').map((b: { text: string }) => b.text).join('')
   if (stop === 'refusal' || stop === 'content_filter') throw new Error('模型拒绝处理这份内容')
   if (stop === 'length' || stop === 'max_tokens') throw new Cut('模型输出超出长度上限，内容不完整')

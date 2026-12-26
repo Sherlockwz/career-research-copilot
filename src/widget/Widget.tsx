@@ -434,6 +434,21 @@ function Results({ pre, r, vault, onEdit, onLocate, onChoose, onApprove, onPick,
   const put = by.ask.filter((x) => x.value)
   /** 鼠标移上去看来源。自己在网页上填的没有 */
   const cite = (x: FillResult) => (x.field.ours && x.value ? originsAt(vault, x.ref ?? findRef(vault, x.value) ?? undefined, pre?.docs ?? [], (d) => void getDoc(d.id).then((y) => y && view(y, y.name))) : [])
+  /** 待确认的一项：名称、内容、按钮在一行；写得长的，内容放在下面 */
+  const asked = (x: FillResult) => {
+    const long = x.field.kind === 'long'
+    const value = x.value?.replace(/\|/g, '、')
+    const wide = !!value && (value.length > 60 || value.includes('\n'))
+    const note = !x.note || (!x.value && x.choices?.length && !/不够详细/.test(x.note)) ? '' : x.from && !/精简/.test(x.note) ? translated(x.from, 40) : x.note
+    return <div className={`pickone asked ${wide ? 'wide' : ''}`}>
+      <button className="where" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{tell.label(x.field)}</button>
+      {value ? <Src list={cite(x)} full={value}><button className="full" onClick={() => onLocate(x.field.id)}><span className="clamp">{value}</span>{note && <small title={x.from}>{note}</small>}</button></Src> : <span className="full">{note && <small>{note}</small>}</span>}
+      <span className="acts">{value && <button className="link" disabled={busy} aria-label={`接受${nameOf(x.field, steps)}`} onClick={() => void run(() => onApprove([x]))}>接受</button>}<button className="link quiet" aria-label={`${value ? '修改' : '自己填'}${nameOf(x.field, steps)}`} onClick={() => onEdit(x.field)}>{value ? '修改' : '自己填'}</button></span>
+      {x.choices?.filter((c) => c.value !== x.value).map((c) => { const text = c.value.replace(/\|/g, '、'); const from = why(c, long && text.length > 40); return (
+        <Src key={c.value} list={[]} full={text}><button className={`choice ${text.length > 40 || from.length > 24 ? 'tall' : ''}`} disabled={busy} onClick={() => void run(() => onChoose(x.field, c))}><span className="clamp">{text}</span>{from && <small className="clip" title={from}>{from}</small>}</button></Src>
+      ) })}
+    </div>
+  }
   return (
     <section className="res">
       <div className="segs" role="tablist">{SEGS.filter((k) => k !== 'file' || by.file.length || seg === 'file').map((k) => <button key={k} role="tab" aria-selected={seg === k} onClick={() => setSeg(k)}>{name(k)}<b>{size(k)}</b></button>)}<span className="grow" /><button className="link small" title="撤销填写" style={{ visibility: ours ? 'visible' : 'hidden' }} onClick={onUndo}>撤销</button></div>
@@ -443,13 +458,8 @@ function Results({ pre, r, vault, onEdit, onLocate, onChoose, onApprove, onPick,
             {x.outcome === 'filled' ? <div className="now"><b className="grow" title={x.value}>{x.value}</b><button className="link small" onClick={() => onPick(x.field)}>换一个</button></div>
             : x.choices?.length ? x.choices.map((c) => <button key={c.value} className="choice" disabled={busy} title={c.value} onClick={() => void run(() => onChoose(x.field, c))}><Icon n="file" /><span className="grow"><span>{c.value}</span></span><em>上传</em></button>) : null}
             {x.outcome !== 'filled' && <button className="choice more" onClick={() => onPick(x.field)}><Icon n={x.choices?.length ? 'dots' : 'plus'} /><span>{x.choices?.length ? '选别的文件' : '选择文件'}</span></button>}</div>
-          : x.outcome === 'ask' ? <div className="pickone"><div className="upl"><button className="where" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{tell.label(x.field)}</button>{!x.value && <button className="link small" onClick={() => onEdit(x.field)}>自己填</button>}</div>
-            {x.value && <Src list={cite(x)}><button className="full" onClick={() => onLocate(x.field.id)}>{x.value.replace(/\|/g, '、')}</button></Src>}
-            {x.note && x.value && <small className="why">{x.from ? translated(x.from, 400) : x.note}</small>}
-            {x.value && <div className="now do"><button className="btn slim" disabled={busy} aria-label={`接受${nameOf(x.field, steps)}`} onClick={() => void run(() => onApprove([x]))}>接受</button><button className="btn slim quiet" aria-label={`修改${nameOf(x.field, steps)}`} onClick={() => onEdit(x.field)}>修改</button></div>}
-            {x.note && !x.value && (!x.choices?.length || /不够详细/.test(x.note)) && <small className="why">{x.note}</small>}
-            {x.choices?.filter((c) => c.value !== x.value).map((c) => <button key={c.value} className="choice" disabled={busy} title={c.value} onClick={() => void run(() => onChoose(x.field, c))}><span className="grow"><span>{c.value.replace(/\|/g, '、')}</span>{why(c, x.field.kind === 'long') && <small>{why(c, x.field.kind === 'long')}</small>}</span></button>)}</div>
-          : <Src list={cite(x)}><button className="one" onClick={() => onLocate(x.field.id)} title={x.outcome === 'empty' ? '在页面中定位' : undefined}>{tell.label(x.field)}<span>{x.outcome !== 'empty' && <b title={x.value}>{x.value}</b>}{(x.note || (x.outcome === 'empty' && r)) && <small>{x.note || (r!.results.some((y) => y.field.id === x.field.id) ? '还空着' : '刚出现，点继续填写')}</small>}</span></button></Src>}</>}</Flow> : <p className="none">{pre ? '没有' : ''}</p>}
+          : x.outcome === 'ask' ? asked(x)
+          : <Src list={cite(x)} full={x.outcome !== 'empty' ? x.value : undefined}><button className="one" onClick={() => onLocate(x.field.id)} title={x.outcome === 'empty' ? '在页面中定位' : undefined}>{tell.label(x.field)}<span>{x.outcome !== 'empty' && <b className="clamp">{x.value}</b>}{(x.note || (x.outcome === 'empty' && r)) && <small>{x.note || (r!.results.some((y) => y.field.id === x.field.id) ? '还空着' : '刚出现，点继续填写')}</small>}</span></button></Src>}</>}</Flow> : <p className="none">{pre ? '没有' : ''}</p>}
       </div>
       <div className="res-foot">{seg === 'ask' && put.length > 1 && <button className="link small" disabled={busy} onClick={() => void run(() => onApprove(put))}>全部接受（{put.length} 项）</button>}</div>
     </section>

@@ -1,10 +1,11 @@
 // 一键填写的完整流程：识别 → 本地匹配 → 模型补全 → 连接器查找 → 填入
 import type { Adder, ApplyItem, Conflict, Choice, Edit, FillPlan, From, FillResult, GroupType, Outcome, PageField, PageInfo, Track, Vault } from './types.ts'
-import { askFill, askLookup, askTranslate, shortTitles } from './ai.ts'
+import { askFill, askLookup, askTranslate, shorten, shortTitles, type FillAnswer } from './ai.ts'
+import { Cut } from './llm.ts'
 import { docsOf, getDoc, keepWords, listVaults, toBase64, updateVault } from './db.ts'
 import { fieldLang, hasCjk, needsZh, pageLang } from './lang.ts'
 import { judge, keepTo, stray, SURE } from './judge.ts'
-import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, tidySections, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
+import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, over, pickDoc, tidySections, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
 import * as page from './page.ts'
 import { refreshDue } from './refresh.ts'
 import { gather, named } from './sources.ts'
@@ -154,6 +155,7 @@ export async function watch(tabId: number, vault: Vault, pre: Preview, r?: FillR
   if (pre.fields.length) await page.apply(tabId, [], tracksOf(vault, pre, (f) => refs.get(f.id)), vault.id, pre.info.host).catch(() => {})
 }
 
+const short = (s: string) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > 24 ? `${t.slice(0, 24)}…` : t }
 const optionKey = (f: PageField) => `${f.options.length}|${f.options.slice(0, 4).join('|')}`
 /** 上传框里推荐哪个文件、叫什么名字。只推荐，不替用户传 */
 const suggest = (vault: Vault, f: PageField, d: DocRef, fields: PageField[]): Choice => ({ value: fileName(owner(vault), d, hasCjk(f.label) ? 'zh' : pageLang(fields)), doc: d.id })
@@ -265,7 +267,7 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     const weak = new Map<string, FillPlan>()
     for (const p of pre.match.plans) if (now.has(p.fieldId)) { if (p.confidence < SURE) { weak.set(p.fieldId, p); choices.set(p.fieldId, [{ value: p.value!, ref: p.ref }]) } else plans.set(p.fieldId, p) }
     const foreign = pre.match.foreign.filter((x) => now.has(x.field.id))
-    for (const x of foreign) { refs.set(x.field.id, x.ref); notes.set(x.field.id, `资料里是「${x.value.slice(0, 24)}」，要翻译成${fieldLang(x.field, lang, info.rules) === 'en' ? '英文' : '中文'}`) }
+    for (const x of foreign) { refs.set(x.field.id, x.ref); const to = fieldLang(x.field, lang, info.rules); notes.set(x.field.id, `资料里是「${short(x.value)}」，${hasCjk(x.value) === (to === 'zh') ? '超过这里的字数，要精简' : `要翻译成${to === 'en' ? '英文' : '中文'}`}`) }
     for (const x of pre.match.unsure) if (now.has(x.field.id)) { choices.set(x.field.id, x.choices); notes.set(x.field.id, x.note) }
     for (const { field, doc } of pre.files) if (now.has(field.id)) choices.set(field.id, [suggest(vault, field, doc, pre.fields)])
     const missing = pre.match.missing.filter((m) => now.has(m.field.id))
@@ -300,10 +302,22 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
       try {
         const learned: Record<string, MemoryItem> = {}
         // 字段很多时分批，单批过长模型容易漏
-        for (let i = 0; i < asks.length; i += 50) {
-          const batch = asks.slice(i, i + 50)
+        const batches = Array.from({ length: Math.ceil(asks.length / 50) }, (_, i) => asks.slice(i * 50, i * 50 + 50))
+        for (let batch = batches.shift(); batch; batch = batches.shift()) {
           const at = [...new Set(batch.map((f) => pre.match.slot.get(f.id)))]
-          const got = await askFill(info, batch, vault, docs, note, lang, signal, at, pointed(at))
+          let got: FillAnswer
+          try { got = await askFill(info, batch, vault, docs, note, lang, signal, at, pointed(at)) } catch (e) {
+            // 写到一半断掉：分成两半再问
+            if (!(e instanceof Cut) || batch.length < 2) throw e
+            const half = Math.ceil(batch.length / 2)
+            batches.unshift(batch.slice(0, half), batch.slice(half))
+            continue
+          }
+          // 草稿写长了的，精简后再给用户看
+          for (const f of batch) if (f.kind === 'long') for (const a of [got.answers.get(f.id), ...(got.options.get(f.id) ?? [])]) {
+            const to = fieldLang(f, lang, info.rules)
+            if (a && !/^[@#]/.test(a.text) && over(f, a.text) && hasCjk(a.text) === (to === 'zh')) { step('正在按字数精简'); a.text = await shorten(info.host, to, f, a.text, signal).catch((e) => { if (signal.aborted) throw e; return a.text }) || a.text }
+          }
           got.searches.forEach((q, id) => searches.set(id, q))
           for (const f of batch) {
             const slot = pre.match.slot.get(f.id)
@@ -338,31 +352,25 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     const toDo = foreign.filter((x) => !plans.has(x.field.id))
     if (toDo.length && !ready) warning = '选一个模型，可以翻译和识别更多字段'
     for (const want of ready ? (['en', 'zh'] as const) : []) {
-      let rest = toDo.filter((x) => (fieldLang(x.field, lang, info.rules) === 'en') === (want === 'en'))
-      for (let turn = 0; turn < 2 && rest.length; turn++) {
-        step(`正在翻译 ${rest.length} 项`)
-        let got: string[]
-        try { got = await askTranslate(info.host, want, rest.map((x) => ({ field: x.field, text: x.value })), signal) } catch (e) {
-          if (signal.aborted) throw e
-          warning = `没有翻译成：${(e as Error).message}`
-          break
-        }
-        rest = rest.filter(({ field: f, ref, value: from }, i) => {
-          const value = got[i] && adapt(f, got[i])
-          if (!value || hasCjk(value) !== (want === 'zh')) {
-            if (value) choices.set(f.id, [{ value, ref }])
-            else if (got[i]) notes.set(f.id, '译文超过了这里的字数限制')
-            return true
-          }
-          const digits = from.replace(/[,，\s]/g, '')
-          // 译文里冒出原文没有的数字，不直接填
-          if ((value.replace(/,(?=\d{3})/g, '').match(/\d{2,}/g) ?? []).some((n) => !digits.includes(n))) { choices.set(f.id, [{ value, ref }]); notes.set(f.id, '译文里的数字和原文对不上'); return false }
-          choices.delete(f.id)
-          plans.set(f.id, { fieldId: f.id, value, ref, confidence: 0.85, by: 'ai', check: fromText(from), from })
-          if (from.length <= 200) words[from] = value
-          return false
-        })
-      }
+      const rest = toDo.filter((x) => (fieldLang(x.field, lang, info.rules) === 'en') === (want === 'en'))
+      if (!rest.length) continue
+      const says = (n: number) => step(rest.length > 1 ? `正在翻译 ${Math.min(n + 1, rest.length)} / ${rest.length}` : '正在翻译')
+      says(0)
+      const { got, error } = await askTranslate(info.host, want, rest.map((x) => ({ field: x.field, text: x.value })), { signal, step: says })
+      if (error) warning = `有 ${got.filter((x) => !x.text).length} 项没有翻译成：${error.message}`
+      rest.forEach(({ field: f, ref, value: from }, i) => {
+        const { text, tight } = got[i]
+        const value = text && adapt(f, text)
+        if (!value) { if (tight || text) notes.set(f.id, '精简后还是超过这里的字数'); return }
+        if (hasCjk(value) !== (want === 'zh')) { choices.set(f.id, [{ value, ref }]); return }
+        const digits = from.replace(/[,，\s]/g, '')
+        // 译文里冒出原文没有的数字，不直接填
+        if ((value.replace(/,(?=\d{3})/g, '').match(/\d{2,}/g) ?? []).some((n) => !digits.includes(n))) { choices.set(f.id, [{ value, ref }]); notes.set(f.id, '译文里的数字和原文对不上'); return }
+        const same = hasCjk(from) === hasCjk(value)
+        choices.delete(f.id)
+        plans.set(f.id, { fieldId: f.id, value, ref, confidence: 0.85, by: 'ai', check: tight ? same ? '按字数限制精简过' : '翻译后按字数限制精简过' : fromText(from), ...(same ? {} : { from }) })
+        if (from.length <= 200 && !tight && !same) words[from] = value
+      })
     }
 
     // ---- 连接器查找：搜索与读取由程序完成，只把相关片段交给模型一次 ----

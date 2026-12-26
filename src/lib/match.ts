@@ -141,6 +141,22 @@ const DEGREE_HINT: [RegExp, string][] = [
   [/高中|high school/i, '高中'],
 ]
 
+/** 这个框最多写多少：网页设的上限，或旁边写着的「max 100 words」 */
+export interface Limit { n: number; unit: 'words' | 'chars' }
+export function limitOf(f: PageField): Limit | null {
+  for (const s of [f.hint ?? '', f.placeholder, f.label]) for (const m of s.matchAll(/(.{0,24}?)(\d[\d,]*)\s*-?\s*(words?|单词|个词|characters?|chars?|字符|个字|汉字|字)(.{0,16})/gi)) {
+    const [, before, n, unit, after] = m
+    if (/at least|min(imum)?\b|不少于|不低于|至少/i.test(before) || /^\s*(以上|min(imum)?\b|or more)/i.test(after)) continue
+    if (!/max|up to|no more|not exceed|within|limit|less than|under|below|不超过|不多于|最多|限|上限|≤|\/\s*$|[(（]\s*$|\d\s*(-|–|~|to|至|到)\s*$/i.test(before) && !/以内|之内|以下|内|max|limit|or less|or fewer/i.test(after)) continue
+    const size = +n.replace(/,/g, '')
+    if (size >= 5) return f.maxLength > 0 && /char|字/i.test(unit) ? { n: Math.min(size, f.maxLength), unit: 'chars' } : { n: size, unit: /word|词/i.test(unit) ? 'words' : 'chars' }
+  }
+  return f.maxLength > 0 ? { n: f.maxLength, unit: 'chars' } : null
+}
+export const sizeIn = (s: string, unit: Limit['unit']): number => (unit === 'chars' ? s.length : Math.max(s.split(/\s+/).filter(Boolean).length, s.match(/[A-Za-z0-9]+(?:['’.+#-]*[A-Za-z0-9]+)*|[\u4e00-\u9fff]/g)?.length ?? 0))
+/** 超过了网页设的上限，或旁边写着的字数 */
+export const over = (f: PageField, s: string): boolean => { const l = limitOf(f); return !!l && !f.options.length && ((f.maxLength > 0 && s.length > f.maxLength) || sizeIn(s, l.unit) > l.n) }
+
 /** 把用户资料的值变成这个控件能接受的值；做不到返回 null */
 export function adapt(f: PageField, value: string): string | null {
   if (f.kind === 'date' || f.inputType === 'date' || f.inputType === 'month') return formatDate(value, f.inputType, f.placeholder)
@@ -158,6 +174,7 @@ export function adapt(f: PageField, value: string): string | null {
     const digits = value.replace(/^\+?86/, '').replace(/[\s-]/g, '')
     return digits.length <= f.maxLength && /^\d+$/.test(digits) ? digits : null
   }
+  if (f.kind === 'long' && over(f, value)) return null
   return value
 }
 
@@ -389,6 +406,8 @@ function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: s
     if (vague(f, value)) return void out.missing.push({ field: f, what: `资料：资料里只有「${value.slice(0, 20)}」，不够详细`, ref, asked: true, ...(hasCjk(value) === (fieldLang(f, lang, rules) === 'zh') ? { maybe: value } : {}) })
     // 选项对不上时，再拿另一种语言的写法试一次
     const v = adapt(f, value) ?? (f.options.length ? [variant(vault, ref, 'en'), variant(vault, ref, 'zh'), vault.en?.[found]].map((x) => (x ? adapt(f, x) : null)).find((x) => x !== null) ?? null : null)
+    // 大段文字只是太长：交给模型按字数精简
+    if (v === null && over(f, value) && (f.kind === 'long' || value.length > 60)) return void out.foreign.push({ field: f, ref, value: found })
     // 日历框里只写一个年份，网页不认
     if (v && f.kind === 'date' && /^\d{4}$/.test(v) && !/年份|year/i.test(f.label) && !/^\W*y{4}\W*$/i.test(f.placeholder)) return void out.missing.push({ field: f, what: `资料：资料里只有年份「${v}」，没有写月日`, ref, asked: true })
     if (v === null) return void (f.options.length ? out.unresolved.push(f) : out.missing.push({ field: f, what: f.kind === 'date' || /^(date|month)$/.test(f.inputType) ? `资料：资料里只有「${value.slice(0, 20)}」，这里要写得更具体` : `资料：资料里是「${value.slice(0, 20)}」，和这里的格式对不上`, ref }))

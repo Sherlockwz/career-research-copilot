@@ -210,6 +210,15 @@ function fileHint(el: HTMLElement, label: string): string {
   return text === label ? '' : text
 }
 
+/** 大文本框旁边写着的字数限制，例如「Max. 100 words」 */
+function sizeHint(el: HTMLElement): string {
+  for (let p = parentOf(el), i = 0; p && p !== document.body && i < 5 && p.querySelectorAll(FILLABLE).length === 1; i++, p = parentOf(p)) {
+    const m = readable(p).match(/.{0,40}\d[\d,]*\s*-?\s*(words?|characters?|chars?|字符|个字|汉字|字|单词|个词)(?![a-z\u4e00-\u9fff]{3}).{0,24}/i)
+    if (m) return m[0].trim()
+  }
+  return ''
+}
+
 /** 没写 accept 时，从旁边的说明里看要什么格式，例如「uploaded in PDF format」 */
 function hintedFormats(el: HTMLElement): string {
   for (let p = parentOf(el), i = 0; p && i < 4 && p.querySelectorAll(FILLABLE).length <= 2; i++, p = parentOf(p)) {
@@ -435,6 +444,7 @@ export function collect(): Control[] {
       }
       c.field.id = c.id
       if (kind === 'file') { const hint = fileHint(el, label); if (hint) c.field.hint = hint }
+      if (kind === 'long') { const hint = sizeHint(el); if (hint) c.field.hint = hint }
       c.field.value = shownValue(c, options)
       out.push(c)
     }

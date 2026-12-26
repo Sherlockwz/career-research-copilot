@@ -42,8 +42,10 @@ export function Pop({ button, label, className, children }: { button: ReactNode;
 
 /** 鼠标移到内容上，看它是从哪里来的；有好几个来源就一行一个 */
 export interface Origin { from: From; /** 原件还在时可以打开 */ open?: () => void }
-export function Src({ list, children }: { list: Origin[]; children: ReactNode }) {
+export function Src({ list, full, children }: { list: Origin[]; /** 显示不下时，移上去看完整的 */ full?: string; children: ReactNode }) {
   const [at, setAt] = useState<CSSProperties>()
+  const [whole, setWhole] = useState(false)
+  const box = useRef<HTMLSpanElement>(null)
   const t = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(t.current), [])
   const hide = (ms = 180) => { clearTimeout(t.current); t.current = setTimeout(() => setAt(undefined), ms) }
@@ -52,17 +54,27 @@ export function Src({ list, children }: { list: Origin[]; children: ReactNode })
     if (at) return
     t.current = setTimeout(() => {
       if (!el.isConnected || el.contains(document.activeElement) && document.activeElement !== document.body && document.activeElement?.matches('input,textarea')) return
-      const r = el.getBoundingClientRect()
-      const up = r.top > 60 + list.length * 28
-      setAt({ left: Math.max(8, Math.min(x - 24, innerWidth - 348)), ...(up ? { bottom: innerHeight - r.top + 5 } : { top: r.bottom + 5 }) })
+      const cut = !!full && [...box.current?.querySelectorAll('.clamp') ?? []].some((c) => c.scrollHeight > c.clientHeight + 1 || c.scrollWidth > c.clientWidth + 1)
+      if (!cut && !list.length) return
+      setWhole(cut)
+      const r = (cut ? el.closest('button') ?? el : el).getBoundingClientRect()
+      // 全文放在地方大的那一边
+      const up = cut ? r.top > innerHeight - r.bottom : r.top > 60 + list.length * 28
+      setAt({ left: cut ? Math.max(8, Math.min(r.left, innerWidth - 428)) : Math.max(8, Math.min(x - 24, innerWidth - 348)), ...(cut ? { width: Math.min(420, innerWidth - 16), maxWidth: 'none', maxHeight: Math.min(440, Math.max(120, (up ? r.top : innerHeight - r.bottom) - 14)) } : {}), ...(up ? { bottom: innerHeight - r.top + 5 } : { top: r.bottom + 5 }) })
     }, 320)
   }
-  useEffect(() => { if (!at) return; const off = () => setAt(undefined); addEventListener('scroll', off, true); return () => removeEventListener('scroll', off, true) }, [at])
-  if (!list.length) return children
+  useEffect(() => { if (!at) return; const off = (e: Event) => { if (!(e.target instanceof Element && e.target.closest('.src-pop'))) setAt(undefined) }; 
+    // 鼠标直接出了窗口，内容自己收不到离开的消息
+    const gone = (e: Event) => { if (e.type !== 'message' || (e as MessageEvent).data === 'away') hide() }
+    addEventListener('scroll', off, true); document.documentElement.addEventListener('mouseleave', gone); addEventListener('message', gone)
+    return () => { removeEventListener('scroll', off, true); document.documentElement.removeEventListener('mouseleave', gone); removeEventListener('message', gone) }
+  }, [at])
+  if (!list.length && !full) return children
   return (
-    <span className="src" onPointerOver={(e) => { if (e.pointerType !== 'touch') show(e.target as HTMLElement, e.clientX) }} onPointerLeave={() => hide()} onPointerDown={(e) => { if (!(e.target as HTMLElement).closest('.src-pop')) hide(0) }}>
+    <span className="src" ref={box} onPointerOver={(e) => { if (e.pointerType !== 'touch') show(e.target as HTMLElement, e.clientX) }} onPointerLeave={() => hide()} onPointerDown={(e) => { if (!(e.target as HTMLElement).closest('.src-pop')) hide(0) }}>
       {children}
       {at && <span className="src-pop" style={at} role="tooltip" onPointerOver={(e) => { e.stopPropagation(); clearTimeout(t.current) }} onClick={(e) => e.stopPropagation()}>
+        {whole && <p className="all">{full}</p>}
         {list.map((o, i) => {
           const said = o.from.kind === 'say'
           const line = <><small>{said ? '手动更新' : `来源${list.filter((x) => x.from.kind !== 'say').length > 1 ? ` ${i + 1}` : ''}`}</small><b className="clip" title={said ? undefined : o.from.name}>{said ? '' : o.from.name}</b>{o.from.at > 0 && <time>{day(o.from.at)}</time>}</>

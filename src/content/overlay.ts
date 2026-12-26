@@ -300,6 +300,8 @@ export function startOverlay(): void {
   const close = () => { box.hidden = true; void paint() }
   opened = () => !box.hidden
   addEventListener('resize', dock)
+  // 鼠标移出窗口时，窗口里常常收不到消息，由网页这边告诉它
+  document.addEventListener('pointerover', (e) => { if (frame && !box.hidden && e.target !== host) frame.contentWindow?.postMessage('away', chrome.runtime.getURL('').replace(/\/$/, '')) }, { capture: true, passive: true })
   addEventListener('pointerdown', (e) => { if (near && !box.hidden && e.target !== host) close() }, true)
 
   /** 截图：自己的按钮和窗口先藏起来，用户框一块。返回框的位置，没框就是整个可见区域 */

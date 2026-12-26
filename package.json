@@ -1,6 +1,6 @@
 {
   "name": "shunshou",
-  "version": "1.12.1",
+  "version": "1.12.2",
   "private": true,
   "description": "顺手：网页填写与整理助手，多用户资料、文件解析、连接器",
   "type": "module",
@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && node scripts/build.mjs",
     "test": "node --test --test-timeout=20000 tests/*.test.ts",
-    "test:e2e": "node tests/e2e/run.mjs && node tests/e2e/site.mjs && node tests/e2e/more.mjs && node tests/e2e/add.mjs && node tests/e2e/layui.mjs && node tests/e2e/files.mjs && node tests/e2e/frame.mjs && node tests/e2e/whose.mjs",
+    "test:e2e": "node tests/e2e/run.mjs && node tests/e2e/site.mjs && node tests/e2e/more.mjs && node tests/e2e/add.mjs && node tests/e2e/layui.mjs && node tests/e2e/files.mjs && node tests/e2e/frame.mjs && node tests/e2e/whose.mjs && node tests/e2e/translate.mjs",
     "package": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {

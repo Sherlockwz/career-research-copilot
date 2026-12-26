@@ -13,7 +13,7 @@ Chrome 扩展，做两件事：
 
 需要 Chrome 123 或更高版本（Edge 等同内核浏览器也可尝试）。
 
-1. 下载 **[shunshou-v1.12.1.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.12.1.zip)** 并解压。
+1. 下载 **[shunshou-v1.12.2.zip](https://raw.githubusercontent.com/Sherlockwz/career-research-copilot/main/release/shunshou-v1.12.2.zip)** 并解压。
 2. 打开 `chrome://extensions`，开启右上角「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的那个文件夹。
 
