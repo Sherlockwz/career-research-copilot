@@ -125,6 +125,7 @@ ul { list-style: none; padding: 0; }
 .page { min-width: 0; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
 .page:not(.split) > div { max-width: 860px; margin: 0 auto; padding: 40px 32px 80px; }
 
+.page.none { display: flex; gap: 10px; align-items: center; justify-content: center; }
 .page.split { display: flex; flex-direction: column; overflow: hidden; }
 .page-body { overflow: hidden auto; scrollbar-gutter: stable; }
 .page-top { flex: none; overflow: visible; position: relative; z-index: 6; padding-right: 0; }
@@ -182,6 +183,15 @@ ul { list-style: none; padding: 0; }
 .state time { flex: none; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .state .icon { width: 28px; height: 28px; margin-right: -6px; }
 .state .icon .i { width: 15px; height: 15px; }
+.told { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; font-size: 14px; line-height: 26px; }
+.told > div:first-child > span { white-space: pre-wrap; overflow-wrap: anywhere; margin-right: 8px; }
+.cite { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; margin-right: 6px; padding: 0 8px; border-radius: 6px; background: var(--wash); color: var(--blue); font-size: 12px; line-height: 20px; overflow-wrap: anywhere; }
+.cite:hover { background: color-mix(in srgb, var(--wash), var(--blue) 14%); }
+.cite .i { width: 12px; height: 12px; flex: none; }
+.acts { display: flex; opacity: 0; transition: opacity .12s; }
+.turn:hover .acts, .acts:focus-within { opacity: 1; }
+.acts .icon { width: 26px; height: 26px; }
+.acts .icon .i { width: 14px; height: 14px; }
 .staged { border-radius: 14px; box-shadow: inset 0 0 0 1px var(--line); background: var(--lift); }
 .staged > header { display: flex; align-items: center; gap: 9px; height: 42px; padding: 0 6px 0 13px; }
 .staged > header .i { width: 16px; height: 16px; color: var(--blue); }
@@ -560,6 +570,18 @@ th:last-child, td:last-child { padding-right: 0; }
 .res-list b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; font-weight: 500; overflow: hidden; overflow-wrap: anywhere; }
 .res-list small { display: block; font-size: 12px; color: var(--dim); }
 .read { display: grid; gap: 14px; padding: 0 18px 18px; }
+.w-read { display: flex; flex-direction: column; overflow: hidden; }
+.w-read .read { flex: 1; min-height: 0; overflow-y: auto; align-content: start; }
+.look { flex: none; display: flex; align-items: center; gap: 9px; height: 42px; margin: 8px 18px 12px; padding: 0 6px 0 14px; border-radius: 21px; background: var(--side); box-shadow: inset 0 0 0 1px var(--line); color: var(--dim); font-size: 13.5px; }
+.look:focus-within { box-shadow: inset 0 0 0 1.5px var(--blue); }
+.look > .i { width: 17px; height: 17px; flex: none; }
+.look input { flex: 1; min-width: 0; border: 0; outline: 0; padding: 0; background: none; color: var(--ink); font-size: inherit; }
+.look input.bad::placeholder { color: var(--bad); opacity: 1; }
+.look button { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--fill); color: #fff; }
+.look.on button { background: var(--wash); color: var(--blue); }
+.look button .i { width: 16px; height: 16px; stroke-width: 2.2; }
+.clipper > textarea { resize: none; height: 60px; padding-block: 8px; line-height: 1.5; }
+.read li a { color: var(--blue); font-size: 12px; white-space: nowrap; }
 .read h2 { font-size: 13px; font-weight: 600; margin-bottom: 3px; }
 .dots { list-style: disc; padding-left: 18px; }
 .mail { white-space: pre-wrap; padding: 12px; border-radius: 9px; background: var(--wash); font-size: 13px; }

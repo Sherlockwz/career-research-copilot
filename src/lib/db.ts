@@ -57,6 +57,16 @@ export async function putVault(v: Vault): Promise<Vault> {
   return v
 }
 export const createVault = (name = '', kind: Kind = 'person') => putVault({ ...newVault(name || '新用户', kind), ...(name ? {} : { unnamed: true }) })
+/** 第一次打开时备好一个空用户，直接就能用。几个页面同时开着也只建一个；用户自己删光了的不再建 */
+export async function firstVault(): Promise<void> {
+  if ((await chrome.storage.local.get('emptied')).emptied) return
+  const s = (await db()).transaction('vaults', 'readwrite').objectStore('vaults')
+  if (await done(s.count())) return
+  await done(s.put({ ...newVault('新用户'), unnamed: true }))
+  notify()
+}
+/** 叫这个名字的用户 */
+export const calledBy = (all: Vault[], name: string) => all.find((x) => x.name === name || x.groups.some((g) => g.type === 'basic' && g.fields.name === name))
 export const updateVault = (id: string, fn: (v: Vault) => void) =>
   mutate<Vault>('vaults', id, (v) => { fn(v); v.updatedAt = Date.now() })
 
@@ -68,11 +78,13 @@ export const keepWords = (id: string, words: Record<string, string>, read: boole
 })
 
 export async function deleteVault(id: string): Promise<void> {
-  const tx = (await db()).transaction(['vaults', 'docs'], 'readwrite')
+  await chrome.storage.local.set({ emptied: true })
+  // strict：真正写进磁盘才算删完，浏览器或电脑这时突然关掉也不会退回去
+  const tx = (await db()).transaction(['vaults', 'docs'], 'readwrite', { durability: 'strict' })
   tx.objectStore('vaults').delete(id)
   const docs = tx.objectStore('docs')
   for (const k of await done(docs.index('vaultId').getAllKeys(id))) docs.delete(k)
-  await new Promise<void>((ok, no) => { tx.oncomplete = () => ok(); tx.onerror = () => no(tx.error) })
+  await new Promise<void>((ok, no) => { tx.oncomplete = () => ok(); tx.onerror = tx.onabort = () => no(tx.error) })
   await dropUser(id)
   notify()
 }

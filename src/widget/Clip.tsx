@@ -9,6 +9,7 @@ import { clipPage, HOW, refreshTools, ways, writable, type Clipped, type How } f
 import { getClipTo, getIndex, setClipTo, sourcesOf } from '../lib/store.ts'
 import { Icon, msg, openManage, useLive } from '../ui/kit.tsx'
 
+const CLIP_HINT = '备注，例如只要价格和参数，或着重整理某一块'
 type Info = { host: string; path: string; title: string }
 /** 树上的一行：连接器、空间，或一个页面 */
 interface Node { key: string; title: string; icon: string; emoji?: string; source: Source; dest: string; item?: IndexItem; kids?: Node[]; /** 展开时才去读 */ lazy?: boolean }
@@ -28,10 +29,9 @@ function grow(s: Source, idx: SourceIndex | null, rows: Record<string, IndexItem
 }
 const walk = (ns: Node[], f: (n: Node, up: Node[]) => void, up: Node[] = []): void => { for (const n of ns) { f(n, up); walk(n.kids ?? [], f, [...up, n]) } }
 
-export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; info: Info; a?: Analysis }) {
+export function Clip({ tabId, vault, info, a, note, setNote }: { tabId: number; vault: Vault; info: Info; a?: Analysis; note: string; setNote: (s: string) => void }) {
   const all = useLive(() => sourcesOf(vault.id), [vault.id])
   const last = useLive(getClipTo, [])
-  const [note, setNote] = useState('')
   const [step, setStep] = useState('')
   const [err, setErr] = useState('')
   const [made, setMade] = useState<Clipped & { source: Source }>()
@@ -141,7 +141,7 @@ export function Clip({ tabId, vault, info, a }: { tabId: number; vault: Vault; i
       </div>
       {images && <div className="pics" aria-label="图片"><button type="button" className="snip" disabled={snipping} onClick={() => void snip()}><Icon n="crop" />截图</button>
         {pics.map((p) => <button key={p.key} type="button" aria-pressed={p.on} aria-label={p.name} title={p.name} onClick={() => setPics((xs) => xs.map((x) => (x.key === p.key ? { ...x, on: !x.on, mine: true } : x)))}><img src={p.src} alt="" referrerPolicy="no-referrer" /><i><Icon n="check" /></i></button>)}</div>}
-      <input className="input" aria-label="备注" placeholder="备注" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !step) void go() }} />
+      <textarea className="input" rows={2} aria-label="备注" placeholder={CLIP_HINT} value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !step) { e.preventDefault(); void go() } }} />
       {step ? <button className="btn big" onClick={() => { abort.current?.abort(); setStep('') }}><span className="spin" /><span className="clip">{step}</span><span className="dim small">停止</span></button>
         : <button className="btn main big" disabled={!way} onClick={() => void go()}><span className="clip">{at && way ? `${way === 'child' ? '新建到' : way === 'row' ? '存进' : '写进'}「${at.n.title}」` : '选一个位置'}</span></button>}
       <p className="clip-err small bad" role="alert" title={err}>{err}</p>
@@ -167,4 +167,4 @@ function Done({ made, again }: { made: Clipped & { source: Source }; again: () =
 }
 
 /** 分析结果接在页面内容后面，单独一节 */
-const asMarkdown = (a: Analysis) => ['## 分析', a.summary, ...([['契合点', a.match], ['差距', a.gap], ['建议', a.advice]] as const).flatMap(([t, xs]) => (xs.length ? [`### ${t}`, xs.map((x) => `- ${x}`).join('\n')] : [])), ...(a.draft ? ['### 邮件草稿', `**${a.draft.subject}**`, a.draft.body] : [])].join('\n\n')
+const asMarkdown = (a: Analysis) => ['## 分析', a.summary, ...([['要点', a.points], ['契合点', a.match], ['差距', a.gap], ['建议', a.advice]] as const).flatMap(([t, xs]) => (xs.length ? [`### ${t}`, xs.map((x) => `- ${x}`).join('\n')] : [])), ...(a.web?.length ? ['### 联网查到', a.web.map((x) => `- ${x.text}（[${x.title.replace(/[[\]]/g, '')}](${x.url})）`).join('\n')] : []), ...(a.draft ? ['### 邮件草稿', `**${a.draft.subject}**`, a.draft.body] : [])].join('\n\n')

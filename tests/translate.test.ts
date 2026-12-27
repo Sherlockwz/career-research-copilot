@@ -15,7 +15,7 @@ globalThis.fetch = (async (_: string, init: RequestInit) => {
   return new Response(JSON.stringify({ choices: [{ finish_reason: text === null ? 'length' : 'stop', message: { content: text ?? '{"a":{"1":"half' } }], usage: {} }))
 }) as typeof fetch
 const { askTranslate } = await import('../src/lib/ai.ts')
-const { adapt, limitOf, over, sizeIn } = await import('../src/lib/match.ts')
+const { adapt, limitOf, overNote, sizeIn } = await import('../src/lib/match.ts')
 const f = (label: string, x: Partial<PageField> = {}): PageField => ({ id: label, kind: 'text', label, section: 'Work Experience', name: '', placeholder: '', autocomplete: '', inputType: 'text', options: [], required: false, maxLength: 0, accept: '', value: '', ours: false, ...x })
 const many = (n: number) => Array.from({ length: n }, (_, i) => `word${i}`).join(' ')
 
@@ -33,7 +33,6 @@ test('旁边写着的字数限制认得出；正在计数的、最少写多少�
   assert.deepEqual(l('23 words'), null)
   assert.deepEqual(l('', 80), [80, 'chars'])
   assert.equal(sizeIn('C#/.NET, Python and state-of-the-art', 'words'), 5)
-  assert.equal(adapt(f('R', { kind: 'long', hint: 'Max. 5 words' }), many(6)), null)
 })
 test('一起译的断在半路：一项一项再来，译成的都留着', async () => {
   reply = (s, u) => (s.includes('每行是') ? null : u === '杭州' ? 'Hangzhou' : u === '后端开发工程师' ? 'Backend Engineer' : null)
@@ -43,27 +42,30 @@ test('一起译的断在半路：一项一项再来，译成的都留着', async
 })
 test('很长的分段译，分段保留、一段不少', async () => {
   const text = Array.from({ length: 40 }, (_, i) => `第${i}段${'负责服务的开发和维护，'.repeat(12)}`).join('\n')
-  reply = (_, u) => (u.length > 1200 ? null : u.split('\n').map((x) => `Part ${x.match(/^第(\d+)段/)?.[1]} done.`).join('\n'))
+  reply = (_, u) => (u.length > 1200 ? null : u.split('\n').map((x) => `Part ${x.match(/^第(\d+)段/)?.[1]} done. ${many(50)}`).join('\n'))
   const { got } = await askTranslate('h', 'en', [{ field: f('R', { kind: 'long' }), text }])
-  assert.equal(got[0].text, Array.from({ length: 40 }, (_, i) => `Part ${i} done.`).join('\n'))
+  assert.equal(got[0].text, Array.from({ length: 40 }, (_, i) => `Part ${i} done. ${many(50)}`).join('\n'))
 })
-test('译文超了字数就精简到装得下，不放弃', async () => {
-  const x = f('Responsibility', { kind: 'long', hint: 'Max. 100 words' })
-  // 模型总是写得比要求的长一些
-  reply = (s, u) => (s.includes('每行是') ? JSON.stringify({ a: { 1: many(260) } }) : s.includes('精简到') ? u.split(' ').slice(0, Math.round(+s.match(/精简到 (\d+)/)![1] * 1.3)).join(' ') : '')
-  const a = (await askTranslate('h', 'en', [{ field: x, text: '负责开发' }])).got[0]
-  assert.ok(a.tight && a.text && !over(x, a.text))
-  // 怎么说都不肯精简的，去掉末尾的整句，不切在句子中间
-  const lines = Array.from({ length: 20 }, (_, i) => `Built service ${i} with C#/.NET 8.0 and Python for real users.`).join(' ')
-  reply = (s) => (s.includes('每行是') ? JSON.stringify({ a: { 1: lines } }) : lines)
-  const b = (await askTranslate('h', 'en', [{ field: x, text: '负责开发' }])).got[0]
-  assert.ok(b.text && !over(x, b.text) && b.text.endsWith('for real users.'), b.text)
+test('译文超了字数也一字不删，另外告诉用户超了多少', async () => {
+  const x = f('Responsibility', { kind: 'long', hint: 'Max. 100 words', maxLength: 900 })
+  reply = (s) => (s.includes('每行是') ? JSON.stringify({ a: { 1: many(260) } }) : 'should not be asked')
+  const { got } = await askTranslate('h', 'en', [{ field: x, text: '负责开发' }])
+  assert.equal(got[0].text, many(260))
+  assert.equal(adapt(x, many(260)), many(260))
+  assert.equal(overNote(x, many(260)), '共 260 个单词，网页限 100 个单词')
+  assert.equal(overNote(x, many(90)), '')
+  assert.equal(adapt(f('备案号', { maxLength: 11 }), 'ABCDEFGHIJKLMNOP'), null)
 })
-test('同一种语言、只是太长的，直接精简，不翻译', async () => {
-  calls.length = 0
-  reply = () => 'Short and true.'
-  const { got } = await askTranslate('h', 'en', [{ field: f('R', { kind: 'long', maxLength: 100 }), text: many(80) }])
-  assert.deepEqual([got[0].text, calls.length, calls.every((c) => c.system.includes('精简到'))], ['Short and true.', 1, true])
+test('译文漏了几行、丢了数字、短得不正常，都重译', async () => {
+  const text = ['负责 12 个服务的开发上线和日常维护工作', '管理 340 台服务器并编写自动化巡检脚本', '为 56 位教师提供机房和网络方面的技术支持'].join('\n')
+  const full = (u: string) => `Took charge of ${u.match(/\d+/)![0]} items including development, release, daily maintenance and support for users.`
+  reply = (s, u) => (s.includes('每行是') ? JSON.stringify({ a: { 1: 'Developed services.' } }) : u.includes('\n') ? 'Took charge of 12 items.' : full(u))
+  const { got } = await askTranslate('h', 'en', [{ field: f('R', { kind: 'long' }), text }])
+  assert.equal(got[0].text, text.split('\n').map(full).join('\n'))
+  assert.ok(!got[0].thin)
+  // 怎么译都短的，说出来
+  reply = (s) => (s.includes('每行是') ? '{"a":{}}' : 'Did 12.')
+  assert.ok((await askTranslate('h', 'en', [{ field: f('R', { kind: 'long' }), text: text.split('\n')[0] }])).got[0].thin)
 })
 test('只写了思考、包了引号或写成 JSON 的都收拾干净', async () => {
   for (const [raw, want] of [['<think>hmm</think>\nHangzhou', 'Hangzhou'], ['"Hangzhou"', 'Hangzhou'], ['{"a":{"1":"Hangzhou"}}', 'Hangzhou'], ['Translation: Hangzhou', 'Hangzhou']]) {

@@ -93,6 +93,15 @@ const naming = (c: Pick<Concept, 'type' | 'key'>) => IDENT[c.type] === c.key
 export const venueName = (s: string) => s.replace(/[,，]\s*(?:vol\.?|no\.?|第)?\s*[a-z]?\d[\w\s().:,，–—-]*$/i, '').trim() || s
 
 interface Hit { concept: Concept; score: number }
+/** 只会说本人的几项：不管在哪一块里，都不是某一段经历的名称、时间 */
+const PERSONAL = new Set(['lastName', 'firstName', 'nameEn', 'gender', 'birthday', 'age', 'idType', 'idNumber', 'nationality', 'ethnicity', 'politics', 'marriage', 'nativePlace', 'hukou'])
+const isPersonal = (c: Concept) => c.type === 'basic' && PERSONAL.has(c.key)
+/** 这个字段问的是本人的姓名、生日、证件号这些 */
+export function aboutSelf(f: PageField): boolean {
+  if (f.kind === 'file' || QUALIFIED.test(f.label) || QUALIFIED.test(f.section)) return false
+  const h = findConcept(f, null, conceptsFor('person'))
+  return !!h && h.score >= 0.75 && isPersonal(h.concept)
+}
 
 function findConcept(f: PageField, sect: GroupType | null, list: Concept[]): Hit | null {
   const t = sect === 'internship' ? 'work' : sect
@@ -124,7 +133,7 @@ function findConcept(f: PageField, sect: GroupType | null, list: Concept[]): Hit
       // 「期刊/会议/出版商名称」几个词说的是同一项，都算
       const cover = Math.max(len, [...text.matchAll(new RegExp(c.re.source, 'g'))].reduce((n, x) => n + x[0].trim().length, 0)) / Math.max(len, (c.generic && own ? text.replace(m[0], ' ').replace(own, ' ').replace(/\b(of|the|your)\b|的/g, ' ') + m[0] : text).replace(/\s/g, '').length)
       // 区块对得上的优先，其次非通用词，再看匹配长度
-      const rank = (t && c.type === t ? 2 : c.generic ? 0 : 1) + (t && t !== 'basic' && c.generic ? 1.5 : 0)
+      const rank = (t && c.type === t ? 2 : c.generic ? 0 : 1) + (t && t !== 'basic' && c.generic ? 1.5 : 0) + (isPersonal(c) && !/^id/.test(c.key) ? 1 : 0)
       if (!best || rank > best.rank || (rank === best.rank && len > best.len)) {
         best = { concept: c, len, rank, score: weight * (cover >= 0.45 ? 0.95 : cover >= 0.28 ? 0.75 : 0.4) }
       }
@@ -157,6 +166,15 @@ export const sizeIn = (s: string, unit: Limit['unit']): number => (unit === 'cha
 /** 超过了网页设的上限，或旁边写着的字数 */
 export const over = (f: PageField, s: string): boolean => { const l = limitOf(f); return !!l && !f.options.length && ((f.maxLength > 0 && s.length > f.maxLength) || sizeIn(s, l.unit) > l.n) }
 
+/** 内容一字不删，超了多少告诉用户 */
+export function overNote(f: PageField, s: string): string {
+  const l = limitOf(f)
+  if (!l || !over(f, s)) return ''
+  const hard = f.maxLength > 0 && s.length > f.maxLength && sizeIn(s, l.unit) <= l.n
+  const unit = hard || l.unit === 'chars' ? '字' : '个单词'
+  return `共 ${hard ? s.length : sizeIn(s, l.unit)} ${unit}，网页限 ${hard ? f.maxLength : l.n} ${unit}`
+}
+
 /** 把用户资料的值变成这个控件能接受的值；做不到返回 null */
 export function adapt(f: PageField, value: string): string | null {
   if (f.kind === 'date' || f.inputType === 'date' || f.inputType === 'month') return formatDate(value, f.inputType, f.placeholder)
@@ -172,9 +190,10 @@ export function adapt(f: PageField, value: string): string | null {
   if (f.maxLength > 0 && value.length > f.maxLength) {
     // 手机号去掉 +86 与分隔符；其他内容不截断
     const digits = value.replace(/^\+?86/, '').replace(/[\s-]/g, '')
-    return digits.length <= f.maxLength && /^\d+$/.test(digits) ? digits : null
+    if (digits.length <= f.maxLength && /^\d+$/.test(digits)) return digits
+    // 编号这类短框对不上就不填；能写一句话的框照样写全，由 overNote 告诉用户超了多少
+    if (f.kind !== 'long' && f.maxLength < 20) return null
   }
-  if (f.kind === 'long' && over(f, value)) return null
   return value
 }
 
@@ -406,8 +425,6 @@ function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: s
     if (vague(f, value)) return void out.missing.push({ field: f, what: `资料：资料里只有「${value.slice(0, 20)}」，不够详细`, ref, asked: true, ...(hasCjk(value) === (fieldLang(f, lang, rules) === 'zh') ? { maybe: value } : {}) })
     // 选项对不上时，再拿另一种语言的写法试一次
     const v = adapt(f, value) ?? (f.options.length ? [variant(vault, ref, 'en'), variant(vault, ref, 'zh'), vault.en?.[found]].map((x) => (x ? adapt(f, x) : null)).find((x) => x !== null) ?? null : null)
-    // 大段文字只是太长：交给模型按字数精简
-    if (v === null && over(f, value) && (f.kind === 'long' || value.length > 60)) return void out.foreign.push({ field: f, ref, value: found })
     // 日历框里只写一个年份，网页不认
     if (v && f.kind === 'date' && /^\d{4}$/.test(v) && !/年份|year/i.test(f.label) && !/^\W*y{4}\W*$/i.test(f.placeholder)) return void out.missing.push({ field: f, what: `资料：资料里只有年份「${v}」，没有写月日`, ref, asked: true })
     if (v === null) return void (f.options.length ? out.unresolved.push(f) : out.missing.push({ field: f, what: f.kind === 'date' || /^(date|month)$/.test(f.inputType) ? `资料：资料里只有「${value.slice(0, 20)}」，这里要写得更具体` : `资料：资料里是「${value.slice(0, 20)}」，和这里的格式对不上`, ref }))
@@ -428,8 +445,10 @@ function matchOnce(fields: PageField[], vault: Vault, memory: SiteMemory, rev: s
     const plain = !org && sect && IDENT[sect] && !qualified.test(f.label) && !qualified.test(f.section) ? findConcept(f, sect, concepts) : null
     const sure = plain && plain.score >= 0.75 && (plain.concept.generic || plain.concept.type === (sect === 'internship' ? 'work' : sect)) ? plain.concept : null
     const mine = known?.ref?.startsWith('basic.') ? known.ref.slice(6) : ''
-    const wrong = (!!old && !told) || (!!mine && (!!sure || (!isKnown('basic', mine, vault.kind) && !resolveRef(vault, `basic.${mine}`))))
-    let many = told && IDENT[told[1] as GroupType] && ((sect && sect !== 'basic') || chosen.length > 0 || adders.some((a) => a.type === told[1])) ? { type: told[1] as GroupType, key: told[2] } : null
+    // 出生日期、姓、性别记成了某一段经历里的，也不算数
+    const self = !org && !!old && sect !== 'family' && aboutSelf(f)
+    const wrong = self || (!!old && !told) || (!!mine && (!!sure || (!isKnown('basic', mine, vault.kind) && !resolveRef(vault, `basic.${mine}`))))
+    let many = !self && told && IDENT[told[1] as GroupType] && ((sect && sect !== 'basic') || chosen.length > 0 || adders.some((a) => a.type === told[1])) ? { type: told[1] as GroupType, key: told[2] } : null
     if (many && sure && many.key !== sure.key && !resolvable(vault, many)) many = null
     if (known?.ref && !many && !wrong && !(told && sure && told[2] !== sure.key && !resolvable(vault, { type: told[1] as GroupType, key: told[2] }))) {
       const type = known.ref.split('.')[0] as GroupType

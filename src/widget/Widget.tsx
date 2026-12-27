@@ -17,6 +17,7 @@ import { originsAt, view } from '../ui/cite.ts'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 import { canonicalKey, QUALIFIED, sectionType, TYPE_LABEL } from '../lib/concepts.ts'
 import { Clip } from './Clip.tsx'
+import { lookUp } from '../lib/look.ts'
 
 const toPage = (tabId: number, m: object) => void chrome.tabs.sendMessage(tabId, m, { frameId: 0 }).catch(() => {})
 
@@ -148,6 +149,8 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const seen = useRef<{ load: PageLoad; path: string; ids: string[] }>(undefined)
   // 分析结果留着，切走再回来不用重新分析；换了用户或页面才作废
   const [read, setRead] = useState<{ key: string; a: Analysis }>()
+  /** 整理时的备注，分析完和选位置时写的是同一份；换了页面就清空 */
+  const [memo, setMemo] = useState({ key: '', text: '' })
   const abort = useRef<AbortController>(null)
   const print = useRef('')
   /** 点了「修改」的那一项，改完就问要不要存 */
@@ -304,6 +307,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
   const bare = !!pre && !pre.fields.length && !report && !listing
   const key = `${vault.id}|${pre?.info.load}|${pre?.info.path}`
   const got = read?.key === key ? read.a : undefined
+  const noted = { note: memo.key === key ? memo.text : '', setNote: (text: string) => setMemo({ key, text }) }
   const run = (add: AddPlan[], off: string[]) => { setView('fill'); setReport(undefined); void picked(tabId, vault.id, pre!.info.host, add.flatMap((x) => x.ids), off).then(() => fill(undefined, add)) }
   const acts = <><button className="btn" aria-pressed={view === 'read'} disabled={!pre || !ready} title={ready ? undefined : '先选一个模型'} onClick={() => setView('read')}>分析这个页面</button>
     <button className="btn" aria-pressed={view === 'clip'} disabled={!pre} onClick={() => setView('clip')}>整理到连接器</button></>
@@ -323,7 +327,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
         <div className="line"><span>用户</span><Combobox inline label="用户" value={vault.id} options={vaults.map(userOption)} search="搜索用户" onChange={(id) => void setActiveVault(id)} /></div>
         <div className="line"><span>模型</span><ModelPicker inline /></div>
       </div>
-      {view === 'read' ? <div className="w-view"><Read key={key} tabId={tabId} vault={vault} info={pre!.info} a={got} setA={(a) => setRead({ key, a })} onClip={() => setView('clip')} buttons={[...pre!.adders, ...pre!.loose].filter((a) => !a.off)}>{canAdd && <Add pre={pre!} vault={vault} guess={got?.add} run={run} />}</Read></div> : null}
+      {view === 'read' ? <div className="w-view w-read"><Read key={key} tabId={tabId} vault={vault} info={pre!.info} a={got} setA={(a) => setRead({ key, a })} buttons={[...pre!.adders, ...pre!.loose].filter((a) => !a.off)}>{canAdd && <Add pre={pre!} vault={vault} guess={got?.add} run={run} />}</Read></div> : null}
       {pre && (view === 'add' || (view === 'fill' && listing && !step)) && <div className="w-view">{error && <p className="small bad" role="alert">{error}</p>}{report?.warning && <p className="small bad" role="alert">{report.warning}</p>}<Add key={vault.id} pre={pre} vault={vault} guess={got?.add} run={run} /></div>}
       {view === 'which' && pre && <div className="w-view"><Choosing key={vault.id} which={kept.current} pre={pre} vault={vault} had={mine.current?.list ?? []} go={async (list) => {
         const redo = !!report
@@ -334,7 +338,7 @@ function Fill({ tabId, req, vaults, vault, close }: { tabId: number; req: Widget
         if (redo) { await page.undo(tabId).catch(() => {}); await done(tabId, vault.id, pre.info.host, [], was); setReport(undefined) }
         void fill()
       }} /></div>}
-      {clipped.current && pre && <div className="w-view w-clip" hidden={view !== 'clip'}><Clip key={vault.id} tabId={tabId} vault={vault} info={pre.info} a={got} /></div>}
+      {clipped.current && pre && <div className="w-view w-clip" hidden={view !== 'clip'}><Clip key={vault.id} tabId={tabId} vault={vault} info={pre.info} a={got} {...noted} /></div>}
       {bare && view === 'fill' && <div className="w-acts">{acts}{error && <p className="small bad" role="alert">{error}</p>}</div>}
       <div className="w-fill" hidden={view !== 'fill' || bare || (listing && !step)}>
         <textarea className="w-remark" aria-label="备注" rows={2} value={remark} onChange={(e) => setRemark(e.target.value)} placeholder="备注" />
@@ -439,7 +443,7 @@ function Results({ pre, r, vault, onEdit, onLocate, onChoose, onApprove, onPick,
     const long = x.field.kind === 'long'
     const value = x.value?.replace(/\|/g, '、')
     const wide = !!value && (value.length > 60 || value.includes('\n'))
-    const note = !x.note || (!x.value && x.choices?.length && !/不够详细/.test(x.note)) ? '' : x.from && !/精简/.test(x.note) ? translated(x.from, 40) : x.note
+    const note = !x.note || (!x.value && x.choices?.length && !/不够详细/.test(x.note)) ? '' : x.from && !/网页限|不完整/.test(x.note) ? translated(x.from, 40) : x.note
     return <div className={`pickone asked ${wide ? 'wide' : ''}`}>
       <button className="where" title="在页面中定位" onClick={() => onLocate(x.field.id)}>{tell.label(x.field)}</button>
       {value ? <Src list={cite(x)} full={value}><button className="full" onClick={() => onLocate(x.field.id)}><span className="clamp">{value}</span>{note && <small title={x.from}>{note}</small>}</button></Src> : <span className="full">{note && <small>{note}</small>}</span>}
@@ -648,8 +652,8 @@ function Learn({ tabId, vault, host, pre, fixing }: { tabId: number; vault: Vaul
 
 // ---- 这个页面还能做什么 ----
 type Info = Preview['info']
-/** 岗位、导师主页、项目介绍：对照资料分析 */
-function Read({ tabId, vault, info, a, setA, onClip, buttons, children }: { tabId: number; vault: Vault; info: Info; a?: Analysis; setA: (a: Analysis) => void; onClip: () => void; buttons: { id: string; title?: string }[]; children?: ReactNode }) {
+/** 说清楚网页讲了什么；是岗位、招生这类的，再对照资料 */
+function Read({ tabId, vault, info, a, setA, buttons, children }: { tabId: number; vault: Vault; info: Info; a?: Analysis; setA: (a: Analysis) => void; buttons: { id: string; title?: string }[]; children?: ReactNode }) {
   const [err, setErr] = useState('')
   const [copied, setCopied] = useState(false)
   const [again, setAgain] = useState(0)
@@ -670,14 +674,36 @@ function Read({ tabId, vault, info, a, setA, onClip, buttons, children }: { tabI
     })()
     return () => { on = false; ctl.abort() }
   }, [again])
+  // ---- 联网搜索 ----
+  const [want, setWant] = useState('')
+  const [doing, setDoing] = useState('')
+  const [bad, setBad] = useState('')
+  const job = useRef<AbortController>(null)
+  const got = useRef<HTMLElement>(null)
+  useEffect(() => () => job.current?.abort(), [])
+  const find = async () => {
+    const ctl = (job.current = new AbortController())
+    setBad(''); setDoing('正在开始')
+    try {
+      const web = await Promise.race([lookUp(info, a!, want.trim(), (s) => { if (!ctl.signal.aborted) setDoing(s) }, ctl.signal), new Promise<never>((_, no) => ctl.signal.addEventListener('abort', () => no(ctl.signal.reason), { once: true }))])
+      setA({ ...a!, web: [...(a!.web ?? []).filter((x) => !web.some((y) => y.text === x.text)), ...web] })
+      setWant('')
+      setTimeout(() => got.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 60)
+    } catch (e) { if (!ctl.signal.aborted) setBad(msg(e)) } finally { if (job.current === ctl) setDoing('') }
+  }
   const list = (t: string, xs: string[]) => xs.length > 0 && <section><h2>{t}</h2><ul className="dots">{xs.map((x) => <li key={x}>{x}</li>)}</ul></section>
   if (err) return <p className="say bad" role="alert">{err}<button className="link" onClick={() => setAgain(again + 1)}>重试</button></p>
   if (!a) return <p className="say"><span className="spin" />{step}</p>
-  return (
+  return (<>
     <div className="read">
-      <p>{a.summary}</p>{children}{list('契合点', a.match)}{list('差距', a.gap)}{list('建议', a.advice)}
+      <p>{a.summary}</p>{children}{list('要点', a.points)}{list('契合点', a.match)}{list('差距', a.gap)}{list('建议', a.advice)}
       {a.draft && <section><h2>邮件草稿 <button className="link small" onClick={async () => { await navigator.clipboard.writeText(`${a.draft!.subject}\n\n${a.draft!.body}`); setCopied(true) }}>{copied ? '已复制' : '复制'}</button></h2><p className="mail"><b>{a.draft.subject}</b>{'\n\n'}{a.draft.body}</p></section>}
-      <button className={`btn ${children ? '' : 'main'} big`} onClick={onClip}>把分析结果整理到连接器</button>
+      {!!a.web?.length && <section ref={got}><h2>联网查到</h2><ul className="dots">{a.web.map((x) => <li key={x.url + x.text}>{x.text} <a href={x.url} target="_blank" rel="noreferrer" title={x.title}>{new URL(x.url).hostname.replace(/^www\./, '')}</a></li>)}</ul></section>}
     </div>
+    <form className={`look ${doing ? 'on' : ''}`} onSubmit={(e) => { e.preventDefault(); if (doing) { job.current?.abort(); setDoing('') } else void find() }}>
+      {doing ? <span className="spin" /> : <Icon n="globe" />}
+      {doing ? <span className="grow clip" role="status">{doing}</span> : <input aria-label="联网搜索" placeholder={bad || '联网搜索'} className={bad && !want ? 'bad' : ''} value={want} onChange={(e) => { setWant(e.target.value); setBad('') }} />}
+      <button aria-label={doing ? '停止' : '搜索'} title={doing ? '停止' : '搜索'}><Icon n={doing ? 'x' : 'up'} /></button>
+    </form></>
   )
 }

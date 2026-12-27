@@ -11,6 +11,7 @@ const dist = new URL('../../dist', import.meta.url).pathname
 const shots = process.env.SHOTS
 const step = (s) => console.log('✓', s)
 const calls = []
+const lookups = []
 /** 模型一次最多装多少，0 是不限 */
 let tiny = 0
 let over = 0
@@ -31,11 +32,15 @@ ${[['STUDY MODE', 'Normal Period (Full-Time) - PhD Degree: 48 months'], ['TUITIO
 <script>document.querySelectorAll('.hd').forEach((h)=>h.onclick=()=>{document.querySelectorAll('.item').forEach((x)=>x.classList.toggle('on',x===h.parentNode))})
 lb.onclick=()=>{const on=lb.getAttribute('aria-expanded')==='true';lb.setAttribute('aria-expanded',String(!on));lz.hidden=on;if(!on&&!lz.textContent)setTimeout(()=>{lz.innerHTML='<p style="display:block">Submit the online form before 31 March</p>'},300)}</script>`
 
+const NEWS = `${css}<title>新款手机发布</title><article><h1>新款手机发布</h1><p style="display:block">${'某公司今天发布新款手机，售价 4999 元，11 月 5 日开卖，电池容量 6000 毫安时。'.repeat(3)}</p></article>`
 const LONG = `${css}<title>很长的介绍</title><main>${Array.from({ length: 40 }, (_, i) => `<h2>第 ${i} 节</h2><p style="display:block">要点${i}：第 ${i} 项要求</p><p style="display:block">${'这一段是普通的介绍文字，没有要紧的内容。'.repeat(14)}</p>`).join('')}</main>`
 const reply = (system, user) => {
   if (system.includes('翻译成指定的语言')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|.*\|"(.*)"$/gm)].map((x) => [x[1], { 星桥示例科技: 'Xingqiao Example Tech', 后端工程师: 'Backend Engineer' }[x[2]] ?? ''])) }
   if (system.includes('网页很长，分几部分读')) return { text: (user.match(/要点\d+：[^\n]*/g) ?? []).join('\n') }
   if (system.includes('整理成一篇便于以后查阅的笔记')) return { title: 'T', markdown: (user.match(/要点\d+：[^\n]*/g) ?? []).join('\n') }
+  if (system.includes('读一个网页，说清楚')) return /新款手机/.test(user) ? { about: 'read', summary: '一家公司发布了新款手机', points: ['售价 4999 元，11 月 5 日开卖', '电池容量 6000 毫安时'] } : { about: 'apply', summary: '博士项目', points: ['学制 48 个月'] }
+  if (system.includes('联网搜索的词')) return { q: ['新款手机 评测'] }
+  if (system.includes('根据搜到的网页')) return { a: [['实测续航 12 小时', 1], ['比上一代多 2 小时', 1], ['重 188 克', 1]] }
   if (system.includes('对照个人资料分析')) return { summary: '博士项目介绍', match: ['有工作经历'], gap: [], advice: [] }
   if (!system.includes('网页表单')) return {}
   // 故意乱答：拿别的考试、教育经历来凑
@@ -59,7 +64,7 @@ const server = createServer(async (req, res) => {
     return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(reply(system, user)) } }], usage: {} }))
   }
   res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' })
-  res.end({ '/lang': LANG, '/work': WORK, '/edu': EDU, '/fold': FOLD, '/long': LONG }[req.url] ?? HOST)
+  res.end({ '/lang': LANG, '/work': WORK, '/edu': EDU, '/fold': FOLD, '/long': LONG, '/news': NEWS, '/review': `<title>手机评测</title><p>${'这是一篇评测。'.repeat(60)}</p><p>新款手机实测续航 12 小时</p>` }[req.url] ?? HOST)
 })
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
@@ -183,6 +188,26 @@ try {
   assert.deepEqual(await p.evaluate(() => [document.querySelectorAll('.item.on').length, document.querySelector('.item').className, lb.getAttribute('aria-expanded'), lz.hidden]), [1, 'item on', 'false', true])
   step('要点开的栏目都读到了：藏着的直接读，点开才加载的点一下再收回去，网页恢复原样；弹窗不读')
 
+  // 新闻：不和资料扯关系；点了才联网搜
+  await ctx.route(/bing\.com\/search/, (r) => { lookups.push(r.request().url()); return r.fulfill({ contentType: 'text/html', body: `<ol><li class="b_algo"><h2><a href="${base}/review">手机评测</a></h2><p>实测</p></li></ol>` }) })
+  await open('/news')
+  calls.length = 0
+  await w.getByRole('button', { name: '分析这个页面' }).click()
+  await w.getByText('电池容量 6000 毫安时').waitFor()
+  assert.deepEqual([calls.length, calls.some((c) => c.user.includes('星桥示例')), await w.getByText('契合点').count(), lookups.length], [1, false, 0, 0])
+  await p.waitForTimeout(300)
+  if (shots) await p.screenshot({ path: `${shots}/r-news.png` })
+  await w.getByRole('textbox', { name: '联网搜索' }).fill('续航怎么样')
+  await w.getByRole('button', { name: '搜索' }).click()
+  await w.getByText('实测续航 12 小时').waitFor({ timeout: 20000 })
+  assert.equal(await w.getByText(/重 188 克|多 2 小时/).count(), 0, '出处里没有的数字不要')
+  assert.equal(await w.locator('.read li a').getAttribute('href'), `${base}/review`)
+  await p.waitForTimeout(500)
+  if (shots) await p.screenshot({ path: `${shots}/r-web.png` })
+  // 分析完接着整理：先写备注
+  await w.locator('.w').getByRole('button', { name: '整理到连接器' }).click()
+  step('新闻只列要点，不发个人资料；点了才联网搜索，每条带出处')
+
   // 装不下的模型
   tiny = 6000
   await open('/long')
@@ -193,8 +218,8 @@ try {
   for (let i = 0; i < 40; i++) assert.ok(last.includes(`要点${i}：`), `漏了第 ${i} 节`)
   assert.ok(last.includes('星桥示例科技'))
   assert.ok(over > 0 && over < 4, `超了 ${over} 次`)
-  assert.ok(calls.length > 2)
-  step(`网页太长、模型装不下：分 ${calls.length - 1} 部分读完再分析，一节不漏；装得下多少只问一次`)
+  assert.ok(calls.length > 3)
+  step(`网页太长、模型装不下：分 ${calls.length - 2} 部分读完再分析，一节不漏；装得下多少只问一次`)
   over = 0
   await p.reload(); await p.waitForTimeout(500)
   await open('/work')

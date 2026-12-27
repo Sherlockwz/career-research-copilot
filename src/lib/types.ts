@@ -85,6 +85,8 @@ export interface Doc {
   category: string
   /** 放在哪个文件夹，如「证件/身份证」 */
   folder?: string
+  /** 已经按类别放过一次，或用户自己放过，不再自动挪 */
+  filed?: boolean
   /** 文件的中英文短名，如「简历」/「Resume」，与姓名组成上传用的文件名 */
   title: string
   titleEn?: string

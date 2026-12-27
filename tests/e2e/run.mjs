@@ -55,6 +55,8 @@ function answer(system, user) {
   if (system.includes('数据库的一行')) return { values: { 岗位: '后端工程师', 状态: '感兴趣', 截止: '2026-11-15', 薪资: '两万', 编的列: 'x' }, markdown: '熟悉 Go' }
   if (system.includes('便于以后查阅的笔记')) return { title: '后端工程师岗位', markdown: `${/图片1：系统架构/.test(user) && !/图片2/.test(user) ? '' : '占位不对'}## 架构\n\n[[图片1：系统架构]]\n\n## 要求\n- 熟悉 Go` }
   if (system.includes('只有片段')) return { a: Object.fromEntries([...user.matchAll(/^(\d+)\|护照/gm)].map((m) => [m[1], 'E12345678'])), keep: [...user.matchAll(/^(\d+)\|护照/gm)].map((m) => +m[1]) }
+  if (system.includes('读一个网页，说清楚')) return { about: 'apply', summary: '后端岗位', points: ['杭州'] }
+  if (system.includes('按“用户说明”决定留下')) return { markdown: '### 建议\n- 补充 Go 项目' }
   if (system.includes('对照个人资料')) return { summary: '后端岗位', match: ['有后端实习'], gap: ['缺少 Go 经验'], advice: ['补充 Go 项目'], draft: { subject: '应聘后端', body: '您好……' } }
   const a = {}, q = {}
   for (const [, n, label] of user.matchAll(/^(\d+)\|([^|\n]*)/gm)) {
@@ -268,7 +270,7 @@ try {
   await until('还原', async () => (await m.getByRole('textbox', { name: '英文名', exact: true }).inputValue()) === 'Zhang Xiaoyu')
   assert.equal(await m.getByRole('textbox', { name: '微信号', exact: true }).count(), 0)
   await m.getByRole('tab', { name: /^文件/ }).first().click()
-  assert.equal(await m.locator('.nodes .node').count(), 2)
+  assert.equal(await m.locator('.nodes .node-b[title]').count(), 2)
   await m.getByRole('tab', { name: '资料' }).click()
   step('提问：名字不符、内容冲突、模型拿不准都先问；不留原件的读完就删')
 
@@ -519,7 +521,8 @@ try {
   await w.getByRole('button', { name: '上传这个文件' }).click()
   await until('自定义名附件', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === '晓雨-后端.pdf'))
   await near('label.btn')
-  await w.getByRole('radio', { name: '用英文名' }).check()
+  // 上一次的窗口可能还没收走，等换成新的再选
+  await until('选上英文名', async () => { const r = w.getByRole('radio', { name: '用英文名' }); await r.click(); await form.waitForTimeout(500); return r.isChecked() })
   await w.getByRole('button', { name: '上传这个文件' }).click()
   await until('英文名附件', () => form.locator('#cv').evaluate((e) => e.files[0]?.name === 'Zhang Xiaoyu_Resume.pdf'))
   // 传好以后会等一下网页有没有意见，再自己关上
@@ -713,12 +716,13 @@ try {
   await until('切回来', async () => (await w.getByRole('button', { name: '用户', exact: true }).textContent()).includes('晓雨-求职'))
   // 页面内容和分析结果一起整理进连接器
   await w.getByRole('button', { name: '分析这个页面' }).click()
-  await w.getByRole('button', { name: '把分析结果整理到连接器' }).click()
+  await w.getByText('缺少 Go 经验').waitFor()
+  await w.getByRole('button', { name: '整理到连接器' }).click()
   const k1 = calls.length
   const tree = w.getByRole('tree')
   await w.getByRole('button', { name: '新建到「晓雨的空间」' }).click()
   await w.locator('.did').getByText('后端工程师岗位').waitFor()
-  assert.equal(calls.length, k1 + 1, '分析结果不再经过模型')
+  assert.equal(calls.length, k1 + 1, '没写备注，分析结果不再经过模型')
   const wrote = (name) => mcpCalls.findLast((c) => c.params?.name === name)?.params.arguments
   const both = wrote('append_to_page').markdown
   assert.ok(both.indexOf('熟悉 Go') >= 0 && both.indexOf('熟悉 Go') < both.indexOf('## 分析') && both.includes('缺少 Go 经验') && both.trim().endsWith(new Date().toLocaleDateString('zh-CN')), both)
@@ -744,6 +748,10 @@ try {
   if (shots) await form.screenshot({ path: `${shots}/clip-done.png` })
   const made = wrote('create_page')
   assert.deepEqual([made.spaceId, made.parentId, made.title, made.markdown], ['s1', 'p21', '后端工程师岗位', '## 架构'])
+  const kept = calls.findLast((c) => c.system.includes('决定留下'))
+  assert.ok(kept.user.includes('只要要求') && kept.user.includes('缺少 Go 经验'))
+  const wroteAll = mcpCalls.slice(from1).map((c) => c.params?.arguments?.markdown ?? '').join('\n')
+  assert.ok(wroteAll.includes('## 分析\n\n### 建议') === wroteAll.includes('补充 Go 项目') && wroteAll.includes('补充 Go 项目') && !wroteAll.includes('缺少 Go 经验'), wroteAll)
   const flow = mcpCalls.slice(from1).filter((c) => /^(create_page|append_to_page|attach_file)$/.test(c.params?.name)).map((c) => c.params.arguments.markdown ?? c.params.arguments.mimeType)
   assert.deepEqual([flow[0], flow[1], flow[2].startsWith('## 要求'), flow.slice(2).join('').includes('/job.html')], ['## 架构', 'image/svg+xml', true, true], '图片在它说明的那一段后面')
   const files = mcpCalls.slice(from1).filter((c) => c.params?.name === 'attach_file').map((c) => c.params.arguments)

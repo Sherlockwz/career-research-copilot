@@ -23,7 +23,9 @@ export function judge(f: PageField, answer: Answered | undefined, more: Answered
   const first = answer && ground(f, answer, g)
   if (first?.sure) return { choices: [], plan: { fieldId: f.id, value: first.value, ref: first.ref, confidence: 0.85, by: 'ai', ...(first.check ? { check: first.check } : {}), ...(first.from ? { from: first.from } : {}) } }
   const all = [first, ...more.map((x) => ground(f, x, g))].flatMap((x) => (x ? [{ value: x.value, ...(x.ref ? { ref: x.ref } : {}) }] : []))
-  return { choices: all.filter((x, i) => all.findIndex((y) => y.value === x.value) === i).slice(0, 4) }
+  // 有资料作依据的几个里选；模型顺手列上、说不出依据的不和它们摆在一起
+  const based = f.kind === 'long' ? [] : all.filter((x) => x.ref)
+  return { choices: (based.length ? based : all).filter((x, i, xs) => xs.findIndex((y) => y.value === x.value) === i).slice(0, 4) }
 }
 
 function ground(f: PageField, a: Answered, { vault, known, note, lang }: Ground): { value: string; ref?: string; sure: boolean; check?: string; from?: string } | null {

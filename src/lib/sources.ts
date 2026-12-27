@@ -1,6 +1,6 @@
 // 连接器：MCP 服务（Nootion、Notion……）与普通网页（个人主页、GitHub……）。每个用户各自接入。
 import type { From, IndexItem, Source, SourceIndex, Vault } from './types.ts'
-import { choosePages, clip, extract, pairLine, remarkLine, revise, rowFrom } from './ai.ts'
+import { choosePages, clip, extract, pairLine, remarkLine, revise, rowFrom, trim } from './ai.ts'
 import { listVaults, toBase64, updateVault } from './db.ts'
 import { addFiles } from './ingest.ts'
 import type { Hand } from './jobs.ts'
@@ -240,7 +240,7 @@ export interface Clipping {
   images: Shot[]
   /** 网页上全部图片的地址，编号就是顺序 */
   srcs?: string[]
-  /** 接在页面内容后面的，例如分析结果。不经过模型，原样写进去 */
+  /** 接在页面内容后面的，例如分析结果。没写备注时原样写进去，写了就按备注取舍 */
   extra?: string
 }
 export interface Clipped { title: string; url: string; path: string; how: How; note?: string; /** 把原文写回去 */ undo?: () => Promise<void> }
@@ -256,6 +256,10 @@ export async function clipPage(c: Clipping, step: (s: string) => void, signal: A
   text = onlyMarks(text, c.images.flatMap((p) => p.n ?? []))
   if (text.length < 20 && !c.images.length && !c.extra) throw new Error('页面上没有足够的文字')
   signal.throwIfAborted()
+  if (c.extra && note && smart) {
+    step('正在按备注取舍分析结果')
+    c = { ...c, extra: await trim(info.host, c.extra, note, signal).then((x) => (x && !/^##\s*分析/.test(x) ? `## 分析\n\n${x}` : x)).catch((e) => { if (signal.aborted) throw e; return c.extra }) }
+  }
   const from = `来源：[${(info.title || info.host).replace(/[[\]]/g, '')}](${info.url})，${new Date().toLocaleDateString('zh-CN')}`
   const idx = await getIndex(s.id)
   const path = item ? (idx ? pathOf(idx, item) : item.title) : idx?.spaces.find((x) => `s:${x.id}` === c.dest)?.name ?? ''

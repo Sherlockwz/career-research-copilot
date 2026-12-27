@@ -1,18 +1,19 @@
 // 文件入库：先保存原件，再解析合并。解析失败不影响文件保存与后续作为附件上传。
-import type { Ask, Doc, DocMeta, Extraction, From, Source, Vault } from './types.ts'
-import { chunks, edit, extract, pairLine, PER_CALL, remarkLine } from './ai.ts'
+import type { Ask, Doc, DocMeta, Extraction, From, GroupType, Source, Vault } from './types.ts'
+import { answer, chunks, edit, extract, pairLine, PER_CALL, remarkLine } from './ai.ts'
 import { room, type ImagePart } from './llm.ts'
-import { startJob, type Hand } from './jobs.ts'
-import { createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, updateVault } from './db.ts'
+import { startJob, type Hand, type Job } from './jobs.ts'
+import { calledBy, createVault, deleteDoc, docsOf, getDoc, listVaults, putDoc, updateDoc, updateVault } from './db.ts'
 import { readDoc, sha } from './docs.ts'
 import { docCategory } from './match.ts'
+import { TYPE_LABEL } from './concepts.ts'
 import { JOIN } from './note.ts'
 import { norm } from './text.ts'
 import { keepWhole } from './whole.ts'
 import { getModels, modelReady, saveSource, sourcesOf } from './store.ts'
-import { foldersOf, freePath, grounded, join as path, moved, nameOf, parentOf, SAYS_FILE, whichFiles, type FileRef } from './shelf.ts'
+import { foldersOf, freePath, grounded, homeOf, join as path, moved, nameOf, parentOf, isAsking, isChanging, namedFiles, namesOnly, SAYS_FILE, wantsFile, whichFiles, type FileRef } from './shelf.ts'
 import { absorbInto, answerText, applyTracked, ask, pullOut, settle, type Answer } from './review.ts'
-import { basicOf, groupTitle, identify, nameMismatch, owner, uid, whose, type Ops } from './vault.ts'
+import { basicOf, fieldName, groupsOf, groupTitle, identify, nameMismatch, owner, uid, whose, type Ops } from './vault.ts'
 
 export const MAX_FILE = 25 * 1024 * 1024
 
@@ -160,20 +161,21 @@ export async function moveHeld(id: string): Promise<Vault | null> {
   const d = await getDoc(id)
   const name = d?.held && (d.who?.name ?? nameIn(d.held))
   if (!d?.held || !name) return null
-  const v = (await listVaults()).find((x) => x.name === name || x.groups.some((g) => g.type === 'basic' && g.fields.name === name)) ?? (await createVault(name, d.held.kind))
+  const v = calledBy(await listVaults(), name) ?? (await createVault(name, d.held.kind))
   const ex = d.held
   await updateVault(d.vaultId, (x) => { pullOut(x, docFrom(d)) })
   // 那边已经有同一份、也整理过了，这份就不要了
   if ((await docsOf(v.id)).some((x) => x.id !== id && x.hash === d.hash && x.status === 'done')) { await deleteDoc(id); return v }
-  await updateDoc(id, (x) => { x.vaultId = v.id; x.folder = undefined })
+  await updateDoc(id, (x) => { x.vaultId = v.id; x.folder = undefined; x.filed = undefined })
   await absorb({ ...d, vaultId: v.id }, ex, true)
+  await fileAway(v.id)
   return v
 }
 
 /** 一段很长的文字（整份简历）当作文件保存和解析 */
 export const textFile = (text: string) => new File([text], `粘贴的文字 ${new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).replace(/[/:]/g, '-')}.txt`, { type: 'text/plain' })
 
-type Said = { made: number; asked: number; reply: string }
+type Said = { made: number; asked: number; reply: string; /** 问的没有查到 */ none?: boolean; answer?: NonNullable<Job['end']>['answer'] }
 type Look = (queries: string[]) => Promise<string[] | null>
 const getVault = async (id: string) => { const v = (await listVaults()).find((x) => x.id === id); if (!v) throw new Error('这个用户已被删除'); return v }
 /** 把模型给的改动写进资料，返回改了几处、问了几个 */
@@ -191,8 +193,9 @@ async function put(vaultId: string, ops: Ops, from: From, origin: string): Promi
 }
 const told = (n: { made: number; asked: number }, reply: string): Said => ({ ...n, reply: n.made || n.asked ? '' : reply })
 /** 用户用一句话改资料。内容在上传过的文件里就去看文件，在连接器里就去找。返回改动数、提问数和模型的说明 */
-export async function say(vaultId: string, text: string, from: From, look: Look, origin = text, { signal, step }: Partial<Hand> = {}, /** 是在回答提问，不是新说的一句话 */ reply = false): Promise<Said> {
+export async function say(vaultId: string, text: string, from: From, look: Look, origin = text, { signal, step }: Partial<Hand> = {}, /** 是在回答提问，不是新说的一句话 */ reply = false, past = ''): Promise<Said> {
   const vault = await getVault(vaultId)
+  if (!reply && !isChanging(text) && (isAsking(text) || namesOnly(text, namesOf(vault)) || namedFiles(text, (await docsOf(vaultId)).filter(readable)).all)) return tell(vaultId, text, past, look, { signal, step })
   // 整理文件时问的，文件刚读过，不用再读一遍
   const files = reply && from.kind !== 'say' ? [] : (await docsOf(vaultId)).filter((d) => !d.gone && !d.held && d.status !== 'staged')
   const about = (id: string) => vault.groups.filter((g) => g.type !== 'basic' && g.from?.some((f) => f.id === id)).map(groupTitle).slice(0, 12).join('、')
@@ -204,6 +207,11 @@ export async function say(vaultId: string, text: string, from: From, look: Look,
   // 用户自己写明了新内容的直接改；里面有用户没说过的，就是该去看文件的
   const direct = (changed.length > 0 || ops.remove.length > 0) && changed.every((x) => grounded(x, text) && (!says || /\d/.test(x) || norm(text).includes(norm(x))))
   const nothing = !changed.length && !ops.remove.length && !ops.asks.length
+  // 没有要改的，也没说去哪份文件里找来更新：那就是在问，去查
+  if (!reply && nothing && (ops.question || (!says && !conn && !isChanging(text)))) {
+    const got = await tell(vaultId, text, past, look, { signal, step })
+    return got.answer?.cites.length || got.answer?.files.length || !got.none || !ops.reply ? got : { made: 0, asked: 0, reply: ops.reply }
+  }
   if (files.length && !conn && (ops.files.length || ops.search.length || nothing || (says && !direct))) {
     const ids = whichFiles(text, ops.search, ops.files.flatMap((n) => refs[n - 1]?.id ?? []), refs)
     // 只有几份时都看一遍，多了就问是哪份
@@ -233,6 +241,95 @@ export async function say(vaultId: string, text: string, from: From, look: Look,
   }
   signal?.throwIfAborted()
   return told(await put(vaultId, ops, from, origin), ops.reply)
+}
+
+const readable = (d: Doc) => !d.gone && !d.held && d.status !== 'staged'
+const namesOf = (v: Vault) => v.groups.flatMap((g) => [TYPE_LABEL[g.type], g.section ?? '', g.type === 'basic' ? '' : groupTitle(g), ...Object.entries(g.fields).map(([k, x]) => fieldName(g, k, x, v.kind))])
+type Cite = { group: string; key?: string; name: string }
+/** 只说了名称的，照着资料原样取出来，不用模型，也就不会答错。连同整理出它的文件 */
+function lookFor(v: Vault, text: string): { text: string; cites: Cite[]; docs: string[] } {
+  const t = norm(text)
+  const has = (x: string) => norm(x).length > 1 && t.includes(norm(x))
+  const cites: Cite[] = []
+  const facts: [string, string][] = []
+  const blocks: string[] = []
+  const docs: string[] = []
+  for (const g of v.groups) {
+    const kv = Object.entries(g.fields).filter(([, x]) => x.trim()).map(([k, x]): [string, string, string] => [k, fieldName(g, k, x, v.kind), x.trim()])
+    if (g.type === 'basic') {
+      // 「地址」和「办公地址」都对得上时，要说得更全的那个
+      const hit = kv.filter(([, n]) => has(n))
+      for (const [k, n, x] of has(TYPE_LABEL.basic) ? kv : hit.filter(([, n]) => !hit.some(([, m]) => m !== n && norm(m).includes(norm(n))))) { facts.push([n, x]); cites.push({ group: g.id, key: k, name: n }) }
+      continue
+    }
+    const title = groupTitle(g)
+    if (!has(title) && !has(TYPE_LABEL[g.type]) && !has(g.section ?? '')) continue
+    blocks.push([title, ...kv.filter(([, , x]) => x !== title).map(([, n, x]) => `${n}：${x}`)].join('\n'))
+    cites.push({ group: g.id, name: title })
+    docs.push(...[...(g.from ?? []), ...Object.values(g.src ?? {})].flatMap((f) => (f.kind === 'doc' && f.id ? [f.id] : [])))
+  }
+  // 单问一项的，名称在依据里已经有了，只给内容
+  const top = facts.length === 1 && !blocks.length ? facts[0][1] : facts.map(([n, x]) => `${n}：${x}`).join('\n')
+  return { text: [top, ...blocks].filter(Boolean).join('\n\n'), cites, docs }
+}
+/** 回答关于资料的问题：先看整理好的资料，没有再去文件和连接器里找。不改任何内容 */
+export async function tell(vaultId: string, text: string, past: string, look: Look, { signal, step }: Partial<Hand> = {}): Promise<Said> {
+  step?.('正在查资料')
+  const vault = await getVault(vaultId)
+  const files = (await docsOf(vaultId)).filter(readable)
+  const refs = files.map((d): FileRef => ({ id: d.id, name: d.name, title: d.title, category: d.category, folder: d.folder, remark: d.remark }))
+  const asked = namedFiles(text, refs)
+  const plain = namesOnly(text, namesOf(vault))
+  if (plain || asked.all) {
+    const d = plain ? lookFor(vault, text) : { text: '', cites: [], docs: [] }
+    const ids = [...new Set([...asked.ids, ...d.docs.filter((id) => files.some((f) => f.id === id))])]
+    if (d.text || ids.length) return { made: 0, asked: 0, reply: d.text, answer: { cites: d.cites.slice(0, 6), files: ids.slice(0, 6) } }
+  }
+  const list = refs.map((f) => `${f.name}|${[f.title, f.category, f.remark].filter(Boolean).join('，').slice(0, 100)}`)
+  let got = await answer(vault, text, { past, files: list }, signal)
+  const picked = whichFiles(text, got.search, got.files.flatMap((n) => refs[n - 1]?.id ?? []), refs)
+  let shown = got.files.length || wantsFile(text) ? picked : []
+  const seen = ['资料']
+  if (!got.text && !(shown.length && wantsFile(text))) {
+    const found: string[] = []
+    let images: ImagePart[] | undefined
+    const read = picked.length ? picked.slice(0, 4) : files.length <= 3 ? files.map((d) => d.id) : []
+    const used: string[] = []
+    for (const id of read) {
+      const d = files.find((x) => x.id === id)!
+      step?.(`正在看「${d.name}」`)
+      const c = await readDoc(d.name, d.mime, d.blob, { signal, on: step }).catch((e) => { if (signal?.aborted) throw e; return null })
+      if (!c) continue
+      used.push(id)
+      if (c.text.replace(/\s/g, '').length < 40 && c.images.length) { images ??= c.images.slice(0, PER_CALL); continue }
+      found.push(...chunks(c.text, 1200).map((t) => `「${d.name}」\n${t}`))
+    }
+    if (used.length) seen.push('文件')
+    const more = await look(got.search.length ? got.search : [text])
+    if (more) { seen.push('连接器'); found.push(...more) }
+    signal?.throwIfAborted()
+    if (found.length || images) {
+      step?.('正在回答')
+      got = await answer(await getVault(vaultId), text, { past, files: list, found, images }, signal)
+      shown = got.text ? [...new Set([...got.files.flatMap((n) => refs[n - 1]?.id ?? []), ...(used.length === 1 && !more?.length ? used : [])])] : []
+    }
+  }
+  // 话里点了名的文件，不管答没答上来都给出来
+  shown = [...new Set([...asked.ids, ...shown])]
+  signal?.throwIfAborted()
+  const cites = new Map<string, Cite>()
+  for (const r of got.text ? got.refs : []) {
+    const m = r.match(/^(\w+)(?:\.(\d+))?(?:\.(.+))?$/)
+    const g = m && (m[1] === 'basic' ? vault.groups.find((x) => x.type === 'basic') : m[2] ? groupsOf(vault, m[1] as GroupType)[+m[2]] : undefined)
+    if (!g) continue
+    const k = m![3]?.replace(/^~/, '')
+    const key = k && g.fields[k] ? k : undefined
+    if (g.type === 'basic' && !key) continue
+    const at = g.type === 'basic' ? `${g.id}.${key}` : g.id
+    if (!cites.has(at)) cites.set(at, { group: g.id, key, name: g.type === 'basic' ? fieldName(g, key!, g.fields[key!], vault.kind) : groupTitle(g) })
+  }
+  const reply = [got.text || (shown.length ? (wantsFile(text) ? '' : '没有查到，可以打开文件看看') : got.cut ? '答案里的数字在资料里对不上，没有采用' : `${seen.join('、')}里没有找到`), got.text && got.cut ? '（有些数字在资料里对不上，已去掉）' : ''].filter(Boolean).join('\n')
+  return { made: 0, asked: 0, reply, none: !got.text && !shown.length, answer: { cites: [...cites.values()].slice(0, 6), files: shown.slice(0, 6) } }
 }
 
 /** 带着用户的话去看这几份文件，一份一份来，改动记在各自的文件名下 */
@@ -367,10 +464,16 @@ export async function dropFolder(vaultId: string, dir: string): Promise<void> {
   await updateVault(vaultId, (v) => { v.folders = [...new Set(foldersOf(v.folders, docs).map(lift).filter(Boolean))] })
   for (const d of docs) if (d.folder && lift(d.folder) !== d.folder) await updateDoc(d.id, (x) => { x.folder = lift(x.folder!) || undefined })
 }
-export const placeDoc = (id: string, folder: string) => updateDoc(id, (d) => { d.folder = folder || undefined })
-/** 还没放进文件夹的，按类别归好。返回动过的文件 */
-export async function sortDocs(docs: DocMeta[]): Promise<string[]> {
-  const todo = docs.filter((d) => !d.folder && d.category && d.category !== '其他')
-  for (const d of todo) await placeDoc(d.id, d.category.replaceAll('/', ' '))
-  return todo.map((d) => d.id)
+export const placeDoc = (id: string, folder: string) => updateDoc(id, (d) => { d.folder = folder || undefined; d.filed = true })
+/** 新来的文件按类别放进文件夹，没有就建一个。每份只自动放一次，用户挪过的不动 */
+export async function fileAway(vaultId: string): Promise<void> {
+  const docs = await docsOf(vaultId)
+  for (const d of docs) {
+    if (d.filed || d.gone || (d.status !== 'done' && d.status !== 'stored')) continue
+    if (d.folder) { await placeDoc(d.id, d.folder); continue }
+    const to = homeOf(d.category, docs)
+    if (!to) continue
+    await placeDoc(d.id, to)
+    d.folder = to
+  }
 }

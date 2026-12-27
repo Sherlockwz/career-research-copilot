@@ -41,6 +41,16 @@ export async function readTab(url: string): Promise<{ title: string; text: strin
   } finally { await chrome.tabs.remove(tab.id!).catch(() => {}) }
 }
 
+/** 在后台标签页里打开，取回源码 */
+export async function tabHtml(url: string): Promise<string> {
+  const tab = await chrome.tabs.create({ url, active: false })
+  try {
+    for (let i = 0; i < 40 && (await chrome.tabs.get(tab.id!)).status !== 'complete'; i++) await new Promise((ok) => setTimeout(ok, 300))
+    await new Promise((ok) => setTimeout(ok, 800))
+    return (await chrome.scripting.executeScript({ target: { tabId: tab.id! }, func: () => document.documentElement.outerHTML }))[0]?.result ?? ''
+  } finally { await chrome.tabs.remove(tab.id!).catch(() => {}) }
+}
+
 /** 让用户在弹出的窗口里登录，回到目标页面后读取正文 */
 export async function signIn(url: string): Promise<{ title: string; text: string }> {
   const win = await chrome.windows.create({ url, type: 'popup', width: 760, height: 820 })

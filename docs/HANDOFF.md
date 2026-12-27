@@ -40,7 +40,7 @@ src/lib/db.ts, store.ts    IndexedDB（用户资料、原件）/ chrome.storage�
 src/lib/wait.ts            限时等待与限时锁
 src/lib/page.ts            扩展页面 → 网页的桥，汇总各 iframe
 src/widget                 网页里的窗口；Clip 为整理到连接器
-src/manage                 资料页：Dossier 中间一栏，Dock 右边的 AI 整理，Settings 其余页面
+src/manage                 资料页：Dossier 中间一栏，Dock 右边的 AI 助手，Settings 其余页面
 src/ui                     共用样式与组件（可搜索下拉、确认弹窗、提示）
 tests/                     单元测试；tests/e2e 为真实浏览器测试
 ```

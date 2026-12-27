@@ -492,14 +492,14 @@ function toDoubts(raw: unknown): Doubt[] {
 }
 
 /** 模型根据用户的一句话给出的改动 */
-export interface Ops { set: [string, string][]; add: Extraction['groups']; remove: string[]; search: string[]; /** 要看的文件编号 */ files: number[]; reply: string; kind?: Kind; nameEn: string; asks: Doubt[] }
+export interface Ops { set: [string, string][]; add: Extraction['groups']; remove: string[]; search: string[]; /** 要看的文件编号 */ files: number[]; reply: string; /** 是在问资料，不是要改 */ question?: boolean; kind?: Kind; nameEn: string; asks: Doubt[] }
 export function toOps(raw: any): Ops {
   const ex = toExtraction({ entries: raw?.add })
   const str = (x: unknown) => (typeof x === 'string' || typeof x === 'number' ? String(x).trim() : '')
   return {
     set: Object.entries(raw?.set ?? {}).map(([k, x]): [string, string] => [k.replace(/^@/, ''), str(x)]).filter(([k, x]) => k.includes('.') && x),
     add: ex.groups, remove: (Array.isArray(raw?.remove) ? raw.remove : []).map((x: unknown) => str(x).replace(/^@/, '')).filter(Boolean),
-    search: (Array.isArray(raw?.search) ? raw.search : []).map(str).filter(Boolean).slice(0, 4), files: (Array.isArray(raw?.files) ? raw.files : []).map(Number).filter((n: number) => n > 0), reply: str(raw?.reply),
+    search: (Array.isArray(raw?.search) ? raw.search : []).map(str).filter(Boolean).slice(0, 4), files: (Array.isArray(raw?.files) ? raw.files : []).map(Number).filter((n: number) => n > 0), reply: str(raw?.reply), ...(raw?.question === true ? { question: true } : {}),
     kind: raw?.kind === 'org' ? 'org' : raw?.kind === 'person' ? 'person' : undefined, nameEn: str(raw?.nameEn), asks: toDoubts(raw?.ask),
   }
 }

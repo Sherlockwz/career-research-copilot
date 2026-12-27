@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'rea
 import type { Change, Doc, Group, GroupType, Source, SourceIndex, Vault } from '../lib/types.ts'
 import { BASIC_PARTS, basicPart, TYPE_LABEL } from '../lib/concepts.ts'
 import { deleteDoc, deleteVault, docsOf, updateDoc, updateVault } from '../lib/db.ts'
-import { adoptConflicts, dropFolder, nameOthers, newFolder, parseDoc, placeDoc, placeFolder, sortDocs } from '../lib/ingest.ts'
+import { adoptConflicts, dropFolder, nameOthers, fileAway, newFolder, parseDoc, placeDoc, placeFolder } from '../lib/ingest.ts'
 import { cleanFolder, foldersOf, nameOf as dirName, parentOf, shelve, type Shelf } from '../lib/shelf.ts'
 import { cleanName, extOf, fileName } from '../lib/match.ts'
 import { pathOf } from '../lib/mcp.ts'
@@ -15,8 +15,8 @@ import { forget, getIndex, getModels, memoryOf, modelReady, patchSource, removeS
 import { everyField, fieldName, groupsOf, groupTitle, itemKey, itemsOf, LIST, longKeys, originOf, owner, ownTitle, renameField, renameSection, sectionTitle, setField, tidyKeys, vaultSize } from '../lib/vault.ts'
 import { norm } from '../lib/text.ts'
 import { shortTitles } from '../lib/ai.ts'
-import { startJob } from '../lib/jobs.ts'
-import { Avatar, Src, Combobox, day, HUES, hueOf, Icon, Modal, Pop, sure, toast, useLive, type Origin } from '../ui/kit.tsx'
+import { jobs, startJob } from '../lib/jobs.ts'
+import { Avatar, Src, Combobox, day, HUES, hueOf, Icon, Modal, Pop, sure, useLive, type Origin } from '../ui/kit.tsx'
 import { origins, view } from '../ui/cite.ts'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 import { Dock, Mark, size, useJobs } from './Dock.tsx'
@@ -43,6 +43,7 @@ export function Dossier({ vault }: { vault: Vault }) {
     for (const d of docs ?? []) if (d.conflicts?.length) void adoptConflicts(d)
     if (ready) for (const d of docs ?? []) if (d.status === 'pending') parse(d)
   }, [docs, ready])
+  useEffect(() => { if (docs?.some((d) => !d.filed && !d.gone && (d.folder || d.category !== '其他') && (d.status === 'done' || d.status === 'stored'))) void navigator.locks.request(`file-${id}`, () => fileAway(id)) }, [docs, id])
   useTitles(vault, ready)
   useEffect(() => { void nameOthers(id) }, [id])
   useEffect(() => { void sourcesOf(id).then((s) => refreshDue(s, true)) }, [id])
@@ -116,7 +117,7 @@ function Head({ vault }: { vault: Vault }) {
         <p className="clip">{vault.kind === 'org' ? '公司或机构' : '个人'}<span className="dot">{who.name ? `${who.name}${who.nameEn && who.nameEn !== who.name ? `（${who.nameEn}）` : ''}` : '还没有资料'}</span></p>
       </div>
       <button className="btn slim" title="把这个用户的全部资料导出成 zip" onClick={() => void exportOne(vault)}><Icon n="save" />导出</button>
-      <button className="icon danger" title="删除这个用户" aria-label="删除这个用户" onClick={async () => { if (await sure({ title: `删除「${vault.name}」？`, body: '资料、文件、连接器和填写记忆会全部删除，不能恢复。需要的话先导出一份。', action: '全部删除' })) await deleteVault(vault.id) }}><Icon n="trash" /></button>
+      <button className="icon danger" title="删除这个用户" aria-label="删除这个用户" onClick={async () => { if (await sure({ title: `删除「${vault.name}」？`, body: '资料、文件、连接器和填写记忆会全部删除，不能恢复。需要的话先导出一份。', action: '全部删除' })) { for (const j of jobs()) if (j.vaultId === vault.id) j.stop(); await deleteVault(vault.id) } }}><Icon n="trash" /></button>
     </header>
   )
 }
@@ -270,11 +271,6 @@ function Files({ vault, docs }: { vault: Vault; docs: Doc[] }) {
     onDrop: (e: DragEvent) => { const what = e.dataTransfer.getData(DRAG); setOver(undefined); if (!what) return; e.preventDefault(); e.stopPropagation(); void put(what, path) },
   })
   const drag = (id: string) => ({ draggable: true, onDragStart: (e: DragEvent) => { e.dataTransfer.setData(DRAG, id); e.dataTransfer.effectAllowed = 'move' }, onDragEnd: () => setOver(undefined) })
-  const loose = docs.filter((d) => !d.folder && d.category !== '其他')
-  const sort = async () => {
-    const ids = await sortDocs(docs)
-    toast({ text: `已归好 ${ids.length} 份文件`, action: { label: '撤销', run: async () => { for (const id of ids) await placeDoc(id, '') } } })
-  }
   const level = (x: Shelf<Doc>, deep: number): ReactNode => <ul>
     {x.dirs.map((d) => { const open = !shut.has(d.path); return (
       <li key={d.path}><div className={`node ${dir === d.path ? 'on' : ''} ${over === d.path ? 'over' : ''}`} style={{ paddingLeft: 4 + deep * 20 }} {...drag(`dir:${d.path}`)} {...drop(d.path)}>
@@ -290,7 +286,7 @@ function Files({ vault, docs }: { vault: Vault; docs: Doc[] }) {
   return (
     <div className="shelf">
       <section aria-label="文件夹" className={over === '' ? 'over' : ''} {...drop('')}>
-        <header><button className="btn slim" onClick={() => void add(dir ?? '')}><Icon n="plus" />新建文件夹</button><button className="btn slim plain" disabled={!loose.length} onClick={() => void sort()}>按类别</button></header>
+        <header><button className="btn slim" onClick={() => void add(dir ?? '')}><Icon n="plus" />新建文件夹</button></header>
         <div className="nodes">{level(root, 0)}</div>
       </section>
       <section aria-label="详情" className="detail">{dir !== undefined ? <FolderInfo key={dir} vault={vault} path={dir} count={docs.filter((d) => d.folder === dir || d.folder?.startsWith(`${dir}/`)).length} dirs={dirs} go={(p) => setAt(p && `dir:${p}`)} move={(to) => void put(`dir:${dir}`, to)} />
@@ -323,7 +319,7 @@ function FileInfo({ vault, d, dirs, move }: { vault: Vault; d: Doc; dirs: string
     <label>英文文件名<Line value={name('en')} label="英文文件名" save={(x) => void updateDoc(d.id, (y) => { y.fileEn = cleanName(x) })} /></label>
     <div className="f"><span>所在文件夹</span><Where value={d.folder ?? ''} dirs={dirs} set={move} /></div>
     <label>备注<Line empty value={d.remark ?? ''} label="备注" save={(x) => void updateDoc(d.id, (y) => { y.remark = x || undefined })} /></label>
-    <p className="dim small">原名 {d.name}<br />{[d.category !== '其他' ? d.category : '', size(d.size), day(d.createdAt)].filter(Boolean).join('，')}{d.error ? <><br />{d.error}</> : null}</p>
+    <p className="dim small">原名 {d.name}<br />{[size(d.size), day(d.createdAt)].join('，')}{d.error ? <><br />{d.error}</> : null}</p>
     <div className="row"><button className="btn main slim" onClick={() => view(d, full('zh'))}>打开</button><button className="btn slim" disabled={busy} title="让 AI 从头再读一遍" onClick={() => void updateDoc(d.id, (y) => { y.status = 'pending'; y.error = undefined })}>{busy ? '正在整理' : '重新整理'}</button><span className="grow" />
       <button className="icon danger" title="删除文件" aria-label={`删除 ${d.name}`} onClick={async () => { if (await sure({ title: `删除「${full('zh')}」？`, body: '原件会被删掉，已经整理出的资料会保留。', action: '删除' })) await deleteDoc(d.id) }}><Icon n="trash" /></button></div>
   </>

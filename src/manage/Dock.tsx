@@ -1,14 +1,17 @@
 // 右侧固定的 AI 面板，一来一回像对话：你给文件或说一句，下面接着是它的进度、提问和改动。每件事各自进行、各自能停，输入框一直可用。
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { Ask, Change, Doc, From, Source, Vault } from '../lib/types.ts'
-import { deleteDoc, updateDoc, updateVault } from '../lib/db.ts'
+import { calledBy, deleteDoc, listVaults, updateDoc, updateVault } from '../lib/db.ts'
 import { acceptHeld, addFiles, answerAsks, confirmDocs, moveHeld, refuseHeld, say, textFile } from '../lib/ingest.ts'
 import { dropJob, jobs, onJobs, startJob, type Hand, type Job } from '../lib/jobs.ts'
 import { accept, blocks, live, reject, type Answer, type Block } from '../lib/review.ts'
+import { isAsking } from '../lib/shelf.ts'
+import { view } from '../ui/cite.ts'
 import { gather, named } from '../lib/sources.ts'
 import { getDraft, setActiveVault, setDraft } from '../lib/store.ts'
-import { fieldName, whose } from '../lib/vault.ts'
-import { Flow, Icon, msg, sure, toast, useLater } from '../ui/kit.tsx'
+import { fileName } from '../lib/match.ts'
+import { fieldName, owner, whose } from '../lib/vault.ts'
+import { Flow, Icon, msg, sure, toast, useLater, useLive } from '../ui/kit.tsx'
 import { ModelPicker } from '../ui/ModelPicker.tsx'
 
 export const size = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
@@ -40,9 +43,10 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
   const type = (x: string) => { setText(x); later.set(x) }
 
   const work = useJobs()
+  const vaults = useLive(listVaults, []) ?? []
   const staged = docs.filter((d) => d.status === 'staged' && !work.some((j) => j.id === `doc:${d.id}` && !j.end)).sort((a, b) => a.createdAt - b.createdAt)
   const changes = live(vault)
-  const turns = turnsOf(vault, docs, work)
+  const turns = turnsOf(vault, docs, work, vaults)
   const feed = useRef<HTMLDivElement>(null)
   // 新来的在最下面，挨着输入框
   const last = turns.at(-1)?.id
@@ -57,6 +61,9 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
     }
   })
   useEffect(() => { if (last && last !== had.current) setTimeout(() => feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: 'smooth' }), 240); had.current = last }, [last])
+  // 最后一条的回答出来了，也滚到看得见的地方
+  const said = turns.at(-1)?.job?.end?.answer
+  useEffect(() => { if (said) setTimeout(() => feed.current?.scrollTo({ top: feed.current.scrollHeight, behavior: 'smooth' }), 240) }, [said])
   const files = async (fs: File[]) => {
     if (!fs.length) return
     try {
@@ -71,7 +78,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
     h.step('正在整理')
     return got
   }
-  const told = (r: { made: number; asked: number; reply: string }) => r.reply || (r.made || r.asked ? '' : '没有需要更新的内容')
+  const told = (r: Awaited<ReturnType<typeof say>>) => (r.answer ? { text: r.reply, answer: r.answer } : r.reply) || (r.made || r.asked ? '' : '没有需要更新的内容')
   // 说出去的话立刻变成一条，输入框马上空出来；没做成就把话还给输入框
   const submit = () => {
     const t = text.trim()
@@ -91,8 +98,10 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
       if (skipped.length) toast(skipped.join('；'))
     })()
     const at = Date.now()
+    // 接着问的时候，知道前面在说什么
+    const past = work.filter((j) => j.vaultId === vault.id && j.end?.answer).slice(-3).map((j) => `问：${j.name}\n答：${j.end!.text.slice(0, 400)}`).join('\n')
     // 改资料要一句一句来，后一句能看到前一句的结果
-    void startJob({ id: `say:${at}`, vaultId: vault.id, name: t, icon: 'user', lane: `edit:${vault.id}`, step: '正在整理' }, async (h) => told(await say(vault.id, t, { kind: 'say', name: t.slice(0, 60), at }, look(t, h), t, h))).then(back)
+    void startJob({ id: `say:${at}`, vaultId: vault.id, name: t, icon: 'user', ...(isAsking(t) ? { lane: `ask:${vault.id}`, size: 2, step: '正在查资料' } : { lane: `edit:${vault.id}`, step: '正在整理' }) }, async (h) => told(await say(vault.id, t, { kind: 'say', name: t.slice(0, 60), at }, look(t, h), t, h, false, past))).then(back)
   }
 
   const answered = (c: Q) => { const a = answers[c.id]; return !!a && (a.picks.length > 0 || !!a.text.trim()) }
@@ -126,8 +135,8 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
   }, [])
 
   return (
-    <aside className="dock" aria-label="AI 整理">
-      <header><h2>AI 整理</h2>
+    <aside className="dock" aria-label="AI 助手">
+      <header><h2>AI 助手</h2>
         {changes.length > 0 && <div className="row"><button className="btn slim plain" aria-label="全部拒绝" onClick={async () => { if (await sure({ title: `拒绝全部 ${changes.length} 处改动？`, body: '资料会还原成改动之前的样子。', action: '全部拒绝' })) await decide(vault, changes.map((c) => c.id), false) }}>全部拒绝</button>
           <button className="btn main slim" aria-label="全部接受" onClick={() => void decide(vault, changes.map((c) => c.id), true)}>全部接受 {changes.length}</button></div>}
       </header>
@@ -143,7 +152,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
               {t.doc?.status === 'staged' && !busy ? <Staged d={t.doc} /> : <>
                 <p className={`mine ${t.icon === 'user' ? 'said' : ''}`} title={t.name}>{t.icon !== 'user' && <Icon n={t.icon} />}<span>{t.name}</span></p>
                 {(t.doc || job || t.asks.length > 0 || t.blocks.length > 0) && <div className="reply">
-                  {!(busy && job.reply && t.asks.length > 0) && <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} />}
+                  {!(busy && job.reply && t.asks.length > 0) && <State d={t.doc} job={job} ready={ready} retry={() => t.doc && parse(t.doc)} onTidy={onTidy} docs={docs} vault={vault} jump={onJump} />}
                   {t.asks.map((c) => <Question key={c.id} c={c} off={busy} a={answers[c.id] ?? { picks: [], text: '' }} set={(a) => setAnswers((x) => ({ ...x, [c.id]: a }))} />)}
                   {t.asks.length > 0 && (busy && job.reply ? <div className="btn reply-go is-busy"><Doing job={job} /></div> : <button className="btn main reply-go" disabled={!filled.length || busy} onClick={() => send(t, filled)}><span>提交回答</span>{t.asks.length > 1 && <small>{filled.length} / {t.asks.length}</small>}<Icon n="up" /></button>)}
                   {t.blocks.length > 0 && <div className="diffs">{t.blocks.map((b) => <Diff key={b.key} b={b} vault={vault} jump={onJump} />)}
@@ -156,11 +165,11 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
       </div>
       <div className={`write ${over ? 'over' : ''}`}>
         <textarea aria-label="添加资料" value={text} onChange={(e) => type(e.target.value)} onBlur={later.flush}
-          placeholder={staged.length ? '备注' : '说点什么'}
+          placeholder={staged.length ? '备注' : '问资料，或说要改什么'}
           onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); void files([...e.clipboardData.files]) } }}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }} />
         <div className="row"><button className="icon" title="选文件" aria-label="选文件" onClick={() => pick.current?.click()}><Icon n="plus" /></button><ModelPicker /><span className="grow" />
-          <button className="btn main send" aria-label={staged.length ? `整理 ${staged.length} 份` : '整理'} title={staged.length ? `整理 ${staged.length} 份` : '整理'} disabled={!text.trim() && !staged.length} onClick={submit}>{staged.length > 0 && <span>整理 {staged.length} 份</span>}<Icon n="up" /></button></div>
+          <button className="btn main send" aria-label={staged.length ? `整理 ${staged.length} 份` : '发送'} title={staged.length ? `整理 ${staged.length} 份` : '发送'} disabled={!text.trim() && !staged.length} onClick={submit}>{staged.length > 0 && <span>整理 {staged.length} 份</span>}<Icon n="up" /></button></div>
         <input ref={pick} type="file" multiple hidden onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ''; void files(fs) }} />
       </div>
     </aside>
@@ -170,7 +179,7 @@ export function Dock({ vault, docs, sources, ready, parse, onTidy, onJump, link 
 const QUEUED: Doc['status'][] = ['staged', 'pending', 'parsing', 'error']
 /** 一来一回：你给的文件或说的话，接着是它的进度、提问和改动 */
 interface Turn { id: string; name: string; icon: string; at: number; doc?: Doc; job?: Job; asks: Q[]; blocks: Block[] }
-function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
+function turnsOf(vault: Vault, docs: Doc[], work: Job[], vaults: Vault[]): Turn[] {
   const by = new Map<string, Turn>()
   const at = (f: From): Turn => {
     // 看文件是因为用户说了那句话，改动就列在那句话下面
@@ -185,7 +194,7 @@ function turnsOf(vault: Vault, docs: Doc[], work: Job[]): Turn[] {
     if (!QUEUED.includes(d.status) && !other) continue
     const t = at({ kind: 'doc', id: d.id, name: d.name, at: d.createdAt })
     if (QUEUED.includes(d.status)) t.doc = d
-    if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${whose(vault)[0] ?? vault.name}」。怎么处理？`, options: ['是同一个，存进来', `放到「${other}」名下`, '内容不要'] })
+    if (other) t.asks.push({ id: `held:${d.id}`, from: d.name, doc: d, write: false, q: `文件上的名字是「${other}」，现有资料是「${whose(vault)[0] ?? vault.name}」。怎么处理？`, options: ['是同一个，存进来', calledBy(vaults, other) ? `放到「${other}」名下` : `新建用户「${other}」，放到名下`, '内容不要'] })
   }
   for (const a of vault.asks ?? []) at(a.from).asks.push({ id: a.id, ask: a, q: a.q, from: a.from.name, options: local(a) ? a.options : [...a.options, SKIP], multi: a.multi, about: a.about, write: !a.hold && !a.join && !a.read })
   for (const b of blocks(vault)) at(b.from).blocks.push(b)
@@ -221,14 +230,31 @@ function Doing({ job }: { job: Job }) {
 }
 
 /** 进行中的一行：做到哪了、用了多久、停止。高度不变，内容在里面更新 */
-function State({ d, job, ready, retry, onTidy }: { d?: Doc; job?: Job; ready: boolean; retry: () => void; onTidy: (id: string) => void }) {
+function State({ d, job, ready, retry, onTidy, docs, vault, jump }: { vault: Vault; docs: Doc[]; jump: (group: string, key?: string) => void; d?: Doc; job?: Job; ready: boolean; retry: () => void; onTidy: (id: string) => void }) {
   if (job && !job.end) return <p className="state"><Doing job={job} /></p>
   if (d) {
     const wait = d.status === 'pending' && !ready
     return <p className="state"><span className={`grow ${wait ? 'dim' : 'bad'}`}>{wait ? '选好模型后自动开始' : d.status === 'error' ? d.error : d.status === 'pending' ? '等待开始' : '上次没有读完'}</span>{!wait && <button className="link" onClick={retry}>重试</button>}<button className="icon" title="移走" aria-label={`移走 ${d.name}`} onClick={() => void deleteDoc(d.id)}><Icon n="x" /></button></p>
   }
   if (!job?.end) return null
+  if (job.end.answer) return <Told job={job} vault={vault} docs={docs} jump={jump} />
   return <p className={`state ${job.end.bad ? 'bad' : ''}`} role="status"><span className="grow">{job.end.text}</span>{job.end.tidy && <button className="link" onClick={() => { dropJob(job.id); onTidy(job.end!.tidy!) }}>现在整理</button>}<button className="icon" title="知道了" aria-label={`关闭 ${job.name}`} onClick={() => dropJob(job.id)}><Icon n="x" /></button></p>
+}
+
+/** 问资料得到的回答：原样能复制，依据和文件能点过去看 */
+function Told({ job, vault, docs, jump }: { vault: Vault; job: Job; docs: Doc[]; jump: (group: string, key?: string) => void }) {
+  const [copied, setCopied] = useState(false)
+  const { text, answer } = job.end!
+  const files = answer!.files.flatMap((id) => docs.find((d) => d.id === id) ?? [])
+  return (
+    <div className="told">
+      <div role="status">{text && <span>{text}</span>}
+        {answer!.cites.map((c) => <button key={c.group + c.key} className="cite" title={`在资料里查看「${c.name}」`} onClick={() => jump(c.group, c.key)}>{c.name}</button>)}
+        {files.map((d) => { const n = fileName(owner(vault), { ...d, titleEn: d.titleEn ?? '' }, 'zh'); return <button key={d.id} className="cite" title={`打开 ${n}`} onClick={() => void view(d, n)}><Icon n="file" />{n}</button> })}</div>
+      <div className="acts">{text && <button className="icon" title={copied ? '已复制' : '复制'} aria-label="复制" onClick={async () => { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500) }}><Icon n={copied ? 'check' : 'copy'} /></button>}
+        <button className="icon" title="移走" aria-label={`关闭 ${job.name}`} onClick={() => dropJob(job.id)}><Icon n="x" /></button></div>
+    </div>
+  )
 }
 
 function Question({ c, a, set, off }: { c: Q; off: boolean; a: Omit<Answer, 'id'>; set: (a: Omit<Answer, 'id'>) => void }) {

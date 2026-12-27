@@ -1,11 +1,11 @@
 // 一键填写的完整流程：识别 → 本地匹配 → 模型补全 → 连接器查找 → 填入
 import type { Adder, ApplyItem, Conflict, Choice, Edit, FillPlan, From, FillResult, GroupType, Outcome, PageField, PageInfo, Track, Vault } from './types.ts'
-import { askFill, askLookup, askTranslate, shorten, shortTitles, type FillAnswer } from './ai.ts'
+import { askFill, askLookup, askTranslate, shortTitles, type FillAnswer } from './ai.ts'
 import { Cut } from './llm.ts'
 import { docsOf, getDoc, keepWords, listVaults, toBase64, updateVault } from './db.ts'
 import { fieldLang, hasCjk, needsZh, pageLang } from './lang.ts'
 import { judge, keepTo, stray, SURE } from './judge.ts'
-import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, over, pickDoc, tidySections, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem } from './match.ts'
+import { accepts, adapt, COUSIN, fileName, fullLabel, levels, matchFields, stepNames, pickDoc, tidySections, translated as fromText, vague, signatures, written, type Chosen, type DocRef, type MatchResult, type MemoryItem, aboutSelf, overNote } from './match.ts'
 import * as page from './page.ts'
 import { refreshDue } from './refresh.ts'
 import { gather, named } from './sources.ts'
@@ -76,7 +76,9 @@ export async function preview(tabId: number, vault: Vault, chosen: Chosen[] = []
   const fresh = fields.filter((f) => !old.has(f.id))
   // 网页写明了是另一类经历的，不是刚才点「添加」打开的那张表
   const elsewhere = fresh.filter((f) => { const t = f.kind !== 'file' && sectionType(f.section); return t && queue && stray(queue.type, t) }).length
-  if (queue?.now && fresh.some((f) => f.kind !== 'file') && elsewhere * 2 < fresh.filter((f) => f.kind !== 'file').length && !usable({ adders, loose }, queue.type)) {
+  // 问的是本人姓名、生日、证件号的，是个人信息页，不是刚才要加的那一条
+  const selfPage = queue?.type !== 'family' && fresh.filter(aboutSelf).length >= 2
+  if (queue?.now && !selfPage && fresh.some((f) => f.kind !== 'file') && elsewhere * 2 < fresh.filter((f) => f.kind !== 'file').length && !usable({ adders, loose }, queue.type)) {
     // 只为一条打开的表单：没写明是哪一块的，都算这一类
     const here = fields.map((f) => { if (old.has(f.id)) return f; const t = sectionType(f.section); return t === queue.type || t === 'family' || QUALIFIED.test(f.section) ? f : { ...f, section: TYPE_LABEL[queue.type] } })
     const got = match(here, [{ type: queue.type, ids: [queue.now], alone: true }])
@@ -267,7 +269,7 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     const weak = new Map<string, FillPlan>()
     for (const p of pre.match.plans) if (now.has(p.fieldId)) { if (p.confidence < SURE) { weak.set(p.fieldId, p); choices.set(p.fieldId, [{ value: p.value!, ref: p.ref }]) } else plans.set(p.fieldId, p) }
     const foreign = pre.match.foreign.filter((x) => now.has(x.field.id))
-    for (const x of foreign) { refs.set(x.field.id, x.ref); const to = fieldLang(x.field, lang, info.rules); notes.set(x.field.id, `资料里是「${short(x.value)}」，${hasCjk(x.value) === (to === 'zh') ? '超过这里的字数，要精简' : `要翻译成${to === 'en' ? '英文' : '中文'}`}`) }
+    for (const x of foreign) { refs.set(x.field.id, x.ref); notes.set(x.field.id, `资料里是「${short(x.value)}」，要翻译成${fieldLang(x.field, lang, info.rules) === 'en' ? '英文' : '中文'}`) }
     for (const x of pre.match.unsure) if (now.has(x.field.id)) { choices.set(x.field.id, x.choices); notes.set(x.field.id, x.note) }
     for (const { field, doc } of pre.files) if (now.has(field.id)) choices.set(field.id, [suggest(vault, field, doc, pre.fields)])
     const missing = pre.match.missing.filter((m) => now.has(m.field.id))
@@ -313,11 +315,6 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
             batches.unshift(batch.slice(0, half), batch.slice(half))
             continue
           }
-          // 草稿写长了的，精简后再给用户看
-          for (const f of batch) if (f.kind === 'long') for (const a of [got.answers.get(f.id), ...(got.options.get(f.id) ?? [])]) {
-            const to = fieldLang(f, lang, info.rules)
-            if (a && !/^[@#]/.test(a.text) && over(f, a.text) && hasCjk(a.text) === (to === 'zh')) { step('正在按字数精简'); a.text = await shorten(info.host, to, f, a.text, signal).catch((e) => { if (signal.aborted) throw e; return a.text }) || a.text }
-          }
           got.searches.forEach((q, id) => searches.set(id, q))
           for (const f of batch) {
             const slot = pre.match.slot.get(f.id)
@@ -359,17 +356,16 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
       const { got, error } = await askTranslate(info.host, want, rest.map((x) => ({ field: x.field, text: x.value })), { signal, step: says })
       if (error) warning = `有 ${got.filter((x) => !x.text).length} 项没有翻译成：${error.message}`
       rest.forEach(({ field: f, ref, value: from }, i) => {
-        const { text, tight } = got[i]
+        const { text, thin } = got[i]
         const value = text && adapt(f, text)
-        if (!value) { if (tight || text) notes.set(f.id, '精简后还是超过这里的字数'); return }
+        if (!value) { if (text) notes.set(f.id, `译文是「${short(text)}」，和这里的格式对不上`); return }
         if (hasCjk(value) !== (want === 'zh')) { choices.set(f.id, [{ value, ref }]); return }
         const digits = from.replace(/[,，\s]/g, '')
         // 译文里冒出原文没有的数字，不直接填
         if ((value.replace(/,(?=\d{3})/g, '').match(/\d{2,}/g) ?? []).some((n) => !digits.includes(n))) { choices.set(f.id, [{ value, ref }]); notes.set(f.id, '译文里的数字和原文对不上'); return }
-        const same = hasCjk(from) === hasCjk(value)
         choices.delete(f.id)
-        plans.set(f.id, { fieldId: f.id, value, ref, confidence: 0.85, by: 'ai', check: tight ? same ? '按字数限制精简过' : '翻译后按字数限制精简过' : fromText(from), ...(same ? {} : { from }) })
-        if (from.length <= 200 && !tight && !same) words[from] = value
+        plans.set(f.id, { fieldId: f.id, value, ref, confidence: 0.85, by: 'ai', check: thin ? '译文可能不完整，请对照原文' : fromText(from), from })
+        if (from.length <= 200 && !thin) words[from] = value
       })
     }
 
@@ -411,6 +407,8 @@ export async function runFill(tabId: number, vault: Vault, remark: string, step:
     for (const f of todo) {
       const p = plans.get(f.id)
       if (!p) continue
+      const long = p.value && overNote(f, p.value)
+      if (long && !p.check?.includes(long)) p.check = [p.check, long].filter(Boolean).join('，')
       items.push({ fieldId: f.id, value: p.value, review: !!p.check })
     }
     const tracks = tracksOf(vault, pre, (f) => plans.get(f.id)?.ref ?? refs.get(f.id))

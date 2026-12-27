@@ -14,7 +14,18 @@ const reply = (system, content) => {
   const user = typeof content === 'string' ? content : content.filter((x) => x.type === 'text').map((x) => x.text).join('')
   const images = typeof content === 'string' ? 0 : content.filter((x) => x.type !== 'text').length
   calls.push({ system, user, images })
+  if (system.includes('用户在查自己存的资料')) {
+    const q = user.split('用户的问题：')[1]
+    if (/^绩点/.test(q)) return { answer: '数据结构 96', files: [3] }
+    if (/身份证号/.test(q)) return { answer: '110101199001010000', from: ['document.0.number'] }
+    if (/哪一年入学/.test(q)) return { answer: '2019 年入学', from: ['basic.name'] }
+    if (/线性代数/.test(q)) return /线性代数 92/.test(user) ? { answer: '92', files: [3] } : { answer: '', search: ['成绩单'] }
+    if (/简历发我/.test(q)) return { answer: '', files: [2] }
+    if (/^那张/.test(q)) return { answer: /问：身份证号是多少/.test(user) ? '示例市公安局' : '', from: ['document.0'] }
+    return { answer: '' }
+  }
   if (!system.includes('你维护一份')) return {}
+  if (/随便聊聊资料/.test(user)) return { question: true }
   const doc = user.match(/用户让你看的文件「(.+?)」/)?.[1]
   // 小模型常常只会说「去找」，不会挑编号
   if (/身份证日期/.test(user)) return doc ? { set: { 'document.0.issueDate': '2024-05-06', 'document.0.expiryDate': '2034-05-05', 'document.0.number': '999999' } } : { search: ['身份证'] }
@@ -58,13 +69,13 @@ try {
   }, base)
   await m.goto('about:blank'); await m.goto(`chrome-extension://${new URL(sw.url()).host}/manage.html`)
   const dock = m.locator('.dock')
-  const tell = async (t) => { await dock.getByLabel('添加资料').fill(t); await dock.getByRole('button', { name: '整理', exact: true }).click() }
+  const tell = async (t) => { await dock.getByLabel('添加资料').fill(t); await dock.getByRole('button', { name: '发送', exact: true }).click() }
   const edits = () => calls.filter((c) => c.system.includes('你维护一份'))
 
   await tell('身份证日期可以更新一下，我的pdf文件里有')
   await m.getByText('2024-05-06 至 2034-05-05').waitFor()
   assert.deepEqual([edits().length, /用户让你看的文件「扫描件001.txt」/.test(edits()[1].user), /有效期限 2024\.05\.06/.test(edits()[1].user)], [2, true, true])
-  assert.ok(/1\|扫描件001\.txt\|居民身份证/.test(edits()[0].user), '模型看得到有哪些文件')
+  assert.ok(/1\|身份证件\/扫描件001\.txt\|居民身份证/.test(edits()[0].user), '模型看得到有哪些文件')
   const turn = dock.locator('.turn', { hasText: '身份证日期可以更新' })
   await turn.locator('.diff', { hasText: '2024-05-06' }).waitFor()
   await turn.getByText('「扫描件001.txt」有 1 项找不到原文，没有写进资料').waitFor()
@@ -105,14 +116,17 @@ try {
 
   await m.getByRole('tab', { name: /^文件/ }).click()
   const tree = m.locator('.nodes')
-  assert.equal(await tree.locator('.node').count(), 4)
-  await m.getByRole('button', { name: '按类别', exact: true }).click()
-  await until('归好', async () => (await tree.locator('.node').count()) === 7)
-  await m.getByRole('button', { name: '撤销' }).click()
-  await until('撤销', async () => (await tree.locator('.node').count()) === 4)
-  await m.getByRole('button', { name: '按类别', exact: true }).click()
-  await until('归好', async () => (await tree.locator('.node').count()) === 7)
-  step('一键按类别归好，能撤销')
+  const where = async () => (await m.evaluate(async () => { const db = await new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => ok(r.result) }); const xs = await new Promise((ok) => { const r = db.transaction('docs').objectStore('docs').getAll(); r.onsuccess = () => ok(r.result) }); db.close(); return xs.map((d) => `${d.id}:${d.folder ?? ''}`).sort().join() }))
+  await until('自动归好', async () => (await tree.locator('.node').count()) === 7)
+  assert.equal(await m.getByRole('button', { name: '按类别', exact: true }).count(), 0)
+  // 自己挪到最外层的，不会又被放回去
+  await tree.getByRole('button', { name: '成绩单' }).last().click()
+  await m.getByRole('button', { name: '所在文件夹' }).click()
+  await m.getByRole('option', { name: '全部文件' }).click()
+  await until('挪到外面', async () => (await tree.locator(':scope > ul > li > .node .node-b[title]').count()) === 2)
+  await m.reload(); await m.getByRole('tab', { name: /^文件/ }).click(); await m.waitForTimeout(600)
+  assert.equal(await tree.locator(':scope > ul > li > .node .node-b[title]').count(), 2)
+  step('文件自动按类别放进文件夹；自己挪过的不动')
 
   const box = await m.locator('.shelf').boundingBox()
   await m.getByRole('button', { name: '新建文件夹' }).click()
@@ -136,7 +150,44 @@ try {
   await m.getByRole('button', { name: '删除文件夹' }).click()
   await m.getByRole('dialog').getByRole('button', { name: '删除文件夹' }).click()
   await until('删掉文件夹', async () => !(await tree.textContent()).includes('申请材料'))
-  await until('文件都在', async () => (await m.evaluate(async () => { const db = await new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => ok(r.result) }); const xs = await new Promise((ok) => { const r = db.transaction('docs').objectStore('docs').getAll(); r.onsuccess = () => ok(r.result) }); db.close(); return xs.map((d) => `${d.id}:${d.folder ?? ''}`).sort().join() })) === 'd1:身份证件,d2:简历,d3:成绩单,d4:简历')
+  let placed
+  await until('文件都在', async () => (placed = await where()) === 'd1:身份证件,d2:简历,d3:,d4:简历').catch((e) => { throw new Error(`${e.message} ${placed}`) })
   step('删文件夹不删文件，挪到上一层')
+  // 问资料：只回答，不改任何内容
+  const before = await m.evaluate(async () => { const db = await new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => ok(r.result) }); const v = await new Promise((ok) => { const r = db.transaction('vaults').objectStore('vaults').get('v1'); r.onsuccess = () => ok(r.result) }); db.close(); return JSON.stringify(v.groups) })
+  const told = dock.locator('.told')
+  const n0 = edits().length
+  await tell('身份证号是多少')
+  await told.getByText('110101199001010000').waitFor()
+  assert.equal(edits().length, n0, '问话不走改资料')
+  await told.getByRole('button', { name: '居民身份证' }).click()
+  await m.getByRole('tab', { name: /^资料/, selected: true }).waitFor()
+  await tell('那张是谁发的？')
+  await told.getByText('示例市公安局').waitFor()
+  await tell('线性代数考了多少')
+  await told.getByText('92', { exact: true }).waitFor()
+  await told.getByRole('button', { name: /成绩单/ }).waitFor()
+  await tell('把简历发我')
+  await until('给出文件', async () => (await told.last().getByRole('button', { name: /简历/ }).count()) > 0)
+  await m.waitForTimeout(900)
+  await told.last().hover()
+  assert.ok(await dock.locator('.feed').evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight < 8), '停在最新的回答')
+  if (shots) await m.screenshot({ path: `${shots}/f-ask.png` })
+  await tell('我是哪一年入学的？')
+  await until('编的年份不给', async () => /没有找到|没有采用/.test(await told.last().textContent()) && !(await told.last().textContent()).includes('2019'))
+  const n1 = calls.length
+  await tell('居民身份证')
+  await told.getByText('号码：110101199001010000').waitFor()
+  assert.ok(await told.last().getByRole('button', { name: /居民身份证.*txt/ }).count(), '附上原文件')
+  if (shots) { await m.waitForTimeout(700); await m.screenshot({ path: `${shots}/f-name.png` }) }
+  assert.equal(calls.length, n1, '只说名称的不用模型，直接给')
+  const [tab] = await Promise.all([ctx.waitForEvent('page'), told.last().getByRole('button', { name: /居民身份证.*txt/ }).click()])
+  await tab.close()
+  await tell('绩点')
+  await told.getByText('数据结构 96').waitFor()
+  await tell('随便聊聊资料')
+  await until('模型看出是在问', async () => (await told.count()) === 8)
+  assert.equal(await m.evaluate(async () => { const db = await new Promise((ok) => { const r = indexedDB.open('zhitian'); r.onsuccess = () => ok(r.result) }); const v = await new Promise((ok) => { const r = db.transaction('vaults').objectStore('vaults').get('v1'); r.onsuccess = () => ok(r.result) }); db.close(); return JSON.stringify(v.groups) }), before)
+  step('直接问资料：先看整理好的，没有再看文件；能接着问、能点过去看，编的不给，资料不动')
   console.log('全部通过')
 } catch (e) { if (shots) await ctx.pages().at(-1)?.screenshot({ path: `${shots}/f-fail.png` }).catch(() => {}); throw e } finally { await ctx.close(); server.close() }

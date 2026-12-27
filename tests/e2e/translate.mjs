@@ -1,4 +1,4 @@
-// 端到端：翻译写到一半断掉也能各自译好，超过字数的精简到装得下；待确认的一项一行；写得长的移上去看全文。
+// 端到端：翻译写到一半断掉也能各自译好，超过字数的也不删减；待确认的一项一行；写得长的移上去看全文。
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -17,15 +17,18 @@ const PAGE = `${css}<title>Application</title><h2>Add Working Experience</h2>${r
 <p><label for="pol">* Political Affiliation：</label><select id="pol"><option value="">Choose</option><option>Party member</option><option>Public</option></select></p>
 <div><p><label for="res">* Responsibility：</label><textarea id="res"></textarea><small>Max. 100 words</small></p></div>
 <div><p><label for="rp">Please describe your participation in research projects (if no, please mark "Not Applicable") (up to 7500 characters).</label><textarea id="rp"></textarea></p></div>`
+const NAME = { 林: 'Lin', 示例: 'Shili' }
 const WORDS = { 星桥示例科技有限公司: 'Xingqiao Example Technology Co., Ltd.', 杭州: 'Hangzhou', 后端开发工程师: 'Backend Engineer' }
 const DUTY = Array.from({ length: 12 }, (_, i) => `负责第${i + 11}个服务的开发、上线和日常维护`).join('\n')
 const DRAFT = `${Array.from({ length: 30 }, (_, i) => `In project ${i} I built and evaluated a forecasting model on public data and wrote the report.`).join(' ')} This is the end.`
+const SELF = `${css}<title>Application</title><h3>Personal Particulars</h3>${row('sur', 'Surname')}${row('giv', 'Given Name')}${row('zh', 'Name in Chinese (eg. 张三)')}<p><label for="dob">* Date of Birth：</label><input id="dob" type="date"></p>
+<div>Correspondence Address： If your address is in China, please fill in the address in Chinese, not in Pinyin.</div>${row('adr', 'Detailed Address')}`
+let self = false
 let batch = 0
 /** null 是写到一半断掉 */
 const reply = (system, user) => {
   if (system.includes('翻译成指定的语言')) { batch++; return null }
-  if (system.includes('把用户给的内容翻译成英文')) return WORDS[user] ?? user.split('\n').map((x) => `Built, released and maintained service ${x.match(/\d+/)?.[0]} on a daily basis for the whole team.`).join('\n')
-  if (system.includes('精简到')) return user.split('\n').slice(0, 8).join('\n')
+  if (system.includes('把用户给的内容翻译成英文')) return WORDS[user] ?? NAME[user] ?? user.split('\n').map((x) => `Built, released and maintained service ${x.match(/\d+/)?.[0]} on a daily basis for the whole team.`).join('\n')
   if (!system.includes('网页表单')) return '{}'
   const a = {}, q = {}
   for (const [, n, label] of user.matchAll(/^(\d+)\|([^|\n]*)/gm)) {
@@ -45,7 +48,7 @@ const server = createServer(async (req, res) => {
     return res.end(JSON.stringify({ choices: [{ finish_reason: text === null ? 'length' : 'stop', message: { content: text ?? '{"a":{"1":"Xing' } }], usage: { prompt_tokens: 9, completion_tokens: 9 } }))
   }
   res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' })
-  res.end(PAGE)
+  res.end(self ? SELF : PAGE)
 })
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
 const base = `http://127.0.0.1:${server.address().port}`
@@ -55,7 +58,8 @@ const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'))
 ctx.setDefaultTimeout(9000)
 const cv = [{ kind: 'doc', id: 'f1', name: '简历.pdf', at: 1735000000000 }]
 const VAULT = { id: 'v1', name: '林示例', kind: 'person', createdAt: 1, updatedAt: 1, groups: [
-  { id: 'b', type: 'basic', fields: { name: '林示例', politics: '群众' }, from: cv },
+  { id: 'b', type: 'basic', fields: { name: '林示例', politics: '群众', birthday: '2001-02-03', address: '示例市学院路100号3栋' }, from: cv },
+  { id: 'e', type: 'education', fields: { school: '示例大学', degree: '本科', startDate: '2019-09' }, from: cv },
   { id: 'w', type: 'work', fields: { organization: '星桥示例科技有限公司', city: '杭州', role: '后端开发工程师', description: DUTY }, from: cv },
 ] }
 let p, w
@@ -83,10 +87,12 @@ try {
   assert.ok(batch >= 1)
   step('一起译的断掉了，一项一项都译好填上')
   const duty = await val('res')
-  assert.ok(duty.startsWith('Built, released') && duty.split(/\s+/).length <= 100 && duty.endsWith('team.'), duty)
+  assert.equal(duty.split('\n').length, 12, duty)
+  assert.ok(duty.split(/\s+/).length > 100)
   await w.getByRole('tab', { name: /待确认/ }).click()
-  await w.locator('.asked', { hasText: 'Responsibility' }).getByText('翻译后按字数限制精简过').waitFor()
-  step('旁边写着最多 100 个单词，译文精简到装得下，并写明精简过')
+  await w.locator('.asked', { hasText: 'Responsibility' }).getByText(/共 \d+ 个单词，网页限 100 个单词/).waitFor()
+  assert.ok(!calls.some((c) => c.system.includes('精简')))
+  step('超过网页写的字数也译得完整，写明超了多少')
 
   await p.waitForTimeout(500)
   if (shots) await p.screenshot({ path: `${shots}/t-ask.png` })
@@ -124,5 +130,20 @@ try {
   await card.click()
   await until('填进去', async () => (await val('rp')) === DRAFT)
   step('点一下就用这个草稿')
+
+  // 刚才点过「添加教育经历」，又去了个人信息页
+  self = true
+  await p.goto(`${base}/self`)
+  await sw.evaluate(async (u) => { const [t] = (await chrome.tabs.query({})).filter((x) => x.url?.startsWith(u)); await chrome.storage.session.set({ [`queue:${t.id}`]: { vaultId: 'v1', host: new URL(u).host, type: 'education', now: 'e', left: [], load: 1, old: [], at: Date.now() } }); chrome.action.onClicked.dispatch(t) }, base)
+  w = undefined
+  await until('填写窗口', () => (w = p.frames().find((f) => f.url().includes('widget.html') && !f.isDetached())))
+  await w.getByRole('button', { name: '填写', exact: true }).click()
+  await w.getByRole('heading', { name: /^已填/ }).waitFor()
+  await until('填完', async () => !(await w.locator('.spin').count()))
+  await p.waitForTimeout(300)
+  if (shots) await p.screenshot({ path: `${shots}/t-self.png` })
+  assert.deepEqual([await val('sur'), await val('giv'), await val('zh'), await val('dob'), await val('adr')], ['Lin', 'Shili', '林示例', '2001-02-03', '示例市学院路100号3栋'])
+  assert.ok(!/教育经历|学校地址|入学时间/.test(await w.locator('body').innerText()))
+  step('个人信息页不会当成一段教育经历')
   console.log('全部通过')
 } catch (e) { if (shots) await p?.screenshot({ path: `${shots}/t-fail.png` }).catch(() => {}); throw e } finally { await ctx.close(); server.close() }

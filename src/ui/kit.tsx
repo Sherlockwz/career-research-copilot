@@ -4,7 +4,7 @@ import { onChange } from '../lib/db.ts'
 import { onStore } from '../lib/store.ts'
 
 const PATHS: Record<string, string> = {
-  down: 'm6 9 6 6 6-6', more: 'M5 12h.01M12 12h.01M19 12h.01', next: 'm9 6 6 6-6 6', up: 'M12 19V5M5 12l7-7 7 7', dir: 'M3 6h6l2 3h10v10H3z', table: 'M4 5h16v14H4zM4 10h16M10 5v14', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01', crop: 'M7 3v14h14M3 7h14v14', out: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', plus: 'M12 5v14M5 12h14', check: 'm5 12 5 5L20 7', x: 'M6 6l12 12M18 6 6 18',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1', down: 'm6 9 6 6 6-6', more: 'M5 12h.01M12 12h.01M19 12h.01', next: 'm9 6 6 6-6 6', up: 'M12 19V5M5 12l7-7 7 7', dir: 'M3 6h6l2 3h10v10H3z', table: 'M4 5h16v14H4zM4 10h16M10 5v14', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01', crop: 'M7 3v14h14M3 7h14v14', out: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', plus: 'M12 5v14M5 12h14', check: 'm5 12 5 5L20 7', x: 'M6 6l12 12M18 6 6 18',
   user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 21a8 8 0 0 1 16 0', plug: 'M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0V8ZM12 18v3',
   chip: 'M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4', box: 'M4 8h16v12H4zM3 4h18v4H3zM10 12h4',
   bars: 'M5 20V11M12 20V4M19 20v-6', globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3.5 9h17M3.5 15h17M12 3c-5 5.5-5 12.5 0 18 5-5.5 5-12.5 0-18',

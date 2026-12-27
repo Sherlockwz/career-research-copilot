@@ -14,7 +14,7 @@ export interface Job {
   /** 排队中 */
   waiting?: boolean
   /** 结束后的一句说明；没有说明的直接消失 */
-  end?: { text: string; bad?: boolean; tidy?: string }
+  end?: { text: string; bad?: boolean; tidy?: string; answer?: { cites: { group: string; key?: string; name: string }[]; files: string[] } }
   stop: () => void
 }
 export interface Hand { signal: AbortSignal; step: (s: string) => void }
